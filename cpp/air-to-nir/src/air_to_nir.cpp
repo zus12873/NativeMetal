@@ -1875,6 +1875,10 @@ private:
                 av.ssa = cast_sysval_to_type(nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 3), tid);
                 break;
             case AirArgKind::QuadgroupIndexInThreadgroup:
+                if (entry_.stage != AirStage::Compute) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
+                                "air.quadgroup_index_in_threadgroup is only valid in compute shaders");
+                }
                 meta_.uses_subgroups = true;
                 av.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 2), tid);
                 break;
@@ -1883,6 +1887,10 @@ private:
                 av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 4), tid);
                 break;
             case AirArgKind::QuadgroupsPerThreadgroup: {
+                if (entry_.stage != AirStage::Compute) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
+                                "air.quadgroups_per_threadgroup is only valid in compute shaders");
+                }
                 meta_.uses_subgroups = true;
                 nir_def *wgs = nir_load_workgroup_size(&b_);
                 nir_def *n = nir_imul(&b_, nir_imul(&b_, nir_channel(&b_, wgs, 0), nir_channel(&b_, wgs, 1)),

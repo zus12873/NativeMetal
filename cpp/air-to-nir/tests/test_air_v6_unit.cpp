@@ -4976,6 +4976,374 @@ static bool test_air_mad_intrinsics(struct ir3_compiler *ir3) {
     return true;
 }
 
+// 30. v23: air.abs_diff.{s,u}.* across 8/16/32-bit scalar & vector types (VideoProcessing TransitionDetection*)
+bool test_v23_abs_diff_signed_and_unsigned_all_widths(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti8 = mb.t_int(8);
+    const uint32_t ti16 = mb.t_int(16);
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tv4i8 = mb.t_vec(ti8, 4);
+    const uint32_t tv2i16 = mb.t_vec(ti16, 2);
+    const uint32_t tv4i16 = mb.t_vec(ti16, 4);
+    const uint32_t tv4i32 = mb.t_vec(ti32, 4);
+    const uint32_t tp_i8 = mb.t_ptr(ti8, 1);
+    const uint32_t tp_v4i8 = mb.t_ptr(tv4i8, 1);
+    const uint32_t tp_i16 = mb.t_ptr(ti16, 1);
+    const uint32_t tp_v2i16 = mb.t_ptr(tv2i16, 1);
+    const uint32_t tp_v4i16 = mb.t_ptr(tv4i16, 1);
+    const uint32_t tp_i32 = mb.t_ptr(ti32, 1);
+    const uint32_t tp_v4i32 = mb.t_ptr(tv4i32, 1);
+
+    auto mk_ad_fn = [&](const char *name, uint32_t t) {
+        return mb.add_func(name, mb.t_fn(t, {t, t}), true);
+    };
+    const uint32_t fn_u8 = mk_ad_fn("air.abs_diff.u.i8", ti8);
+    const uint32_t fn_s8 = mk_ad_fn("air.abs_diff.s.i8", ti8);
+    const uint32_t fn_uv4i8 = mk_ad_fn("air.abs_diff.u.v4i8", tv4i8);
+    const uint32_t fn_sv4i8 = mk_ad_fn("air.abs_diff.s.v4i8", tv4i8);
+    const uint32_t fn_u16 = mk_ad_fn("air.abs_diff.u.i16", ti16);
+    const uint32_t fn_s16 = mk_ad_fn("air.abs_diff.s.i16", ti16);
+    const uint32_t fn_uv2i16 = mk_ad_fn("air.abs_diff.u.v2i16", tv2i16);
+    const uint32_t fn_uv4i16 = mk_ad_fn("air.abs_diff.u.v4i16", tv4i16);
+    const uint32_t fn_sv4i16 = mk_ad_fn("air.abs_diff.s.v4i16", tv4i16);
+    const uint32_t fn_u32 = mk_ad_fn("air.abs_diff.u.i32", ti32);
+    const uint32_t fn_s32 = mk_ad_fn("air.abs_diff.s.i32", ti32);
+    const uint32_t fn_uv4i32 = mk_ad_fn("air.abs_diff.u.v4i32", tv4i32);
+    const uint32_t fn_sv4i32 = mk_ad_fn("air.abs_diff.s.v4i32", tv4i32);
+
+    const uint32_t main_t = mb.t_fn(tv, {tp_i8, tp_v4i8, tp_i16, tp_v2i16, tp_v4i16, tp_i32, tp_v4i32, ti32});
+    const uint32_t fidx = mb.add_func("v23_abs_diff_all_cs", main_t, false);
+    const uint32_t c0 = mb.add_const_int(ti32, 0);
+    const uint32_t c1 = mb.add_const_int(ti32, 1);
+    const uint32_t c2 = mb.add_const_int(ti32, 2);
+    const uint32_t c3 = mb.add_const_int(ti32, 3);
+
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+    auto ld_elem = [&](uint32_t base, uint32_t ptr_t, uint32_t elem_t, uint32_t idx_v) -> uint32_t {
+        AirInst gp{}; gp.kind = InstKind::Gep; gp.type_id = ptr_t; gp.aux_type_id = elem_t;
+        gp.operands = {base, idx_v};
+        const uint32_t p = mb.emit(fidx, 0, gp);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = elem_t; ld.operands = {p};
+        return mb.emit(fidx, 0, ld);
+    };
+    auto st_elem = [&](uint32_t base, uint32_t ptr_t, uint32_t elem_t, uint32_t idx_v, uint32_t val_v) {
+        AirInst gp{}; gp.kind = InstKind::Gep; gp.type_id = ptr_t; gp.aux_type_id = elem_t;
+        gp.operands = {base, idx_v};
+        const uint32_t p = mb.emit(fidx, 0, gp);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {p, val_v};
+        mb.emit(fidx, 0, st, false);
+    };
+    auto call2 = [&](uint32_t fn_idx, uint32_t ret_t, uint32_t a, uint32_t b) -> uint32_t {
+        AirInst ci{}; ci.kind = InstKind::Call; ci.type_id = ret_t;
+        ci.callee_val_id = mb.mod.functions[fn_idx].value_id;
+        ci.operands = {a, b};
+        return mb.emit(fidx, 0, ci);
+    };
+
+    // 8-bit scalar & vec4 (unsigned + signed)
+    const uint32_t a8 = ld_elem(args[0], tp_i8, ti8, c0);
+    const uint32_t b8 = ld_elem(args[0], tp_i8, ti8, c1);
+    st_elem(args[0], tp_i8, ti8, c2, call2(fn_u8, ti8, a8, b8));
+    st_elem(args[0], tp_i8, ti8, c3, call2(fn_s8, ti8, a8, b8));
+
+    const uint32_t av4_8 = ld_elem(args[1], tp_v4i8, tv4i8, c0);
+    const uint32_t bv4_8 = ld_elem(args[1], tp_v4i8, tv4i8, c1);
+    st_elem(args[1], tp_v4i8, tv4i8, c2, call2(fn_uv4i8, tv4i8, av4_8, bv4_8));
+    st_elem(args[1], tp_v4i8, tv4i8, c3, call2(fn_sv4i8, tv4i8, av4_8, bv4_8));
+
+    // 16-bit scalar, v2i16 (TransitionDetectionUnorm), v4i16 (TransitionDetectionSIMD)
+    const uint32_t a16 = ld_elem(args[2], tp_i16, ti16, c0);
+    const uint32_t b16 = ld_elem(args[2], tp_i16, ti16, c1);
+    st_elem(args[2], tp_i16, ti16, c2, call2(fn_u16, ti16, a16, b16));
+    st_elem(args[2], tp_i16, ti16, c3, call2(fn_s16, ti16, a16, b16));
+
+    const uint32_t av2_16 = ld_elem(args[3], tp_v2i16, tv2i16, c0);
+    const uint32_t bv2_16 = ld_elem(args[3], tp_v2i16, tv2i16, c1);
+    st_elem(args[3], tp_v2i16, tv2i16, c2, call2(fn_uv2i16, tv2i16, av2_16, bv2_16));
+
+    const uint32_t av4_16 = ld_elem(args[4], tp_v4i16, tv4i16, c0);
+    const uint32_t bv4_16 = ld_elem(args[4], tp_v4i16, tv4i16, c1);
+    st_elem(args[4], tp_v4i16, tv4i16, c2, call2(fn_uv4i16, tv4i16, av4_16, bv4_16));
+    st_elem(args[4], tp_v4i16, tv4i16, c3, call2(fn_sv4i16, tv4i16, av4_16, bv4_16));
+
+    // 32-bit scalar & vec4 (unsigned + signed)
+    const uint32_t a32 = ld_elem(args[5], tp_i32, ti32, c0);
+    const uint32_t b32 = ld_elem(args[5], tp_i32, ti32, c1);
+    st_elem(args[5], tp_i32, ti32, c2, call2(fn_u32, ti32, a32, b32));
+    st_elem(args[5], tp_i32, ti32, c3, call2(fn_s32, ti32, a32, b32));
+
+    const uint32_t av4_32 = ld_elem(args[6], tp_v4i32, tv4i32, c0);
+    const uint32_t bv4_32 = ld_elem(args[6], tp_v4i32, tv4i32, c1);
+    st_elem(args[6], tp_v4i32, tv4i32, c2, call2(fn_uv4i32, tv4i32, av4_32, bv4_32));
+    st_elem(args[6], tp_v4i32, tv4i32, c3, call2(fn_sv4i32, tv4i32, av4_32, bv4_32));
+
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "v23_abs_diff_all_cs";
+    ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+    ep.inputs = {
+        make_buf_arg(0, 0, 1, 0, 1),
+        make_buf_arg(1, 1, 1, 0, 4),
+        make_buf_arg(2, 2, 1, 0, 2),
+        make_buf_arg(3, 3, 1, 0, 4),
+        make_buf_arg(4, 4, 1, 0, 8),
+        make_buf_arg(5, 5, 1, 0, 4),
+        make_buf_arg(6, 6, 1, 0, 16),
+        make_sys_arg(7, AirArgKind::ThreadPosInGrid),
+    };
+    LoweringOptions opts;
+    opts.allow_fp16 = true;
+    opts.capture_nir = true;
+    opts.capture_disasm = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+        res.nir_text.find("umax") == std::string::npos ||
+        res.nir_text.find("umin") == std::string::npos ||
+        res.nir_text.find("imax") == std::string::npos ||
+        res.nir_text.find("imin") == std::string::npos ||
+        (res.nir_text.find("isub") == std::string::npos &&
+         (res.nir_text.find("ineg") == std::string::npos ||
+          res.nir_text.find("iadd") == std::string::npos)) ||
+        res.nir_text.find("iabs") != std::string::npos ||
+        res.disasm_text.find("max.u") == std::string::npos ||
+        res.disasm_text.find("min.u") == std::string::npos ||
+        res.disasm_text.find("max.s") == std::string::npos ||
+        res.disasm_text.find("min.s") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] v23 abs_diff all widths failed: st=%d err=%s\nNIR:\n%s\nDISASM:\n%s\n",
+                     res.status, res.error_detail.c_str(), res.nir_text.c_str(), res.disasm_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] v23 air.abs_diff.{s,u} 8/16/32-bit scalar & vector lowered overflow-free via max-min (ir3=%zuB)\n",
+                res.ir3_bytes.size());
+    return true;
+}
+
+// 31. v23: quadgroup entry metadata (air_metadata.cpp) + compute/fragment lowering & stage validation
+bool test_v23_quadgroup_sysvals_metadata_and_lowering(struct ir3_compiler *ir3) {
+    // Part A: Exercise parse_air_metadata() directly on !air.kernel metadata nodes with all 4 quadgroup tags.
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tp_i32 = mb.t_ptr(ti32, 1);
+        const uint32_t fn_t = mb.t_fn(tv, {tp_i32, ti32, ti32, ti32, ti32});
+        const uint32_t fidx = mb.add_func("v23_quad_meta_cs", fn_t, false);
+        const uint32_t fn_vid = mb.mod.functions[fidx].value_id;
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c2 = mb.add_const_int(ti32, 2);
+        const uint32_t c3 = mb.add_const_int(ti32, 3);
+        const uint32_t c4 = mb.add_const_int(ti32, 4);
+        const uint32_t qshuf_t = mb.t_fn(ti32, {ti32, ti32});
+        const uint32_t fn_qshuf = mb.add_func("air.quad_shuffle_down.u.i32", qshuf_t, true);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst a01{}; a01.kind = InstKind::BinOp; a01.opcode = 0; a01.type_id = ti32; a01.operands = {args[1], args[2]};
+        const uint32_t s01 = mb.emit(fidx, 0, a01);
+        AirInst a23{}; a23.kind = InstKind::BinOp; a23.opcode = 0; a23.type_id = ti32; a23.operands = {args[3], args[4]};
+        const uint32_t s23 = mb.emit(fidx, 0, a23);
+        AirInst qs{}; qs.kind = InstKind::Call; qs.type_id = ti32;
+        qs.callee_val_id = mb.mod.functions[fn_qshuf].value_id;
+        qs.operands = {s01, c1};
+        const uint32_t qsv = mb.emit(fidx, 0, qs);
+        AirInst tot{}; tot.kind = InstKind::BinOp; tot.opcode = 0; tot.type_id = ti32; tot.operands = {qsv, s23};
+        const uint32_t total = mb.emit(fidx, 0, tot);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {args[0], total};
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        // Build 1-based AirModule::metadata table for !air.kernel
+        mb.mod.metadata.push_back(AirMetadata{}); // index 0 = null
+        auto add_md_str = [&](const std::string &s) -> uint32_t {
+            AirMetadata m; m.kind = MdKind::String; m.str = s;
+            mb.mod.metadata.push_back(std::move(m));
+            return static_cast<uint32_t>(mb.mod.metadata.size() - 1);
+        };
+        auto add_md_val = [&](uint32_t vid) -> uint32_t {
+            AirMetadata m; m.kind = MdKind::Value; m.val_id = vid;
+            mb.mod.metadata.push_back(std::move(m));
+            return static_cast<uint32_t>(mb.mod.metadata.size() - 1);
+        };
+        auto add_md_node = [&](std::vector<uint32_t> ops) -> uint32_t {
+            AirMetadata m; m.kind = MdKind::Node; m.operands = std::move(ops);
+            mb.mod.metadata.push_back(std::move(m));
+            return static_cast<uint32_t>(mb.mod.metadata.size() - 1);
+        };
+
+        const uint32_t md_buf = add_md_node({
+            add_md_val(c0), add_md_str("air.buffer"),
+            add_md_str("air.location_index"), add_md_val(c0), add_md_val(c1),
+            add_md_str("air.read_write"), add_md_str("air.address_space"), add_md_val(c1),
+            add_md_str("air.arg_type_size"), add_md_val(c4),
+            add_md_str("air.arg_type_name"), add_md_str("uint"),
+        });
+        const uint32_t md_qlane = add_md_node({
+            add_md_val(c1), add_md_str("air.thread_index_in_quadgroup"),
+            add_md_str("air.arg_type_name"), add_md_str("uint"),
+            add_md_str("air.arg_name"), add_md_str("quadLaneID"),
+        });
+        const uint32_t md_qid = add_md_node({
+            add_md_val(c2), add_md_str("air.quadgroup_index_in_threadgroup"),
+            add_md_str("air.arg_type_name"), add_md_str("uint"),
+            add_md_str("air.arg_name"), add_md_str("quadID"),
+        });
+        const uint32_t md_qsz = add_md_node({
+            add_md_val(c3), add_md_str("air.threads_per_quadgroup"),
+            add_md_str("air.arg_type_name"), add_md_str("uint"),
+        });
+        const uint32_t md_qcnt = add_md_node({
+            add_md_val(c4), add_md_str("air.quadgroups_per_threadgroup"),
+            add_md_str("air.arg_type_name"), add_md_str("uint"),
+        });
+        const uint32_t md_outs = add_md_node({});
+        const uint32_t md_ins = add_md_node({md_buf, md_qlane, md_qid, md_qsz, md_qcnt});
+        const uint32_t md_entry = add_md_node({add_md_val(fn_vid), md_outs, md_ins});
+        mb.mod.named_metadata["air.kernel"] = {md_entry};
+
+        std::string merr;
+        if (!parse_air_metadata(mb.mod, merr) || mb.mod.entries.size() != 1 ||
+            mb.mod.entries[0].inputs.size() != 5 ||
+            mb.mod.entries[0].inputs[1].kind != AirArgKind::ThreadIndexInQuadgroup ||
+            mb.mod.entries[0].inputs[2].kind != AirArgKind::QuadgroupIndexInThreadgroup ||
+            mb.mod.entries[0].inputs[3].kind != AirArgKind::ThreadsPerQuadgroup ||
+            mb.mod.entries[0].inputs[4].kind != AirArgKind::QuadgroupsPerThreadgroup) {
+            std::fprintf(stderr, "[FAIL] v23 quadgroup parse_air_metadata mismatch: err=%s\n", merr.c_str());
+            return false;
+        }
+
+        LoweringOptions opts;
+        opts.capture_nir = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, mb.mod.entries[0], opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            !(res.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS) ||
+            !(res.reflection.flags & NM_AIR_REFL_CS_FORCE_LINEAR)) {
+            std::fprintf(stderr, "[FAIL] v23 quadgroup compute compile failed: st=%d flags=0x%x err=%s\n",
+                         res.status, res.reflection.flags, res.error_detail.c_str());
+            return false;
+        }
+    }
+
+    // Part B: Compute shader using ONLY QuadgroupIndexInThreadgroup + QuadgroupsPerThreadgroup must still set CS_FORCE_LINEAR.
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tp_i32 = mb.t_ptr(ti32, 1);
+        const uint32_t fn_t = mb.t_fn(tv, {tp_i32, ti32, ti32});
+        const uint32_t fidx = mb.add_func("v23_quad_id_only_cs", fn_t, false);
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst sum{}; sum.kind = InstKind::BinOp; sum.opcode = 0; sum.type_id = ti32; sum.operands = {args[1], args[2]};
+        const uint32_t sv = mb.emit(fidx, 0, sum);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {args[0], sv};
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v23_quad_id_only_cs";
+        ep.inputs = {
+            make_buf_arg(0, 0, 1, 0, 4),
+            make_sys_arg(1, AirArgKind::QuadgroupIndexInThreadgroup),
+            make_sys_arg(2, AirArgKind::QuadgroupsPerThreadgroup),
+        };
+        LoweringOptions opts;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            !(res.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS) ||
+            !(res.reflection.flags & NM_AIR_REFL_CS_FORCE_LINEAR)) {
+            std::fprintf(stderr, "[FAIL] v23 quad_id_only CS failed: st=%d flags=0x%x err=%s\n",
+                         res.status, res.reflection.flags, res.error_detail.c_str());
+            return false;
+        }
+    }
+
+    // Part C: Fragment shader with ThreadIndexInQuadgroup + ThreadsPerQuadgroup succeeds, while
+    // QuadgroupIndexInThreadgroup in a fragment shader fails honestly with NM_AIR_ERR_UNSUPPORTED.
+    {
+        ModBuilder mb;
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv4f32 = mb.t_vec(tf32, 4);
+        const uint32_t fn_t = mb.t_fn(tv4f32, {ti32, ti32});
+        const uint32_t fidx = mb.add_func("v23_quad_fs", fn_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c2 = mb.add_const_int(ti32, 2);
+        const uint32_t c3 = mb.add_const_int(ti32, 3);
+        const uint32_t uvec = mb.add_const_undef(tv4f32);
+        const uint32_t qb_t = mb.t_fn(tf32, {tf32, ti32});
+        const uint32_t fn_qb = mb.add_func("air.quad_broadcast.f32", qb_t, true);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst cv0{}; cv0.kind = InstKind::Cast; cv0.opcode = 6; cv0.type_id = tf32; cv0.operands = {args[0]}; // uitofp
+        const uint32_t f0 = mb.emit(fidx, 0, cv0);
+        AirInst cv1{}; cv1.kind = InstKind::Cast; cv1.opcode = 6; cv1.type_id = tf32; cv1.operands = {args[1]}; // uitofp
+        const uint32_t f1 = mb.emit(fidx, 0, cv1);
+        AirInst qb{}; qb.kind = InstKind::Call; qb.type_id = tf32;
+        qb.callee_val_id = mb.mod.functions[fn_qb].value_id;
+        qb.operands = {f0, c0};
+        const uint32_t fb = mb.emit(fidx, 0, qb);
+        auto ins = [&](uint32_t vec, uint32_t val, uint32_t idx_v) {
+            AirInst ie{}; ie.kind = InstKind::InsertElement; ie.type_id = tv4f32; ie.operands = {vec, val, idx_v};
+            return mb.emit(fidx, 0, ie);
+        };
+        uint32_t v = ins(uvec, f0, c0);
+        v = ins(v, f1, c1);
+        v = ins(v, fb, c2);
+        v = ins(v, f1, c3);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f32; ret.operands = {v};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v23_quad_fs";
+        ep.inputs = {
+            make_sys_arg(0, AirArgKind::ThreadIndexInQuadgroup),
+            make_sys_arg(1, AirArgKind::ThreadsPerQuadgroup),
+        };
+        AirOutputMeta out0{};
+        out0.struct_elem_index = 0;
+        out0.kind = AirOutputKind::RenderTarget;
+        out0.rt_index = 0;
+        out0.type_name = "float4";
+        ep.outputs = {out0};
+
+        LoweringOptions opts;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            !(res.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS)) {
+            std::fprintf(stderr, "[FAIL] v23 quad fragment compile failed: st=%d flags=0x%x err=%s\n",
+                         res.status, res.reflection.flags, res.error_detail.c_str());
+            return false;
+        }
+
+        // Compute-only QuadgroupIndexInThreadgroup in FS must fail cleanly with NM_AIR_ERR_UNSUPPORTED_STAGE.
+        ep.inputs[1] = make_sys_arg(1, AirArgKind::QuadgroupIndexInThreadgroup);
+        LoweringResult bad = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (bad.status != NM_AIR_ERR_UNSUPPORTED_STAGE) {
+            std::fprintf(stderr, "[FAIL] v23 expected NM_AIR_ERR_UNSUPPORTED_STAGE for FS QuadgroupIndexInThreadgroup, got %d\n",
+                         bad.status);
+            return false;
+        }
+    }
+
+    std::printf("[PASS] v23 quadgroup sysvals: air_metadata + CS/FS IR3 lowering + CS_FORCE_LINEAR + stage guard green\n");
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
@@ -5302,6 +5670,8 @@ int main() {
     if (!test_v22_fp16_and_fast_derivatives(ir3)) ++failures;
     if (!test_v23_argbuf_layout_nested_and_imageio()) ++failures;
     if (!test_air_mad_intrinsics(ir3)) ++failures;
+    if (!test_v23_abs_diff_signed_and_unsigned_all_widths(ir3)) ++failures;
+    if (!test_v23_quadgroup_sysvals_metadata_and_lowering(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
