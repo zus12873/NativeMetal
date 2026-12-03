@@ -2098,6 +2098,12 @@ struct NMV2DirectTokenLeases {
 // #510 F2/F3/F10: Scoped whole-root CPU cache maintenance credential held across
 // [prepare_cpu_read -> CPU read/write -> mark_cpu_written] so concurrent GPU direct writes on
 // another plane of the same root BO can never race `GpuDirty`/`CpuDirty` transitions!
+struct NMV2RwSeenIdentity {
+    uint64_t pageAlignedBase = 0ULL;
+    uint64_t totalPinBytes = 0ULL;
+    uint64_t vmObjectId = 0ULL;
+};
+
 struct NMV2DirectRootCpuScope {
     uint64_t holdId;
     NMV2DirectTokenLeases leases;
@@ -2282,7 +2288,7 @@ struct NMV2CmdPhysAccess {
     uint64_t _diagIoSurfaceRejVolatile;
     uint64_t _diagIoSurfaceRejOverlap;
     uint64_t _diagIoSurfaceRejBudget;
-    std::unordered_set<uint32_t> _rwSeenIoSurfaceIds;
+    std::unordered_map<uint32_t, NMV2RwSeenIdentity> _rwSeenIoSurfaces;
     uint64_t _diagSubmitCount;
     std::atomic<uint64_t> _cpuDirtyEpoch;
     // #510: Shadow backing coordinator for non-64B-aligned IOSurface planes/slices.
@@ -5167,6 +5173,16 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
     BOOL retriedFailedDestroy = NO;
     BOOL reapedPendingLease = NO;
     BOOL waitedIdleForPendingLease = NO;
+    BOOL queriedVmObjId = NO;
+    uint64_t reqVmObjId = 0ULL;
+    uint64_t reqVmObjOff = 0ULL;
+    auto ensureReqVmObjId = [&]() -> uint64_t {
+        if (!queriedVmObjId) {
+            queriedVmObjId = YES;
+            (void)nm_v2_query_vm_object_identity(pageAlignedBase, totalPinBytes, &reqVmObjId, &reqVmObjOff);
+        }
+        return reqVmObjId;
+    };
 
     [_ioSurfaceRootCond lock];
     for (;;) {
@@ -5177,22 +5193,47 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
         }
         const uint64_t nowNs = nm_v2_uptime_ns();
         effWantRo = policyWantRo;
-        // Once an IOSurfaceID has ever been imported RW in this process, keep subsequent RO
-        // imports RW so they never thrash SMMU aliasClass (WB-IS RO vs NC-OS RW) against
-        // future render-target imports (e.g. WindowServer AirPlay virtual display surfaces).
-        if (effWantRo && iosurfaceId != 0u && _rwSeenIoSurfaceIds.count(iosurfaceId) != 0u) {
-            effWantRo = NO;
+        // Pass 1: inspect overlapping Active entries before deciding RO vs RW so we never let
+        // `_rwSeenIoSurfaces` fight a still-live Active RO root when a second RO import arrives.
+        BOOL hasOverlappingActiveRw = NO;
+        BOOL hasOverlappingActiveRo = NO;
+        for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
+            if (!r || r->_state != NMV2IoSurfaceRootStateActive) continue;
+            const uint64_t rEnd = r->_pageAlignedBase + r->_totalPinBytes;
+            const BOOL overlaps = (r->_pageAlignedBase < reqEnd && pageAlignedBase < rEnd) ||
+                                  (iosurfaceId != 0u && r->_iosurfaceId == iosurfaceId);
+            if (!overlaps) continue;
+            if ((r->_gpuAccessMask & 2u) != 0u) {
+                hasOverlappingActiveRw = YES;
+            } else {
+                hasOverlappingActiveRo = YES;
+            }
         }
-        // Pass 1: determine whether any overlapping Active entry forces RW before classifying Idle entries.
         if (effWantRo) {
-            for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
-                if (!r || r->_state != NMV2IoSurfaceRootStateActive) continue;
-                const uint64_t rEnd = r->_pageAlignedBase + r->_totalPinBytes;
-                const BOOL overlaps = (r->_pageAlignedBase < reqEnd && pageAlignedBase < rEnd) ||
-                                      (iosurfaceId != 0u && r->_iosurfaceId == iosurfaceId);
-                if (overlaps && ((r->_gpuAccessMask & 2u) != 0u)) {
-                    effWantRo = NO;
-                    break;
+            if (hasOverlappingActiveRw) {
+                effWantRo = NO;
+            } else if (!hasOverlappingActiveRo && iosurfaceId != 0u) {
+                auto rwIt = _rwSeenIoSurfaces.find(iosurfaceId);
+                if (rwIt != _rwSeenIoSurfaces.end()) {
+                    const NMV2RwSeenIdentity &seen = rwIt->second;
+                    BOOL sameSurface = (seen.pageAlignedBase == pageAlignedBase &&
+                                        seen.totalPinBytes == totalPinBytes);
+                    if (sameSurface && seen.vmObjectId != 0ULL) {
+                        const uint64_t curVmObj = ensureReqVmObjId();
+                        if (curVmObj != 0ULL && curVmObj != seen.vmObjectId) {
+                            sameSurface = NO;
+                        }
+                    }
+                    if (sameSurface) {
+                        // Once a live IOSurface has been imported RW in this process (and no Active
+                        // RO root still pins it), keep subsequent RO imports RW so they never thrash
+                        // SMMU aliasClass (WB-IS RO vs NC-OS RW) against future render-target imports.
+                        effWantRo = NO;
+                    } else {
+                        // macOS recycles small IOSurfaceIDs after CFRelease; prune stale entry so
+                        // unrelated new RO-only surfaces retain hardware-coherent WB-IS caching.
+                        _rwSeenIoSurfaces.erase(rwIt);
+                    }
                 }
             }
         }
@@ -5277,7 +5318,7 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
                 }
             } else if (r->_state == NMV2IoSurfaceRootStateActive) {
                 const BOOL rIsRw = ((r->_gpuAccessMask & 2u) != 0u);
-                if (!effWantRo && !rIsRw) {
+                if (!wantGpuReadOnly && !rIsRw) {
                     hasActiveRoConflict = YES;
                 }
                 if (!activeHit &&
@@ -5425,14 +5466,16 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
         if (hasActiveRoConflict) {
             // An overlapping Active RO coherent mapping (WB-IS) is currently live in this VM.
             // Kernel NativeAdrenoVm::preflight strictly forbids a concurrent NC-OS RW mapping on
-            // the same physical pages (BO_MAP kIOReturnBadArgument). Mark this IOSurfaceID as
-            // RW-seen so the RO root destroys immediately on release (skipping the 5s idle LRU)
-            // and future RO imports map RW, then let the caller fall back to RW shadow backing.
+            // the same physical pages (BO_MAP kIOReturnBadArgument). Record this live surface's
+            // identity as RW-seen so the RO root destroys immediately on release (skipping the 5s
+            // idle LRU) and future RO imports map RW, then let the caller fall back to RW shadow.
             if (iosurfaceId != 0u) {
-                if (_rwSeenIoSurfaceIds.size() >= 4096u) {
-                    _rwSeenIoSurfaceIds.clear();
+                if (_rwSeenIoSurfaces.size() >= 4096u) {
+                    _rwSeenIoSurfaces.clear();
                 }
-                _rwSeenIoSurfaceIds.insert(iosurfaceId);
+                _rwSeenIoSurfaces[iosurfaceId] = NMV2RwSeenIdentity{
+                    pageAlignedBase, totalPinBytes, ensureReqVmObjId()
+                };
             }
             [_ioSurfaceRootCond unlock];
             if (outAliasConflict) *outAliasConflict = YES;
@@ -5443,19 +5486,21 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
         // Cache miss: publish an `Importing` reservation BEFORE unlocking so concurrent requests
         // on overlapping VAs or the same IOSurfaceID wait cleanly instead of racing RO vs RW!
         // Retain IOSurface BEFORE unlocking (P1 #2) so even a failed rollback keeps it pinned.
+        const uint64_t vmObjId = ensureReqVmObjId();
         if (!effWantRo && iosurfaceId != 0u) {
-            if (_rwSeenIoSurfaceIds.size() >= 4096u) {
-                _rwSeenIoSurfaceIds.clear();
+            if (_rwSeenIoSurfaces.size() >= 4096u) {
+                _rwSeenIoSurfaces.clear();
             }
-            _rwSeenIoSurfaceIds.insert(iosurfaceId);
+            _rwSeenIoSurfaces[iosurfaceId] = NMV2RwSeenIdentity{
+                pageAlignedBase, totalPinBytes, vmObjId
+            };
         }
         importEpoch = _ioSurfaceCacheEpoch;
         hadIdleBeforeImport = (_idleIoSurfaceLru.count > 0 ||
                                _pendingDestroyIoSurfaceRoots.count > 0 ||
                                _idleAndEvictingIoSurfaceBytes > 0ULL);
-        uint64_t iosVmObjId = 0ULL, iosVmObjOff = 0ULL;
-        (void)nm_v2_query_vm_object_identity(pageAlignedBase, totalPinBytes,
-                                             &iosVmObjId, &iosVmObjOff);
+        const uint64_t iosVmObjId = vmObjId;
+        const uint64_t iosVmObjOff = reqVmObjOff;
         const uint64_t iosEnd = pageAlignedBase + totalPinBytes;
         BOOL waitDrainingNoCopy = NO;
         for (NMV2NoCopyImportRoot *nc in _liveNoCopyRoots) {
@@ -5640,11 +5685,24 @@ nmv2_ios_root_unlocked:
         }
         const uint64_t nowNs = nm_v2_uptime_ns();
         BOOL rejectedOverlap = NO;
+        BOOL rootSeenRw = NO;
+        if (root->_iosurfaceId != 0u) {
+            auto rwIt = _rwSeenIoSurfaces.find(root->_iosurfaceId);
+            if (rwIt != _rwSeenIoSurfaces.end()) {
+                const NMV2RwSeenIdentity &seen = rwIt->second;
+                if (seen.pageAlignedBase == root->_pageAlignedBase &&
+                    seen.totalPinBytes == root->_totalPinBytes &&
+                    (seen.vmObjectId == 0ULL || root->_vmObjectId == 0ULL ||
+                     seen.vmObjectId == root->_vmObjectId)) {
+                    rootSeenRw = YES;
+                }
+            }
+        }
         BOOL eligibleForIdle =
             cacheCandidate && hasExtOwner && surfaceNonVolatile && (_ioSurfaceSweepTimer != nil) &&
             !_ioSurfaceCacheClosing && !_ioSurfaceCacheFaulted &&
             (root->_cacheEpoch == _ioSurfaceCacheEpoch) &&
-            !(root->_iosurfaceId != 0u && _rwSeenIoSurfaceIds.count(root->_iosurfaceId) != 0u);
+            !rootSeenRw;
         if (eligibleForIdle) {
             const uint64_t rootEnd = root->_pageAlignedBase + root->_totalPinBytes;
             for (NMV2IoSurfaceRoot *other in _liveIoSurfaceRoots) {
@@ -7760,7 +7818,7 @@ nmv2_ios_root_unlocked:
         _idleIoSurfaceBytes = 0ULL;
     [_pendingDestroyIoSurfaceRoots removeAllObjects];
     _idleAndEvictingIoSurfaceBytes = 0ULL;
-    _rwSeenIoSurfaceIds.clear();
+    _rwSeenIoSurfaces.clear();
     [_ioSurfaceRootCond broadcast];
     [_ioSurfaceRootCond unlock];
 
@@ -36617,6 +36675,22 @@ extern "C" const void *nm_v2_host_test_shared_desc_arena_ptr(id<MTLDevice> devic
         ptr = (__bridge const void *)st->_sharedDescArenaChunk;
     }
     return ptr;
+}
+
+extern "C" BOOL nm_v2_host_test_texture_backing_info(id<MTLTexture> tex,
+                                                     BOOL *outIsShadow,
+                                                     BOOL *outIsGpuReadOnly,
+                                                     uint64_t *outRootToken) {
+    if (![tex isKindOfClass:[NMV2Texture class]]) return NO;
+    NMV2Texture *nt = (NMV2Texture *)tex;
+    if (outIsShadow) *outIsShadow = (nt->_iosurfaceShadowRoot != nil);
+    if (outIsGpuReadOnly) *outIsGpuReadOnly = nt->_gpuReadOnly;
+    if (outRootToken) {
+        if (nt->_iosurfaceRoot) *outRootToken = nt->_iosurfaceRoot->_res.token_id;
+        else if (nt->_iosurfaceShadowRoot) *outRootToken = nt->_iosurfaceShadowRoot->_res.token_id;
+        else *outRootToken = nt->_res.token_id;
+    }
+    return YES;
 }
 
 extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(NmV2Device *dev,

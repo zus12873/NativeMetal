@@ -102,6 +102,10 @@ extern "C" BOOL nm_v2_host_test_install_inspected_reflection(id<MTLFunction> fn,
 extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uint32_t holdUs, void (^acquired)(void));
 extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf);
 extern "C" const void *nm_v2_host_test_shared_desc_arena_ptr(id<MTLDevice> device);
+extern "C" BOOL nm_v2_host_test_texture_backing_info(id<MTLTexture> tex,
+                                                     BOOL *outIsShadow,
+                                                     BOOL *outIsGpuReadOnly,
+                                                     uint64_t *outRootToken);
 extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
                                                     uint32_t *outWords,
                                                     uint32_t maxWords,
@@ -4626,15 +4630,30 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
         // 1. Active RO import first (direct WB-IS).
         id<MTLTexture> roTex = [dev newTextureWithDescriptor:roDesc iosurface:surf plane:0];
         assert(roTex != nil);
+        BOOL isShadow = YES, isRo = NO;
+        uint64_t roTok = 0;
+        assert(nm_v2_host_test_texture_backing_info(roTex, &isShadow, &isRo, &roTok));
+        assert(!isShadow && isRo && roTok != 0);
 
         // 2. Concurrent RW import on the exact same IOSurface while roTex is still live!
-        //    Must succeed via shadow fallback instead of returning nil (WindowServer SIGABRT).
+        //    Must succeed via owned RW shadow fallback instead of returning nil (WindowServer SIGABRT).
         id<MTLTexture> rwTex = [dev newTextureWithDescriptor:rwDesc iosurface:surf plane:0];
         assert(rwTex != nil);
         assert(rwTex.iosurface == surf);
         assert(rwTex.width == w && rwTex.height == h);
+        uint64_t rwTok = 0;
+        assert(nm_v2_host_test_texture_backing_info(rwTex, &isShadow, &isRo, &rwTok));
+        assert(isShadow && !isRo && rwTok != 0 && rwTok != roTok);
 
-        // 3. Submit a render pass clearing rwTex + read roTex in a subsequent command buffer.
+        // 2b. While roTex is STILL live (and surf's IOSurfaceID is now in _rwSeenIoSurfaceIds),
+        //     another RO import must keep compatible RO access (never self-conflict into nil).
+        id<MTLTexture> roTexMid = [dev newTextureWithDescriptor:roDesc iosurface:surf plane:0];
+        assert(roTexMid != nil);
+        uint64_t midTok = 0;
+        assert(nm_v2_host_test_texture_backing_info(roTexMid, &isShadow, &isRo, &midTok));
+        assert(!isShadow && isRo && midTok == roTok);
+
+        // 3. Submit a render pass clearing rwTex + verify command buffer completes cleanly.
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = rwTex;
         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -4648,23 +4667,156 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
         [cb waitUntilCompleted];
         assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
 
+        roTexMid = nil;
         roTex = nil;
         rwTex = nil;
     }
 
-    // 4. After both release, the surface is in _rwSeenIoSurfaceIds: a fresh RO import must map
-    //    RW directly so a concurrent RW import succeeds on the direct zero-copy path too.
+    // 4. After all release, the surface is in _rwSeenIoSurfaceIds: a fresh RO import must map
+    //    RW directly so a concurrent RW import reuses the exact same zero-copy direct RW root.
     @autoreleasepool {
         id<MTLTexture> roTex2 = [dev newTextureWithDescriptor:roDesc iosurface:surf plane:0];
         assert(roTex2 != nil);
+        BOOL isShadow2 = YES, isRo2 = YES;
+        uint64_t tok2 = 0;
+        assert(nm_v2_host_test_texture_backing_info(roTex2, &isShadow2, &isRo2, &tok2));
+        assert(!isShadow2 && !isRo2 && tok2 != 0);
+
         id<MTLTexture> rwTex2 = [dev newTextureWithDescriptor:rwDesc iosurface:surf plane:0];
         assert(rwTex2 != nil);
+        BOOL isShadow3 = YES, isRo3 = YES;
+        uint64_t tok3 = 0;
+        assert(nm_v2_host_test_texture_backing_info(rwTex2, &isShadow3, &isRo3, &tok3));
+        assert(!isShadow3 && !isRo3 && tok3 == tok2);
         roTex2 = nil;
         rwTex2 = nil;
     }
 
     CFRelease(surf);
-    printf("PASS: IOSurface active RO -> concurrent RW shadow fallback and RW-seen promotion\n");
+
+    // 5. SkyLight UtilityDisplayController::clear_to_black + WS::Displays::CASurface::metal_texture
+    //    combinations: WSIOSurfaceCreateWithFormatDisplayable omits explicit kIOSurfaceBytesPerRow
+    //    and CASurface::metal_texture always passes usage = ShaderRead | RenderTarget (5), mipmapped=NO.
+    //    Verify all SkyLight-displayable Metal formats including AirPlay 2252x1440 & 1x1 blanking surfaces.
+    struct {
+        const char *name;
+        uint32_t fourcc;
+        NSUInteger bpe;
+        MTLPixelFormat mtlFmt;
+    } wsCases[] = {
+        {"BGRA", 'BGRA', 4, MTLPixelFormatBGRA8Unorm},
+        {"l10r", 'l10r', 4, MTLPixelFormatBGR10A2Unorm},
+        {"R10k", 'R10k', 4, MTLPixelFormatRGB10A2Unorm},
+        {"l64r", 'l64r', 8, MTLPixelFormatRGBA16Unorm},
+        {"RGhA", 'RGhA', 8, MTLPixelFormatRGBA16Float},
+    };
+    const NSUInteger dims[][2] = {{2252, 1440}, {1, 1}};
+    for (const auto &c : wsCases) {
+        for (const auto &dim : dims) {
+            NSDictionary *wsProps = @{
+                (id)kIOSurfaceWidth: @(dim[0]),
+                (id)kIOSurfaceHeight: @(dim[1]),
+                (id)kIOSurfaceBytesPerElement: @(c.bpe),
+                (id)kIOSurfacePixelFormat: @(c.fourcc),
+                (id)kIOSurfaceIsGlobal: @YES,
+            };
+            IOSurfaceRef srcSurf = IOSurfaceCreate((__bridge CFDictionaryRef)wsProps);
+            IOSurfaceRef dstSurf = IOSurfaceCreate((__bridge CFDictionaryRef)wsProps);
+            assert(srcSurf != nullptr && dstSurf != nullptr);
+
+            MTLTextureDescriptor *caDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:c.mtlFmt
+                                                                                              width:dim[0]
+                                                                                             height:dim[1]
+                                                                                          mipmapped:NO];
+            caDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget; // exact CASurface usage=5
+
+            MTLTextureDescriptor *compRoDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:c.mtlFmt
+                                                                                                  width:dim[0]
+                                                                                                 height:dim[1]
+                                                                                              mipmapped:NO];
+            compRoDesc.usage = MTLTextureUsageShaderRead;
+
+            @autoreleasepool {
+                // Hold an Active RO compositor texture on dstSurf while present_iosurface builds
+                // both src_texture and dst_texture via CASurface::metal_texture (usage=5).
+                id<MTLTexture> compRo = [dev newTextureWithDescriptor:compRoDesc iosurface:dstSurf plane:0];
+                assert(compRo != nil);
+
+                id<MTLTexture> srcTex = [dev newTextureWithDescriptor:caDesc iosurface:srcSurf plane:0];
+                id<MTLTexture> dstTex = [dev newTextureWithDescriptor:caDesc iosurface:dstSurf plane:0];
+                assert(srcTex != nil && dstTex != nil);
+                assert(srcTex.width == dim[0] && srcTex.height == dim[1]);
+                assert(dstTex.width == dim[0] && dstTex.height == dim[1]);
+
+                BOOL dstShadow = NO, dstRo = YES;
+                assert(nm_v2_host_test_texture_backing_info(dstTex, &dstShadow, &dstRo, nullptr));
+                assert(dstShadow && !dstRo);
+
+                compRo = nil;
+                srcTex = nil;
+                dstTex = nil;
+            }
+            CFRelease(srcSurf);
+            CFRelease(dstSurf);
+        }
+    }
+
+    // 6. Bi-planar '420v' IOSurface with CASurface::metal_texture private YCbCr format (500) + Active RO -> RW.
+    {
+        const NSUInteger yw = 256, yh = 128;
+        const NSUInteger uvw = yw / 2, uvh = yh / 2;
+        NSArray *planes = @[
+            @{
+                (id)kIOSurfacePlaneWidth: @(yw),
+                (id)kIOSurfacePlaneHeight: @(yh),
+                (id)kIOSurfacePlaneBytesPerRow: @(yw),
+                (id)kIOSurfacePlaneBytesPerElement: @(1),
+                (id)kIOSurfacePlaneOffset: @(0),
+                (id)kIOSurfacePlaneSize: @(yw * yh),
+            },
+            @{
+                (id)kIOSurfacePlaneWidth: @(uvw),
+                (id)kIOSurfacePlaneHeight: @(uvh),
+                (id)kIOSurfacePlaneBytesPerRow: @(yw),
+                (id)kIOSurfacePlaneBytesPerElement: @(2),
+                (id)kIOSurfacePlaneOffset: @(yw * yh),
+                (id)kIOSurfacePlaneSize: @(yw * uvh),
+            },
+        ];
+        NSDictionary *yProps = @{
+            (id)kIOSurfaceWidth: @(yw),
+            (id)kIOSurfaceHeight: @(yh),
+            (id)kIOSurfacePixelFormat: @((uint32_t)'420v'),
+            (id)kIOSurfacePlaneInfo: planes,
+            (id)kIOSurfaceAllocSize: @(yw * yh + yw * uvh),
+        };
+        IOSurfaceRef ySurf = IOSurfaceCreate((__bridge CFDictionaryRef)yProps);
+        assert(ySurf != nullptr);
+        MTLTextureDescriptor *yRo = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500
+                                                                                       width:yw
+                                                                                      height:yh
+                                                                                   mipmapped:NO];
+        yRo.usage = MTLTextureUsageShaderRead;
+        MTLTextureDescriptor *yRw = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500
+                                                                                       width:yw
+                                                                                      height:yh
+                                                                                   mipmapped:NO];
+        yRw.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        @autoreleasepool {
+            id<MTLTexture> tRo = [dev newTextureWithDescriptor:yRo iosurface:ySurf plane:0];
+            assert(tRo != nil);
+            id<MTLTexture> tRw = [dev newTextureWithDescriptor:yRw iosurface:ySurf plane:0];
+            assert(tRw != nil);
+            BOOL yShadow = NO, yRoFlag = YES;
+            assert(nm_v2_host_test_texture_backing_info(tRw, &yShadow, &yRoFlag, nullptr));
+            assert(yShadow && !yRoFlag);
+            tRo = nil;
+            tRw = nil;
+        }
+        CFRelease(ySurf);
+    }
+
+    printf("PASS: IOSurface active RO -> concurrent RW shadow fallback, RW-seen promotion, and SkyLight CASurface formats\n");
 }
 
 int main() {

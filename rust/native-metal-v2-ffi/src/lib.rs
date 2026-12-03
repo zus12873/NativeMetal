@@ -969,7 +969,16 @@ pub extern "C" fn nm_v2_device_create(
         #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
         let transport = {
             let _ = accelerator_port;
-            backend_xnu_adreno::transport::MockXnuTransport::default()
+            #[cfg(feature = "host-mock")]
+            {
+                let mut tr = backend_xnu_adreno::transport::MockXnuTransport::default();
+                tr.enforce_import_alias_class = true;
+                tr
+            }
+            #[cfg(not(feature = "host-mock"))]
+            {
+                backend_xnu_adreno::transport::MockXnuTransport::default()
+            }
         };
 
         let backend = match XnuAdrenoBackend::new(transport, 1) {
