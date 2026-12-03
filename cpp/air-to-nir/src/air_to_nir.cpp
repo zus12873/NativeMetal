@@ -1870,6 +1870,26 @@ private:
                 meta_.uses_subgroups = true;
                 av.ssa = cast_sysval_to_type(nir_load_num_subgroups(&b_), tid);
                 break;
+            case AirArgKind::ThreadIndexInQuadgroup:
+                meta_.uses_subgroups = true;
+                av.ssa = cast_sysval_to_type(nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 3), tid);
+                break;
+            case AirArgKind::QuadgroupIndexInThreadgroup:
+                meta_.uses_subgroups = true;
+                av.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 2), tid);
+                break;
+            case AirArgKind::ThreadsPerQuadgroup:
+                meta_.uses_subgroups = true;
+                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 4), tid);
+                break;
+            case AirArgKind::QuadgroupsPerThreadgroup: {
+                meta_.uses_subgroups = true;
+                nir_def *wgs = nir_load_workgroup_size(&b_);
+                nir_def *n = nir_imul(&b_, nir_imul(&b_, nir_channel(&b_, wgs, 0), nir_channel(&b_, wgs, 1)),
+                                      nir_channel(&b_, wgs, 2));
+                av.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_iadd_imm(&b_, n, 3), 2), tid);
+                break;
+            }
             case AirArgKind::GridSize: {
                 nir_def *bg = nir_load_base_workgroup_id(&b_, 32);
                 nir_def *nwg = nir_load_num_workgroups(&b_);
@@ -5701,6 +5721,15 @@ private:
         }
         if (starts_with(op, "air.abs.u.") && a0()) {
             out.ssa = a0(); return true;
+        }
+        if (starts_with(op, "air.abs_diff.s.") && a0() && a1()) {
+            // Two's-complement modulo-2^N (imax(a,b) - imin(a,b)) yields exact unsigned |a - b| in [0, 2^N - 1].
+            out.ssa = nir_isub(&b_, nir_imax(&b_, a0(), a1()), nir_imin(&b_, a0(), a1()));
+            return true;
+        }
+        if (starts_with(op, "air.abs_diff.u.") && a0() && a1()) {
+            out.ssa = nir_isub(&b_, nir_umax(&b_, a0(), a1()), nir_umin(&b_, a0(), a1()));
+            return true;
         }
         if ((starts_with(op, "air.clz.") || starts_with(op, "llvm.ctlz.")) && a0()) {
             nir_def *v = a0();
