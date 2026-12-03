@@ -2442,7 +2442,8 @@ struct NMV2CmdPhysAccess {
                                                height:(uint32_t)height
                                           strideBytes:(uint32_t)bpr
                                       wantGpuReadOnly:(BOOL)wantGpuReadOnly
-                                                outRc:(int32_t *)outRc;
+                                                outRc:(int32_t *)outRc
+                                     outAliasConflict:(BOOL *)outAliasConflict;
 - (void)_releaseIoSurfaceRoot:(NMV2IoSurfaceRoot *)root;
 - (NMV2IoSurfaceShadowRoot *)_acquireShadowRootForDevice:(id<MTLDevice>)device
                                                iosurface:(IOSurfaceRef)iosurface
@@ -5143,8 +5144,10 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
                                                height:(uint32_t)height
                                           strideBytes:(uint32_t)bpr
                                       wantGpuReadOnly:(BOOL)wantGpuReadOnly
-                                                outRc:(int32_t *)outRc {
+                                                outRc:(int32_t *)outRc
+                                     outAliasConflict:(BOOL *)outAliasConflict {
     if (outRc) *outRc = NM_V2_OK;
+    if (outAliasConflict) *outAliasConflict = NO;
     if (!_dev || !iosurface || pageAlignedBase == 0ULL || totalPinBytes == 0ULL ||
         totalPinBytes > UINT64_MAX - pageAlignedBase) {
         if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
@@ -5174,6 +5177,12 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
         }
         const uint64_t nowNs = nm_v2_uptime_ns();
         effWantRo = policyWantRo;
+        // Once an IOSurfaceID has ever been imported RW in this process, keep subsequent RO
+        // imports RW so they never thrash SMMU aliasClass (WB-IS RO vs NC-OS RW) against
+        // future render-target imports (e.g. WindowServer AirPlay virtual display surfaces).
+        if (effWantRo && iosurfaceId != 0u && _rwSeenIoSurfaceIds.count(iosurfaceId) != 0u) {
+            effWantRo = NO;
+        }
         // Pass 1: determine whether any overlapping Active entry forces RW before classifying Idle entries.
         if (effWantRo) {
             for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
@@ -5196,6 +5205,7 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
         BOOL mustWait = NO;
         BOOL hasDestroyFailed = NO;
         BOOL hasIdlePendingLease = NO;
+        BOOL hasActiveRoConflict = NO;
 
         for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
             if (!r) continue;
@@ -5265,16 +5275,21 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
                     [_pendingDestroyIoSurfaceRoots indexOfObjectIdenticalTo:r] != NSNotFound) {
                     hasIdlePendingLease = YES;
                 }
-            } else if (r->_state == NMV2IoSurfaceRootStateActive && !activeHit &&
-                       r->_res.token_id != 0 &&
-                       r->_pageAlignedBase == pageAlignedBase &&
-                       r->_totalPinBytes == totalPinBytes) {
+            } else if (r->_state == NMV2IoSurfaceRootStateActive) {
                 const BOOL rIsRw = ((r->_gpuAccessMask & 2u) != 0u);
-                const BOOL canReuseActive = wantGpuReadOnly ||
-                    (rIsRw && r->_fmt == fmt && r->_width == width &&
-                     r->_height == height && r->_strideBytes == bpr);
-                if (canReuseActive) {
-                    activeHit = r;
+                if (!effWantRo && !rIsRw) {
+                    hasActiveRoConflict = YES;
+                }
+                if (!activeHit &&
+                    r->_res.token_id != 0 &&
+                    r->_pageAlignedBase == pageAlignedBase &&
+                    r->_totalPinBytes == totalPinBytes) {
+                    const BOOL canReuseActive = wantGpuReadOnly ||
+                        (rIsRw && r->_fmt == fmt && r->_width == width &&
+                         r->_height == height && r->_strideBytes == bpr);
+                    if (canReuseActive) {
+                        activeHit = r;
+                    }
                 }
             }
         }
@@ -5407,6 +5422,23 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
             [_ioSurfaceRootCond unlock];
             return idleHit;
         }
+        if (hasActiveRoConflict) {
+            // An overlapping Active RO coherent mapping (WB-IS) is currently live in this VM.
+            // Kernel NativeAdrenoVm::preflight strictly forbids a concurrent NC-OS RW mapping on
+            // the same physical pages (BO_MAP kIOReturnBadArgument). Mark this IOSurfaceID as
+            // RW-seen so the RO root destroys immediately on release (skipping the 5s idle LRU)
+            // and future RO imports map RW, then let the caller fall back to RW shadow backing.
+            if (iosurfaceId != 0u) {
+                if (_rwSeenIoSurfaceIds.size() >= 4096u) {
+                    _rwSeenIoSurfaceIds.clear();
+                }
+                _rwSeenIoSurfaceIds.insert(iosurfaceId);
+            }
+            [_ioSurfaceRootCond unlock];
+            if (outAliasConflict) *outAliasConflict = YES;
+            if (outRc) *outRc = NM_V2_ERR_BACKEND;
+            return nil;
+        }
 
         // Cache miss: publish an `Importing` reservation BEFORE unlocking so concurrent requests
         // on overlapping VAs or the same IOSurfaceID wait cleanly instead of racing RO vs RW!
@@ -5532,6 +5564,13 @@ nmv2_ios_root_unlocked:
                         : UINT64_MAX];
             }
         } else {
+            if (!effWantRo && rc == NM_V2_ERR_BACKEND && outAliasConflict) {
+                char errBuf[384];
+                const char *detail = nm_v2_fetch_dev_err(_dev, errBuf, sizeof(errBuf));
+                if (detail && strstr(detail, "method: 3, status: -536870206") != nullptr) {
+                    *outAliasConflict = YES;
+                }
+            }
             IOSurfaceRef surfToRelease = nullptr;
             [_ioSurfaceRootCond lock];
             surfToRelease = pending->_iosurface;
@@ -5604,7 +5643,8 @@ nmv2_ios_root_unlocked:
         BOOL eligibleForIdle =
             cacheCandidate && hasExtOwner && surfaceNonVolatile && (_ioSurfaceSweepTimer != nil) &&
             !_ioSurfaceCacheClosing && !_ioSurfaceCacheFaulted &&
-            (root->_cacheEpoch == _ioSurfaceCacheEpoch);
+            (root->_cacheEpoch == _ioSurfaceCacheEpoch) &&
+            !(root->_iosurfaceId != 0u && _rwSeenIoSurfaceIds.count(root->_iosurfaceId) != 0u);
         if (eligibleForIdle) {
             const uint64_t rootEnd = root->_pageAlignedBase + root->_totalPinBytes;
             for (NMV2IoSurfaceRoot *other in _liveIoSurfaceRoots) {
@@ -30908,7 +30948,8 @@ static inline Class nm_v2_device_superclass(void) {
                                                           height:1u
                                                      strideBytes:(uint32_t)allocSize
                                                  wantGpuReadOnly:NO
-                                                           outRc:&rootRc];
+                                                           outRc:&rootRc
+                                                outAliasConflict:nullptr];
     if (!root) {
         return nil;
     }
@@ -31720,8 +31761,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         p1PhysRange = nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)(uintptr_t)plane1Base, p1Rel, p1Bytes);
     }
 
-    const BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
-    const BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
+    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
+    BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
 
     // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
     // of `MTLTextureType2D` only — rejecting 1D, 1DArray, 2DArray even with arrayLength=1, multi-mip,
@@ -31778,6 +31819,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     if (!p0NeedsShadow && !p1NeedsShadow) {
         const BOOL wantRo = nm_v2_is_strict_ro_texture_usage(desc.usage);
         int32_t rootRc = NM_V2_OK;
+        BOOL aliasConflict = NO;
         NMV2IoSurfaceRoot *root = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
                                                            iosurface:iosurface
                                                      pageAlignedBase:pageAlignedBase
@@ -31788,74 +31830,94 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                                               height:(uint32_t)desc.height
                                                          strideBytes:(uint32_t)bpr
                                                      wantGpuReadOnly:wantRo
-                                                               outRc:&rootRc];
-        if (!root) {
+                                                               outRc:&rootRc
+                                                    outAliasConflict:&aliasConflict];
+        if (!root && !wantRo && aliasConflict) {
+            // An active RO coherent mapping of these physical pages already lives in this VM
+            // (e.g. WindowServer AirPlay virtual display sampled RO while also rendered RW).
+            // Fall back to owned RW shadow backing (which coordinates coherency with live
+            // direct roots via NMV2DirectRootCpuScope) instead of returning nil and aborting.
+            const uint32_t p0Bpp = bindBiPlanarYCbCr
+                ? ((ycbcrFmt == NM_FMT_YCBCR_P010) ? 2u : 1u)
+                : nm_v2_bytes_per_pixel(fmt);
+            const uint32_t p1Bpp = (ycbcrFmt == NM_FMT_YCBCR_P010) ? 4u : 2u;
+            const BOOL p0ShadowValid = nm_v2_validate_iosurface_plane_rows(
+                bpr, planeHeight, planeBytes, desc.width, desc.height, p0Bpp, YES, &p0LastRowBytes);
+            const BOOL p1ShadowValid = !bindBiPlanarYCbCr || nm_v2_validate_iosurface_plane_rows(
+                plane1Bpr, plane1Height, p1Bytes, (NSUInteger)uvW, (NSUInteger)effUvH, p1Bpp, YES, &p1LastRowBytes);
+            if (p0ShadowValid && p1ShadowValid) {
+                p0NeedsShadow = YES;
+                p1NeedsShadow = bindBiPlanarYCbCr;
+            }
+        }
+        if (!root && !p0NeedsShadow && !p1NeedsShadow) {
             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_alloc_err", desc, fmt, rootRc, st->_dev);
             return nil;
         }
-
-        uint64_t viewBytes = planeBytes;
-        if (planeCount <= 1 && !bindBiPlanarYCbCr && planeHeight <= (size_t)(UINT64_MAX - 3u)) {
-            const uint64_t alignedH = ((uint64_t)planeHeight + 3ULL) & ~3ULL;
-            if (bpr > 0 && alignedH <= UINT64_MAX / (uint64_t)bpr) {
-                const uint64_t gmemPaddedBytes = (uint64_t)bpr * alignedH;
-                if (gmemPaddedBytes > planeBytes &&
-                    gmemPaddedBytes <= planeRegionLimit &&
-                    planeOffsetFromPage <= root->_res.size_bytes &&
-                    gmemPaddedBytes <= root->_res.size_bytes - planeOffsetFromPage) {
-                    viewBytes = gmemPaddedBytes;
+        if (root) {
+            uint64_t viewBytes = planeBytes;
+            if (planeCount <= 1 && !bindBiPlanarYCbCr && planeHeight <= (size_t)(UINT64_MAX - 3u)) {
+                const uint64_t alignedH = ((uint64_t)planeHeight + 3ULL) & ~3ULL;
+                if (bpr > 0 && alignedH <= UINT64_MAX / (uint64_t)bpr) {
+                    const uint64_t gmemPaddedBytes = (uint64_t)bpr * alignedH;
+                    if (gmemPaddedBytes > planeBytes &&
+                        gmemPaddedBytes <= planeRegionLimit &&
+                        planeOffsetFromPage <= root->_res.size_bytes &&
+                        gmemPaddedBytes <= root->_res.size_bytes - planeOffsetFromPage) {
+                        viewBytes = gmemPaddedBytes;
+                    }
                 }
             }
-        }
-        NmV2ResourceInfo activeInfo{};
-        const int32_t viewRc = nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
-                                                          root->_res.token_kind, root->_res.token_flags,
-                                                          NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, viewBytes,
-                                                          fmt, (uint32_t)desc.width, (uint32_t)desc.height,
-                                                          (uint32_t)bpr, &activeInfo);
-        if (viewRc != NM_V2_OK) {
-            nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_view_err", desc, fmt, viewRc, st->_dev);
-            [st _releaseIoSurfaceRoot:root];
-            return nil;
-        }
-
-        NmV2ResourceInfo plane1Info{};
-        if (bindBiPlanarYCbCr) {
-            if (nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
-                                           root->_res.token_kind, root->_res.token_flags,
-                                           NM_RES_EXTERNAL_IOSURFACE, p1OffPage, p1Bytes,
-                                           plane1Fmt, uvW, effUvH, (uint32_t)plane1Bpr,
-                                           &plane1Info) != NM_V2_OK ||
-                plane1Info.token_id == 0 || plane1Info.gpu_va == 0ULL) {
-                nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "ycbcr_plane1_err", desc, fmt, -1);
-                nm_v2_resource_destroy(st->_dev, activeInfo.token_id, activeInfo.token_generation,
-                                       activeInfo.token_kind, activeInfo.token_flags);
+            NmV2ResourceInfo activeInfo{};
+            const int32_t viewRc = nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
+                                                              root->_res.token_kind, root->_res.token_flags,
+                                                              NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, viewBytes,
+                                                              fmt, (uint32_t)desc.width, (uint32_t)desc.height,
+                                                              (uint32_t)bpr, &activeInfo);
+            if (viewRc != NM_V2_OK) {
+                nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_view_err", desc, fmt, viewRc, st->_dev);
                 [st _releaseIoSurfaceRoot:root];
                 return nil;
             }
-        }
 
-        st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
-        NMV2Texture *tex = [[NMV2Texture alloc] init];
-        tex->_device = (id<MTLDevice>)self;
-        tex->_backendBox = st->_backendBox;
-        tex->_res = activeInfo;
-        tex->_iosurfaceRoot = root;
-        tex->_physRange = p0PhysRange;
-        tex->_plane1PhysRange = p1PhysRange;
-        tex->_plane1Res = plane1Info;
-        tex->_desc = [desc copy];
-        CFRetain(iosurface);
-        tex->_iosurface = iosurface;
-        tex->_iosurfacePlane = plane;
-        tex->_bytesPerRow = bpr;
-        tex->_plane1BytesPerRow = plane1Bpr;
-        tex->_bytesPerImage = (NSUInteger)planeBytes;
-        tex->_bufferOffset = (NSUInteger)planeOffsetFromPage;
-        tex->_nmPixelFormat = fmt;
-        tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
-        nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
-        return tex;
+            NmV2ResourceInfo plane1Info{};
+            if (bindBiPlanarYCbCr) {
+                if (nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
+                                               root->_res.token_kind, root->_res.token_flags,
+                                               NM_RES_EXTERNAL_IOSURFACE, p1OffPage, p1Bytes,
+                                               plane1Fmt, uvW, effUvH, (uint32_t)plane1Bpr,
+                                               &plane1Info) != NM_V2_OK ||
+                    plane1Info.token_id == 0 || plane1Info.gpu_va == 0ULL) {
+                    nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "ycbcr_plane1_err", desc, fmt, -1);
+                    nm_v2_resource_destroy(st->_dev, activeInfo.token_id, activeInfo.token_generation,
+                                           activeInfo.token_kind, activeInfo.token_flags);
+                    [st _releaseIoSurfaceRoot:root];
+                    return nil;
+                }
+            }
+
+            st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
+            NMV2Texture *tex = [[NMV2Texture alloc] init];
+            tex->_device = (id<MTLDevice>)self;
+            tex->_backendBox = st->_backendBox;
+            tex->_res = activeInfo;
+            tex->_iosurfaceRoot = root;
+            tex->_physRange = p0PhysRange;
+            tex->_plane1PhysRange = p1PhysRange;
+            tex->_plane1Res = plane1Info;
+            tex->_desc = [desc copy];
+            CFRetain(iosurface);
+            tex->_iosurface = iosurface;
+            tex->_iosurfacePlane = plane;
+            tex->_bytesPerRow = bpr;
+            tex->_plane1BytesPerRow = plane1Bpr;
+            tex->_bytesPerImage = (NSUInteger)planeBytes;
+            tex->_bufferOffset = (NSUInteger)planeOffsetFromPage;
+            tex->_nmPixelFormat = fmt;
+            tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
+            nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+            return tex;
+        }
     }
 
     // ========================================================================
@@ -31896,6 +31958,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     if (needDirectRoot) {
         const BOOL wantRo = nm_v2_is_strict_ro_texture_usage(desc.usage);
         int32_t dRc = NM_V2_OK;
+        BOOL dAliasConflict = NO;
         directRoot = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
                                               iosurface:iosurface
                                         pageAlignedBase:pageAlignedBase
@@ -31906,8 +31969,23 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                                  height:(uint32_t)desc.height
                                             strideBytes:(uint32_t)(p0NeedsShadow ? plane1Bpr : bpr)
                                         wantGpuReadOnly:wantRo
-                                                  outRc:&dRc];
-        if (!directRoot) {
+                                                  outRc:&dRc
+                                       outAliasConflict:&dAliasConflict];
+        if (!directRoot && !wantRo && dAliasConflict) {
+            const uint32_t p0Bpp = bindBiPlanarYCbCr
+                ? ((ycbcrFmt == NM_FMT_YCBCR_P010) ? 2u : 1u)
+                : nm_v2_bytes_per_pixel(fmt);
+            const uint32_t p1Bpp = (ycbcrFmt == NM_FMT_YCBCR_P010) ? 4u : 2u;
+            const BOOL p0Ok = p0NeedsShadow || nm_v2_validate_iosurface_plane_rows(
+                bpr, planeHeight, planeBytes, desc.width, desc.height, p0Bpp, YES, &p0LastRowBytes);
+            const BOOL p1Ok = !bindBiPlanarYCbCr || p1NeedsShadow || nm_v2_validate_iosurface_plane_rows(
+                plane1Bpr, plane1Height, p1Bytes, (NSUInteger)uvW, (NSUInteger)effUvH, p1Bpp, YES, &p1LastRowBytes);
+            if (p0Ok && p1Ok) {
+                p0NeedsShadow = YES;
+                p1NeedsShadow = bindBiPlanarYCbCr;
+            }
+        }
+        if (!directRoot && ((!p0NeedsShadow) || (bindBiPlanarYCbCr && !p1NeedsShadow))) {
             st->_diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "shadow_mixed_direct_err", desc, fmt, dRc, st->_dev);
             return nil;
@@ -32095,7 +32173,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     const uint64_t totalPinBytes = (headSlack + (uint64_t)allocSize + pageMask) & ~pageMask;
     if (totalPinBytes == 0ULL || totalPinBytes > UINT64_MAX - pageAlignedBase) return nil;
     const uint64_t sliceOffsetFromPage = headSlack + relBase;
-    const BOOL sliceNeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, sliceOffsetFromPage);
+    BOOL sliceNeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, sliceOffsetFromPage);
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     const uint32_t bpp = nm_v2_bytes_per_pixel(fmt);
     const NSUInteger reqMips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
@@ -32120,6 +32198,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     if (!sliceNeedsShadow) {
         const BOOL wantRo = nm_v2_is_strict_ro_texture_usage(desc.usage);
         int32_t rootRc = NM_V2_OK;
+        BOOL aliasConflict = NO;
         NMV2IoSurfaceRoot *root = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
                                                            iosurface:iosurface
                                                      pageAlignedBase:pageAlignedBase
@@ -32130,37 +32209,45 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                                               height:(uint32_t)desc.height
                                                          strideBytes:(uint32_t)bpr
                                                      wantGpuReadOnly:wantRo
-                                                               outRc:&rootRc];
-        if (!root) {
+                                                               outRc:&rootRc
+                                                    outAliasConflict:&aliasConflict];
+        if (!root && !wantRo && aliasConflict &&
+            nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, sliceAccessible, desc.width, desc.height,
+                                                bpp, YES, &sliceLastRowBytes)) {
+            sliceNeedsShadow = YES;
+        }
+        if (!root && !sliceNeedsShadow) {
             return nil;
         }
-        NmV2ResourceInfo activeInfo{};
-        if (nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
-                                       root->_res.token_kind, root->_res.token_flags,
-                                       NM_RES_EXTERNAL_IOSURFACE, sliceOffsetFromPage, sliceAccessible,
-                                       fmt, (uint32_t)desc.width, (uint32_t)desc.height,
-                                       (uint32_t)bpr, &activeInfo) != NM_V2_OK) {
-            [st _releaseIoSurfaceRoot:root];
-            return nil;
+        if (root) {
+            NmV2ResourceInfo activeInfo{};
+            if (nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
+                                           root->_res.token_kind, root->_res.token_flags,
+                                           NM_RES_EXTERNAL_IOSURFACE, sliceOffsetFromPage, sliceAccessible,
+                                           fmt, (uint32_t)desc.width, (uint32_t)desc.height,
+                                           (uint32_t)bpr, &activeInfo) != NM_V2_OK) {
+                [st _releaseIoSurfaceRoot:root];
+                return nil;
+            }
+            st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
+            NMV2Texture *tex = [[NMV2Texture alloc] init];
+            tex->_device = (id<MTLDevice>)self;
+            tex->_backendBox = st->_backendBox;
+            tex->_res = activeInfo;
+            tex->_iosurfaceRoot = root;
+            tex->_physRange = slicePhysRange;
+            tex->_desc = [desc copy];
+            CFRetain(iosurface);
+            tex->_iosurface = iosurface;
+            tex->_iosurfacePlane = plane;
+            tex->_bytesPerRow = bpr;
+            tex->_bytesPerImage = (NSUInteger)sliceAccessible;
+            tex->_bufferOffset = (NSUInteger)sliceOffsetFromPage;
+            tex->_nmPixelFormat = fmt;
+            tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
+            nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+            return tex;
         }
-        st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
-        NMV2Texture *tex = [[NMV2Texture alloc] init];
-        tex->_device = (id<MTLDevice>)self;
-        tex->_backendBox = st->_backendBox;
-        tex->_res = activeInfo;
-        tex->_iosurfaceRoot = root;
-        tex->_physRange = slicePhysRange;
-        tex->_desc = [desc copy];
-        CFRetain(iosurface);
-        tex->_iosurface = iosurface;
-        tex->_iosurfacePlane = plane;
-        tex->_bytesPerRow = bpr;
-        tex->_bytesPerImage = (NSUInteger)sliceAccessible;
-        tex->_bufferOffset = (NSUInteger)sliceOffsetFromPage;
-        tex->_nmPixelFormat = fmt;
-        tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
-        nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
-        return tex;
     }
 
     // #510: Non-64B-aligned non-zero slice -> 64B-pitched GPU shadow root keyed by physical range!

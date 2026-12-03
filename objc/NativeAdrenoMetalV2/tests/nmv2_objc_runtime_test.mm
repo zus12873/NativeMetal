@@ -4581,6 +4581,92 @@ static void test_occlusion_query_validation_dedup_batching_and_lazy_scratch(id<M
     }
 }
 
+// Regression test for WindowServer AirPlay virtual display SIGABRT:
+// When a 64B-aligned IOSurface is first imported with strict RO usage (ShaderRead = 0x1, mapped
+// coherent WB-IS in the process VM) and while that RO texture is still active a second caller
+// imports the SAME IOSurface with RW usage (ShaderRead | RenderTarget = 0x5, requiring NC-OS),
+// the kernel VM forbids conflicting aliasClass mappings (BO_MAP kIOReturnBadArgument).
+// NativeAdrenoMetalV2 must transparently fall back to owned RW shadow backing (never nil) while
+// the active RO root lives, mark the IOSurfaceID RW-seen so the RO root destroys immediately on
+// release (skipping the 5s idle LRU), and promote subsequent RO+RW pairs to zero-copy direct RW.
+static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) {
+    const NSUInteger w = 256;
+    const NSUInteger h = 64;
+    const NSUInteger bpr = w * 4; // 1024 B (64B-aligned, like WindowServer 2252x1440 stride=9216)
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @(w),
+        (id)kIOSurfaceHeight: @(h),
+        (id)kIOSurfaceBytesPerElement: @(4),
+        (id)kIOSurfaceBytesPerRow: @(bpr),
+        (id)kIOSurfaceAllocSize: @(bpr * h),
+        (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
+        (id)kIOSurfaceIsGlobal: @YES,
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    assert(surf != nullptr);
+
+    MTLTextureDescriptor *roDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:w
+                                                                                     height:h
+                                                                                  mipmapped:NO];
+    roDesc.usage = MTLTextureUsageShaderRead;
+    roDesc.storageMode = MTLStorageModeShared;
+
+    MTLTextureDescriptor *rwDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:w
+                                                                                     height:h
+                                                                                  mipmapped:NO];
+    rwDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    rwDesc.storageMode = MTLStorageModeShared;
+
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+
+    @autoreleasepool {
+        // 1. Active RO import first (direct WB-IS).
+        id<MTLTexture> roTex = [dev newTextureWithDescriptor:roDesc iosurface:surf plane:0];
+        assert(roTex != nil);
+
+        // 2. Concurrent RW import on the exact same IOSurface while roTex is still live!
+        //    Must succeed via shadow fallback instead of returning nil (WindowServer SIGABRT).
+        id<MTLTexture> rwTex = [dev newTextureWithDescriptor:rwDesc iosurface:surf plane:0];
+        assert(rwTex != nil);
+        assert(rwTex.iosurface == surf);
+        assert(rwTex.width == w && rwTex.height == h);
+
+        // 3. Submit a render pass clearing rwTex + read roTex in a subsequent command buffer.
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rwTex;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        assert(enc != nil);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+        roTex = nil;
+        rwTex = nil;
+    }
+
+    // 4. After both release, the surface is in _rwSeenIoSurfaceIds: a fresh RO import must map
+    //    RW directly so a concurrent RW import succeeds on the direct zero-copy path too.
+    @autoreleasepool {
+        id<MTLTexture> roTex2 = [dev newTextureWithDescriptor:roDesc iosurface:surf plane:0];
+        assert(roTex2 != nil);
+        id<MTLTexture> rwTex2 = [dev newTextureWithDescriptor:rwDesc iosurface:surf plane:0];
+        assert(rwTex2 != nil);
+        roTex2 = nil;
+        rwTex2 = nil;
+    }
+
+    CFRelease(surf);
+    printf("PASS: IOSurface active RO -> concurrent RW shadow fallback and RW-seen promotion\n");
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -4636,6 +4722,7 @@ int main() {
         NMV2_RUN_TEST(test_r14_batched_indexed_draws_did_modify_and_async_gl_flush, dev);
         NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
+        NMV2_RUN_TEST(test_iosurface_active_ro_then_rw_shadow_fallback, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
