@@ -5685,8 +5685,9 @@ nmv2_ios_root_unlocked:
         }
         const uint64_t nowNs = nm_v2_uptime_ns();
         BOOL rejectedOverlap = NO;
+        const BOOL rootIsRo = ((root->_gpuAccessMask & 2u) == 0u);
         BOOL rootSeenRw = NO;
-        if (root->_iosurfaceId != 0u) {
+        if (rootIsRo && root->_iosurfaceId != 0u) {
             auto rwIt = _rwSeenIoSurfaces.find(root->_iosurfaceId);
             if (rwIt != _rwSeenIoSurfaces.end()) {
                 const NMV2RwSeenIdentity &seen = rwIt->second;
@@ -5698,11 +5699,13 @@ nmv2_ios_root_unlocked:
                 }
             }
         }
+        // Only skip idle LRU when an RO root's surface has been promoted to RW (so the WB-IS
+        // alias destroys immediately). Already-RW roots safely enter the R5 idle LRU.
         BOOL eligibleForIdle =
             cacheCandidate && hasExtOwner && surfaceNonVolatile && (_ioSurfaceSweepTimer != nil) &&
             !_ioSurfaceCacheClosing && !_ioSurfaceCacheFaulted &&
             (root->_cacheEpoch == _ioSurfaceCacheEpoch) &&
-            !rootSeenRw;
+            !(rootIsRo && rootSeenRw);
         if (eligibleForIdle) {
             const uint64_t rootEnd = root->_pageAlignedBase + root->_totalPinBytes;
             for (NMV2IoSurfaceRoot *other in _liveIoSurfaceRoots) {
