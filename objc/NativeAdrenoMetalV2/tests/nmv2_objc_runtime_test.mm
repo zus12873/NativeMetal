@@ -76,6 +76,10 @@ extern "C" id<MTLFunction> nm_v2_host_test_make_glir_function(id<MTLDevice> devi
                                                               MTLFunctionType fnType);
 
 extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex);
+extern "C" uint32_t nm_v2_host_test_set_chip_id(id<MTLDevice> device, uint32_t chipId);
+extern "C" uint32_t nm_v2_host_test_air_compile_flags(id<MTLDevice> device,
+                                                     BOOL isFragment,
+                                                     uint32_t rasterSampleCount);
 extern "C" BOOL nm_v2_host_test_texture_pack_a740_desc(id<MTLTexture> tex, uint32_t outDwords[16]);
 extern "C" void nm_v2_host_test_owned_pool_stats(id<MTLDevice> device,
                                                  uint64_t *outHits,
@@ -3194,6 +3198,146 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
     printf("PASS: test_r7_single_sample_and_staging_pool\n");
 }
 
+static void test_chip_aware_single_sample_and_air_flags(id<MTLDevice> dev) {
+    const char *origSS = getenv("NATIVE_METAL_SINGLE_SAMPLE");
+    const bool hadOrigSS = (origSS != nullptr);
+    const std::string savedSS = origSS ? std::string(origSS) : std::string();
+    const char *origT2 = getenv("NATIVE_METAL_TIER2_ARGBUF");
+    const bool hadOrigT2 = (origT2 != nullptr);
+    const std::string savedT2 = origT2 ? std::string(origT2) : std::string();
+    const uint32_t origChipId = nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_740);
+    auto restoreAll = [&]() {
+        (void)nm_v2_host_test_set_chip_id(dev, origChipId);
+        if (hadOrigSS) setenv("NATIVE_METAL_SINGLE_SAMPLE", savedSS.c_str(), 1);
+        else unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+        if (hadOrigT2) setenv("NATIVE_METAL_TIER2_ARGBUF", savedT2.c_str(), 1);
+        else unsetenv("NATIVE_METAL_TIER2_ARGBUF");
+    };
+
+    const uint32_t kBaseFlags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+    const uint32_t kA740VsDefault = kBaseFlags | NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF;
+    const uint32_t kA740FsDefault = kA740VsDefault | NM_AIR_FLAG_FS_DESC_SET_1;
+    const uint32_t kA750VsDefault = kBaseFlags | NM_AIR_FLAG_TIER2_ARGBUF;
+    const uint32_t kA750FsDefault = kA750VsDefault | NM_AIR_FLAG_FS_DESC_SET_1;
+
+    MTLTextureDescriptor *msDesc = [[MTLTextureDescriptor alloc] init];
+    msDesc.textureType = MTLTextureType2DMultisample;
+    msDesc.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    msDesc.width = 128;
+    msDesc.height = 128;
+    msDesc.sampleCount = 4;
+    msDesc.storageMode = MTLStorageModePrivate;
+    msDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+
+    MTLTextureDescriptor *ssDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:128
+                                                                                     height:128
+                                                                                  mipmapped:NO];
+    ssDesc.storageMode = MTLStorageModePrivate;
+    ssDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+
+    SEL reqBprSel = sel_registerName("requiredLinearTextureBytesPerRowForDescriptor:");
+    auto reqBpr = [&](MTLTextureDescriptor *d) -> NSUInteger {
+        return ((NSUInteger (*)(id, SEL, MTLTextureDescriptor *))objc_msgSend)(dev, reqBprSel, d);
+    };
+
+    MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
+    hd.size = 4 * 1024 * 1024;
+    hd.storageMode = MTLStorageModePrivate;
+    id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+    assert(heap != nil);
+
+    // 1. Adreno 740 (0x43050a01): default SINGLE_SAMPLE=YES, TIER2_ARGBUF=YES.
+    unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    unsetenv("NATIVE_METAL_TIER2_ARGBUF");
+    (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_740);
+    assert(nm_v2_host_test_air_compile_flags(dev, NO, 1u) == kA740VsDefault);
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 1u) == kA740FsDefault);
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 2u) == kA740FsDefault);
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 4u) == kA740FsDefault);
+
+    // Empty env strings must fall back to chip default (A740 -> single-sample ON, tier2 ON).
+    setenv("NATIVE_METAL_SINGLE_SAMPLE", "", 1);
+    setenv("NATIVE_METAL_TIER2_ARGBUF", "", 1);
+    assert(nm_v2_host_test_air_compile_flags(dev, NO, 1u) == kA740VsDefault);
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 4u) == kA740FsDefault);
+    unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    unsetenv("NATIVE_METAL_TIER2_ARGBUF");
+
+    const MTLSizeAndAlign a740SsHeap = [dev heapTextureSizeAndAlignWithDescriptor:ssDesc];
+    const MTLSizeAndAlign a740MsHeap = [dev heapTextureSizeAndAlignWithDescriptor:msDesc];
+    assert(a740MsHeap.size == a740SsHeap.size);
+    assert(reqBpr(msDesc) == reqBpr(ssDesc));
+    id<MTLTexture> a740DevMs = [dev newTextureWithDescriptor:msDesc];
+    id<MTLTexture> a740HeapMs = [heap newTextureWithDescriptor:msDesc];
+    assert(a740DevMs != nil && a740HeapMs != nil);
+    assert(nm_v2_host_test_texture_hw_sample_count(a740DevMs) == 1u);
+    assert(nm_v2_host_test_texture_hw_sample_count(a740HeapMs) == 1u);
+
+    // Explicit env overrides on A740.
+    setenv("NATIVE_METAL_SINGLE_SAMPLE", "0", 1);
+    assert(nm_v2_host_test_air_compile_flags(dev, NO, 1u) == kA750VsDefault);
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 1u) == kA750FsDefault);
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 2u) == (kA750FsDefault | NM_AIR_FLAG_RASTER_SAMPLES_2));
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 4u) == (kA750FsDefault | NM_AIR_FLAG_RASTER_SAMPLES_4));
+    id<MTLTexture> a740OverrideMs = [heap newTextureWithDescriptor:msDesc];
+    assert(a740OverrideMs != nil && nm_v2_host_test_texture_hw_sample_count(a740OverrideMs) == 4u);
+    unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+
+    setenv("NATIVE_METAL_TIER2_ARGBUF", "0", 1);
+    assert(nm_v2_host_test_air_compile_flags(dev, NO, 1u) == (kBaseFlags | NM_AIR_FLAG_SINGLE_SAMPLE));
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 1u) ==
+           (kBaseFlags | NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_FS_DESC_SET_1));
+    setenv("NATIVE_METAL_TIER2_ARGBUF", "1", 1);
+    assert(nm_v2_host_test_air_compile_flags(dev, NO, 1u) == kA740VsDefault);
+    unsetenv("NATIVE_METAL_TIER2_ARGBUF");
+
+    // 2. Adreno 750 (0x43051401): default SINGLE_SAMPLE=NO, TIER2_ARGBUF=YES.
+    (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_750);
+    assert(nm_v2_host_test_air_compile_flags(dev, NO, 1u) == kA750VsDefault);
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 1u) == kA750FsDefault);
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 2u) == (kA750FsDefault | NM_AIR_FLAG_RASTER_SAMPLES_2));
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 4u) == (kA750FsDefault | NM_AIR_FLAG_RASTER_SAMPLES_4));
+
+    setenv("NATIVE_METAL_SINGLE_SAMPLE", "", 1);
+    assert(nm_v2_host_test_air_compile_flags(dev, NO, 1u) == kA750VsDefault);
+    unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+
+    const MTLSizeAndAlign a750SsHeap = [dev heapTextureSizeAndAlignWithDescriptor:ssDesc];
+    const MTLSizeAndAlign a750MsHeap = [dev heapTextureSizeAndAlignWithDescriptor:msDesc];
+    assert(a750MsHeap.size >= a750SsHeap.size * 3);
+    assert(reqBpr(msDesc) > reqBpr(ssDesc));
+    id<MTLTexture> a750DevMs = [dev newTextureWithDescriptor:msDesc];
+    id<MTLTexture> a750HeapMs = [heap newTextureWithDescriptor:msDesc];
+    assert(a750DevMs != nil && a750HeapMs != nil);
+    assert(nm_v2_host_test_texture_hw_sample_count(a750DevMs) == 4u);
+    assert(nm_v2_host_test_texture_hw_sample_count(a750HeapMs) == 4u);
+    assert(nm_v2_host_test_texture_layout(a750DevMs) != NM_LAYOUT_UBWC_4);
+
+    // Explicit env overrides on A750.
+    setenv("NATIVE_METAL_SINGLE_SAMPLE", "1", 1);
+    assert(nm_v2_host_test_air_compile_flags(dev, NO, 1u) == kA740VsDefault);
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 4u) == kA740FsDefault);
+    id<MTLTexture> a750OverrideSs = [dev newTextureWithDescriptor:msDesc];
+    id<MTLTexture> a750OverrideHeapSs = [heap newTextureWithDescriptor:msDesc];
+    assert(a750OverrideSs != nil && nm_v2_host_test_texture_hw_sample_count(a750OverrideSs) == 1u);
+    assert(a750OverrideHeapSs != nil && nm_v2_host_test_texture_hw_sample_count(a750OverrideHeapSs) == 1u);
+    unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+
+    setenv("NATIVE_METAL_TIER2_ARGBUF", "0", 1);
+    assert(nm_v2_host_test_air_compile_flags(dev, NO, 1u) == kBaseFlags);
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 1u) == (kBaseFlags | NM_AIR_FLAG_FS_DESC_SET_1));
+    unsetenv("NATIVE_METAL_TIER2_ARGBUF");
+
+    // 3. Unknown/zero chip_id falls back to Adreno 740 default (SINGLE_SAMPLE=YES, TIER2_ARGBUF=YES).
+    (void)nm_v2_host_test_set_chip_id(dev, 0u);
+    assert(nm_v2_host_test_air_compile_flags(dev, NO, 1u) == kA740VsDefault);
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 1u) == kA740FsDefault);
+
+    restoreAll();
+    printf("PASS: test_chip_aware_single_sample_and_air_flags\n");
+}
+
 #if !defined(NM_V2_NO_AIR_COMPILER)
 static void test_r9_air_compiler_idle_teardown(void) {
     const char *origEnv = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
@@ -4861,6 +5005,7 @@ int main() {
         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);
         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
+        NMV2_RUN_TEST(test_chip_aware_single_sample_and_air_flags, dev);
 #if !defined(NM_V2_NO_AIR_COMPILER)
         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
 #endif

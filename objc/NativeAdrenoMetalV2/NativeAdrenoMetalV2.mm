@@ -941,17 +941,56 @@ static inline BOOL nm_v2_disable_multi_draw(void) {
     return sDisabled;
 }
 
-// R7 Fix 1: Opt-in NATIVE_METAL_SINGLE_SAMPLE=1 lowers 2x/4x MSAA backing/PSOs/passes to 1x.
-// Default NO on OPD2404 / Adreno 750 so native 2x/4x MSAA, heap MSAA layouts, and MSAA texture
-// copies preserve exact sample counts without single-sample lowering mismatches.
-static inline BOOL nm_v2_single_sample_enabled(void) {
+// R7 Fix 1: Chip-aware single-sample MSAA lowering (2x/4x backing/PSOs/passes -> 1x).
+// Explicit NATIVE_METAL_SINGLE_SAMPLE ("0" -> NO, non-empty non-"0" -> YES) always wins.
+// Otherwise default YES on Adreno 740 (0x43050a01 / unknown) and NO on Adreno 750 (0x43051401),
+// where native 2x/4x MSAA, heap MSAA layouts, and MSAA texture copies preserve exact sample counts.
+static inline BOOL nm_v2_single_sample_enabled(uint32_t chipId) {
     const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
-    return (env != nullptr && env[0] != '\0' && strcmp(env, "0") != 0) ? YES : NO;
+    if (env != nullptr && env[0] != '\0') {
+        return (strcmp(env, "0") != 0) ? YES : NO;
+    }
+    return (chipId == NM_ADRENO750_CHIP_ID) ? NO : YES;
 }
-static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested) {
+static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chipId) {
     const NSUInteger s = requested ? requested : 1;
-    return (nm_v2_single_sample_enabled() && s > 1) ? 1 : s;
+    return (nm_v2_single_sample_enabled(chipId) && s > 1) ? 1 : s;
 }
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+static inline BOOL nm_v2_tier2_argbuf_enabled(id<MTLDevice> airDev) {
+    const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
+    if (e != nullptr && e[0] != '\0') {
+        return (strcmp(e, "0") != 0) ? YES : NO;
+    }
+    return (!airDev || [airDev argumentBuffersSupport] == MTLArgumentBuffersTier2) ? YES : NO;
+}
+static inline uint32_t nm_v2_air_compile_flags(uint32_t chipId,
+                                               id<MTLDevice> airDev,
+                                               BOOL isFragment,
+                                               uint32_t rasterSampleCount) {
+    uint32_t flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+    const BOOL singleSampleMode = nm_v2_single_sample_enabled(chipId);
+    if (singleSampleMode) {
+        flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
+    }
+    if (nm_v2_tier2_argbuf_enabled(airDev)) {
+        flags |= NM_AIR_FLAG_TIER2_ARGBUF;
+    }
+    if (isFragment) {
+        // Phase 3 Layer 8A: Isolate Fragment bindless descriptors in desc_set=1 (SP_GFX_BINDLESS_BASE[1])
+        // so VS [[buffer(0)]]/[[texture(0)]] and FS [[buffer(0)]]/[[texture(0)]] NEVER collide!
+        flags |= NM_AIR_FLAG_FS_DESC_SET_1;
+        if (!singleSampleMode) {
+            if (rasterSampleCount == 2u) {
+                flags |= NM_AIR_FLAG_RASTER_SAMPLES_2;
+            } else if (rasterSampleCount == 4u) {
+                flags |= NM_AIR_FLAG_RASTER_SAMPLES_4;
+            }
+        }
+    }
+    return flags;
+}
+#endif
 
 static inline uint32_t nm_v2_map_sampler_addr(MTLSamplerAddressMode m) {
     switch (m) {
@@ -8235,6 +8274,22 @@ static inline NmV2Device *nm_v2_dev_ptr(id device, NMV2BackendBox *box) {
     return (st && st->_dev) ? st->_dev : nullptr;
 }
 
+static inline uint32_t nm_v2_state_chip_id(NMV2DeviceState *st) {
+    return (st && st->_devInfo.chip_id) ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID;
+}
+
+static inline uint32_t nm_v2_device_chip_id(id device, NMV2BackendBox *box) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (st && st->_devInfo.chip_id) return st->_devInfo.chip_id;
+    if (box && box->_dev) {
+        NmV2DeviceInfo info{};
+        if (nm_v2_device_get_info(box->_dev, &info) == NM_V2_OK && info.chip_id) {
+            return info.chip_id;
+        }
+    }
+    return NM_ADRENO740_CHIP_ID;
+}
+
 @implementation NMV2TransientBO
 - (void)dealloc {
     if (_sharedArena && _poolEligible && _res.token_id != 0) {
@@ -14059,7 +14114,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
-    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount);
+    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_device_chip_id(_device, _backendBox));
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     if (fmt == NM_FMT_NONE) return nil;
     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
@@ -15858,31 +15913,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 (fn->_specializedName && fn->_specializedName.length > 0) ? fn->_specializedName : fn->_name;
             req.function_name = bundle.internNS(entrySym);
         }
-        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
-        const BOOL singleSampleMode = nm_v2_single_sample_enabled();
-        if (singleSampleMode) {
-            req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
-        }
-        static const BOOL sTier2ArgbufEnv = []() {
-            const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
-            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-        }();
-        id<MTLDevice> airDev = fn->_device;
-        if (sTier2ArgbufEnv || (airDev && [airDev argumentBuffersSupport] == MTLArgumentBuffersTier2)) {
-            req.flags |= NM_AIR_FLAG_TIER2_ARGBUF;
-        }
-        if (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1) {
-            // Phase 3 Layer 8A: Isolate Fragment bindless descriptors in desc_set=1 (SP_GFX_BINDLESS_BASE[1])
-            // so VS [[buffer(0)]]/[[texture(0)]] and FS [[buffer(0)]]/[[texture(0)]] NEVER collide!
-            req.flags |= NM_AIR_FLAG_FS_DESC_SET_1;
-            if (!singleSampleMode) {
-                if (rasterSampleCount == 2u) {
-                    req.flags |= NM_AIR_FLAG_RASTER_SAMPLES_2;
-                } else if (rasterSampleCount == 4u) {
-                    req.flags |= NM_AIR_FLAG_RASTER_SAMPLES_4;
-                }
-            }
-        }
+        const uint32_t chipId = nm_v2_state_chip_id(st);
+        const BOOL isFrag = (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1);
+        req.flags = nm_v2_air_compile_flags(chipId, fn->_device, isFrag, rasterSampleCount);
         if (hasLocalOverride) {
             req.local_size_override[0] = localSizeOverride[0];
             req.local_size_override[1] = localSizeOverride[1];
@@ -30662,7 +30695,7 @@ static inline Class nm_v2_device_superclass(void) {
 - (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescriptor *)desc {
     if (!desc) return 256;
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
-    const uint32_t samples = (uint32_t)nm_v2_effective_sample_count(desc.sampleCount);
+    const uint32_t samples = (uint32_t)nm_v2_effective_sample_count(desc.sampleCount, nm_v2_state_chip_id(nm_v2_state(self)));
     return (NSUInteger)nm_v2_required_linear_bytes_per_row_msaa(fmt, (uint32_t)desc.width, samples);
 }
 - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
@@ -31117,7 +31150,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         nm_v2_log_nil_tex("newTextureWithDescriptor:", "unsupported_sample_count", desc, 0, 0);
         return nil;
     }
-    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount);
+    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_state_chip_id(st));
 
     // Phase 3 Layer 3: Automatically enable Adreno 740 UBWC 4.0 lossless bandwidth compression
     // for owned GPU-only MTLStorageModePrivate single-mip 1x 2D textures (width >= 16).
@@ -31450,7 +31483,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     // Phase 3 Layer 5: allow 1x/2x/4x MSAA; Contract 7 rejects unsupported sample counts (e.g. 3/8).
     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
-    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount);
+    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_state_chip_id(st));
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     if (fmt == NM_FMT_NONE || (nm_v2_is_bc_format(fmt) != 0u && sampleCount > 1)) {
         nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
@@ -32454,7 +32487,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) {
         return MTLSizeAndAlign{ 0, 4096u };
     }
-    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount);
+    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_state_chip_id(nm_v2_state(self)));
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     if (fmt == NM_FMT_NONE) return MTLSizeAndAlign{ 0, 4096u };
     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
@@ -35241,7 +35274,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     }
     if (!synthesizedEmptyDepthFs) {
         const BOOL fsHasAirSource = fnHasAirSource(fsFn);
-        const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount);
+        const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount, nm_v2_state_chip_id(st));
         const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
         if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
             NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
@@ -35590,7 +35623,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
         return nil;
     }
-    const uint32_t sampleCount = (uint32_t)nm_v2_effective_sample_count(reqSampleCount);
+    const uint32_t sampleCount = (uint32_t)nm_v2_effective_sample_count(reqSampleCount, nm_v2_state_chip_id(st));
     BOOL logicOpEnabled = NO;
     uint32_t logicOpCode = 3u; // Default COPY if logicOperation getter is unavailable
     {
@@ -36671,6 +36704,23 @@ extern "C" void nm_v2_host_test_set_registry_id(id<MTLDevice> device, uint64_t r
     NMV2DeviceState *state = nm_v2_state(device);
     if (state) state->_registryID = registryID;
 }
+
+extern "C" uint32_t nm_v2_host_test_set_chip_id(id<MTLDevice> device, uint32_t chipId) {
+    NMV2DeviceState *state = nm_v2_state(device);
+    if (!state) return 0u;
+    const uint32_t prev = state->_devInfo.chip_id;
+    state->_devInfo.chip_id = chipId;
+    return prev;
+}
+
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+extern "C" uint32_t nm_v2_host_test_air_compile_flags(id<MTLDevice> device,
+                                                     BOOL isFragment,
+                                                     uint32_t rasterSampleCount) {
+    NMV2DeviceState *state = nm_v2_state(device);
+    return nm_v2_air_compile_flags(nm_v2_state_chip_id(state), device, isFragment, rasterSampleCount);
+}
+#endif
 
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {
     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:0];
