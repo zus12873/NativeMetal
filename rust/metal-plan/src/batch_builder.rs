@@ -5793,9 +5793,26 @@ impl CommandPlan {
                         );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
+                    let is_bc = bw > 1 || bh > 1;
+                    // Origin on a block edge; a size that is not whole blocks covers the blocks it
+                    // touches (Apple driver behaviour), which stay inside the texture's block grid.
+                    if is_bc && ((origin_x % bw) != 0 || (origin_y % bh) != 0) {
+                        return Err(EmitStatus::InvalidArgument.into());
+                    }
                     let copy_bx = (copy_width + bw - 1) / bw;
                     let copy_by = (copy_height + bh - 1) / bh;
                     let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
+                    let end_x_blocks = (u64::from(origin_x)
+                        + u64::from(copy_width)
+                        + u64::from(bw - 1))
+                        / u64::from(bw);
+                    let min_tex_row = end_x_blocks.saturating_mul(u64::from(bpp));
+                    if u64::from(src_bytes_per_row) < row_bytes
+                        || eff_stride == 0
+                        || u64::from(eff_stride) < min_tex_row
+                    {
+                        return Err(EmitStatus::InvalidArgument.into());
+                    }
                     let buf_span = u64::from(copy_by.saturating_sub(1))
                         .checked_mul(u64::from(src_bytes_per_row))
                         .and_then(|v| v.checked_add(row_bytes))
@@ -5816,6 +5833,23 @@ impl CommandPlan {
                             dst_tex_byte_offset, dst_desc.gpu_addr.size_bytes
                         );
                         return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    if is_bc && dst_desc.layout == ImageLayout::Linear as u16 {
+                        let end_y_blocks = (u64::from(origin_y)
+                            + u64::from(copy_height)
+                            + u64::from(bh - 1))
+                            / u64::from(bh);
+                        let tex_span = end_y_blocks
+                            .saturating_sub(1)
+                            .checked_mul(u64::from(eff_stride))
+                            .and_then(|v| v.checked_add(min_tex_row))
+                            .ok_or(EmitStatus::BoundsOverflow)?;
+                        if dst_tex_byte_offset
+                            .checked_add(tex_span)
+                            .is_none_or(|e| e > dst_desc.gpu_addr.size_bytes)
+                        {
+                            return Err(EmitStatus::BoundsOverflow.into());
+                        }
                     }
                     if dst_desc.layout == ImageLayout::Ubwc4 as u16 && dst_tex_byte_offset != 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
@@ -5940,9 +5974,26 @@ impl CommandPlan {
                         );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
+                    let is_bc = bw > 1 || bh > 1;
+                    // Origin on a block edge; a size that is not whole blocks covers the blocks it
+                    // touches (Apple driver behaviour), which stay inside the texture's block grid.
+                    if is_bc && ((origin_x % bw) != 0 || (origin_y % bh) != 0) {
+                        return Err(EmitStatus::InvalidArgument.into());
+                    }
                     let copy_bx = (copy_width + bw - 1) / bw;
                     let copy_by = (copy_height + bh - 1) / bh;
                     let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
+                    let end_x_blocks = (u64::from(origin_x)
+                        + u64::from(copy_width)
+                        + u64::from(bw - 1))
+                        / u64::from(bw);
+                    let min_tex_row = end_x_blocks.saturating_mul(u64::from(bpp));
+                    if u64::from(dst_bytes_per_row) < row_bytes
+                        || eff_stride == 0
+                        || u64::from(eff_stride) < min_tex_row
+                    {
+                        return Err(EmitStatus::InvalidArgument.into());
+                    }
                     let buf_span = u64::from(copy_by.saturating_sub(1))
                         .checked_mul(u64::from(dst_bytes_per_row))
                         .and_then(|v| v.checked_add(row_bytes))
@@ -5959,6 +6010,23 @@ impl CommandPlan {
                     }
                     if src_tex_byte_offset > src_desc.gpu_addr.size_bytes {
                         return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    if is_bc && src_desc.layout == ImageLayout::Linear as u16 {
+                        let end_y_blocks = (u64::from(origin_y)
+                            + u64::from(copy_height)
+                            + u64::from(bh - 1))
+                            / u64::from(bh);
+                        let tex_span = end_y_blocks
+                            .saturating_sub(1)
+                            .checked_mul(u64::from(eff_stride))
+                            .and_then(|v| v.checked_add(min_tex_row))
+                            .ok_or(EmitStatus::BoundsOverflow)?;
+                        if src_tex_byte_offset
+                            .checked_add(tex_span)
+                            .is_none_or(|e| e > src_desc.gpu_addr.size_bytes)
+                        {
+                            return Err(EmitStatus::BoundsOverflow.into());
+                        }
                     }
                     if src_desc.layout == ImageLayout::Ubwc4 as u16 && src_tex_byte_offset != 0 {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
@@ -6053,8 +6121,9 @@ impl CommandPlan {
                 } => {
                     let tex_idx = ensure_res(texture, &mut resources, res_index_by_id)?;
                     let desc = resources[tex_idx as usize];
-                    // Contract 7: reject UBWC/tiled/depth mipmap generation honestly.
+                    // Contract 7: reject UBWC/tiled/depth/compressed mipmap generation honestly.
                     if desc.layout != ImageLayout::Linear as u16
+                        || crate::layout::is_compressed_format(desc.pixel_format)
                         || desc.pixel_format == PixelFormat::Depth16Unorm as u16
                         || desc.pixel_format == PixelFormat::Depth32Float as u16
                         || desc.pixel_format == PixelFormat::Stencil8 as u16

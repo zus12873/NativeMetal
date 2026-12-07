@@ -1436,6 +1436,28 @@ fn resource_alloc_impl(
     if layout == ImageLayout::Ubwc4 as u16 && host_import_addr != 0 {
         return NM_V2_ERR_UNSUPPORTED;
     }
+    if metal_plan::is_compressed_format(pixel_format) {
+        if layout == ImageLayout::Ubwc4 as u16 {
+            return NM_V2_ERR_UNSUPPORTED;
+        }
+        if width > 0 && height > 0 {
+            let min_row = metal_plan::format_tight_row_bytes(pixel_format, width);
+            let block_rows = u64::from(metal_plan::format_block_rows(pixel_format, height));
+            if stride_bytes == 0 || (stride_bytes & 63) != 0 || u64::from(stride_bytes) < min_row {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            let Some(min_tight) = block_rows
+                .saturating_sub(1)
+                .checked_mul(u64::from(stride_bytes))
+                .and_then(|v| v.checked_add(min_row))
+            else {
+                return NM_V2_ERR_INVALID_ARG;
+            };
+            if size_bytes < min_tight {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+        }
+    }
     let req_gpu_access = if gpu_access_mask == 0 {
         3
     } else {
@@ -5888,6 +5910,30 @@ pub extern "C" fn nm_v2_batch_signal_event(
     })
 }
 
+/// Record a 64-bit GPU `CP_ALWAYS_ON_COUNTER` (19.2 MHz) sample into `dst` at `dst_offset`
+/// (8-byte aligned) at this point of the batch. Used for opt-in real GPU command-buffer times.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_write_timestamp(
+    batch: *mut NmV2CommandBatch,
+    dst_id: u64,
+    dst_gen: u32,
+    dst_kind: u16,
+    dst_flags: u16,
+    dst_offset: u64,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || dst_id == 0 || (dst_offset & 7) != 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        p.write_timestamp(token_from_raw(dst_id, dst_gen, dst_kind, dst_flags), dst_offset);
+        NM_V2_OK
+    })
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn nm_v2_batch_wait_event(
@@ -8483,6 +8529,13 @@ fn batch_commit_impl(
 
         #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
         let fence = {
+            #[cfg(any(test, feature = "host-mock"))]
+            {
+                g.last_frozen_batch_bytes.clear();
+                g.last_frozen_batch_bytes
+                    .extend_from_slice(&frozen.batch_bytes);
+                g.last_frozen_as_gen = as_gen;
+            }
             let nop = [0x7010_0001u32, 0u32];
             match g
                 .backend
@@ -8558,6 +8611,41 @@ fn batch_commit_impl(
         g.checkin_prepared_vecs(recycled_vecs);
         g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
         g.telemetry.last_submit_ns = g.start_time.elapsed().as_nanos() as u64;
+        NM_V2_OK
+    })
+}
+
+#[cfg(any(test, feature = "host-mock"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_host_test_copy_last_frozen_batch(
+    dev: *mut NmV2Device,
+    out_buf: *mut u8,
+    buf_cap: usize,
+    out_len: *mut usize,
+    out_as_gen: *mut u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_len.is_null() || out_as_gen.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let n = g.last_frozen_batch_bytes.len();
+        unsafe {
+            *out_len = n;
+            *out_as_gen = g.last_frozen_as_gen;
+        }
+        if n == 0 {
+            return NM_V2_OK;
+        }
+        if out_buf.is_null() || buf_cap < n {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(g.last_frozen_batch_bytes.as_ptr(), out_buf, n);
+        }
         NM_V2_OK
     })
 }
@@ -13802,6 +13890,20 @@ mod tests {
             draw_idx_offset: 0,
             draw_prim_restart_flags: 0,
             draw_prim_restart_index: 0,
+            vs_consts_bo_id: 0,
+            vs_consts_bo_gen: 0,
+            vs_consts_bo_kind: 0,
+            vs_consts_bo_flags: 0,
+            vs_consts_bo_offset: 0,
+            vs_consts_num_vec4s: 0,
+            _pad_vs_consts_ind: 0,
+            fs_consts_bo_id: 0,
+            fs_consts_bo_gen: 0,
+            fs_consts_bo_kind: 0,
+            fs_consts_bo_flags: 0,
+            fs_consts_bo_offset: 0,
+            fs_consts_num_vec4s: 0,
+            _pad_fs_consts_ind: 0,
         };
         assert_eq!(nm_v2_batch_commit_draw_bundle(b_bundled, &bundle), NM_V2_OK);
         assert_eq!(nm_v2_batch_end_render_pass(b_bundled), NM_V2_OK);

@@ -302,9 +302,6 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
         "supportsCMPIndirectCommandBuffers", "supportsRaytracing", "supportsMeshShaders", "supportsSparseTextures",
         "supportsSparseHeaps", "supportsPlacementSparse", "supportsRasterOrderGroups",
         "areProgrammableSamplePositionsSupported",
-        "supportsArgumentBuffers",
-        "areBarycentricCoordsSupported",
-        "supportsShaderBarycentricCoordinates",
     };
     for (const char *name : unsupported) {
         if (getBool(name)) {
@@ -314,11 +311,14 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     }
 
     NMV2_CAP_CHECK([dev queryTimestampFrequency] == 1000000000ULL);
-    NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == 0);
+    NMV2_CAP_CHECK(getBool("supportsArgumentBuffers"));
+    NMV2_CAP_CHECK(getBool("areBarycentricCoordsSupported"));
+    NMV2_CAP_CHECK(getBool("supportsShaderBarycentricCoordinates"));
+    NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == 2048);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes")) == 16);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceTextureAlignmentBytes")) == 16);
-    NMV2_CAP_CHECK([dev argumentBuffersSupport] == MTLArgumentBuffersTier1);
-    NMV2_CAP_CHECK(!getBool("supportsArgumentBuffersTier2"));
+    NMV2_CAP_CHECK([dev argumentBuffersSupport] == MTLArgumentBuffersTier2);
+    NMV2_CAP_CHECK(getBool("supportsArgumentBuffersTier2"));
     const MTLSize sparseSz = [dev sparseTileSizeWithTextureType:MTLTextureType2D
                                                     pixelFormat:MTLPixelFormatBGRA8Unorm
                                                     sampleCount:1];
@@ -2366,8 +2366,8 @@ static void test_cpu_error_preserves_shared_desc_arena(id<MTLDevice> dev) {
 }
 
 static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
-    // 1. Chrome 158: Metal3 defaults to NO, shared texture handles + GL caps advertised honestly.
-    assert(![dev supportsFamily:MTLGPUFamilyMetal3]);
+    // 1. PR #69 advertises Metal3 + Mac2, shared texture handles + GL caps.
+    assert([dev supportsFamily:MTLGPUFamilyMetal3]);
     assert([dev supportsFamily:MTLGPUFamilyMac2]);
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsSharedTextureHandles")));
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsPrimitiveRestartOverride")));
@@ -2377,9 +2377,9 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsTexture2DMultisampleArray")));
     assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCustomBorderColor")));
 
-    // 2. Working set cap is bounded <= 2 GiB (<= phys/4).
+    // 2. Working set cap is bounded <= 5.5 GiB (PR #69 ceiling).
     const uint64_t ws = [dev recommendedMaxWorkingSetSize];
-    assert(ws > 0ULL && ws <= 2048ULL * 1024ULL * 1024ULL);
+    assert(ws > 0ULL && ws <= 5632ULL * 1024ULL * 1024ULL);
 
     // 3. In-process MSL compiler argument formatting (macOS Metal 2.4 + Metal 3.1 + sorted macros).
     MTLCompileOptions *opt24 = [[MTLCompileOptions alloc] init];
