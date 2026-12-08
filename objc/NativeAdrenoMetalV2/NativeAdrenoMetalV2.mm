@@ -971,13 +971,25 @@ static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint
 // Default OFF on Adreno 740 (0x43050a01 / unknown) so ANGLE/Skia/Steam MTLStorageModeShared render targets
 // use direct CPU linear replaceRegion:/getBytes: instead of unordered cross-queue _internalUploadQueue A2D
 // blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON), and ON on A750.
+// Default GPU priority pair (MTLGPUPriority numbering matching UniXNU Adreno740
+// NativeAdrenoSubmit::ringForPriority):
+//   0 = High (Ring 0), 1 = Normal (Ring 0 under gpu-preempt=1, Ring 1 under gpu-preempt=2),
+//   2 = Low (always Ring 1), 3 = Disabled (background only, always Ring 1).
+static inline void nm_v2_default_gpu_priorities(bool isCompositor,
+                                                uint32_t *outFg,
+                                                uint32_t *outBg) {
+    if (outFg) *outFg = isCompositor ? 0u : 1u;
+    if (outBg) *outBg = isCompositor ? 0u : 3u;
+}
+
 // Chip/platform-aware scheduled-time CAMetalDrawable presentation policy:
 // Explicit rollback via NATIVE_METAL_PRESENT_CPU_SYNC=1, NATIVE_METAL_POST_COMPLETE_PRESENT=1,
 // or NATIVE_METAL_SCHEDULED_PRESENT=0 disables scheduled-time presentation; explicit
-// NATIVE_METAL_SCHEDULED_PRESENT=1 enables it.
-// Default ON on both Adreno 740 (with foreground single-FIFO Ring 0 gpu-preempt=1 per
-// unixnu-xigua @ 0304bbc0) and Adreno 750, eliminating the inter-frame GPU completion bubble
-// and CEF/WindowServer popup first-frame present delay.
+// NATIVE_METAL_SCHEDULED_PRESENT=1 enables it (unless forced off by CPU sync / post-complete).
+// Default OFF on dual-ring Adreno 740 (0x43050a01 / unknown) so high-priority Ring 0 preemption
+// (WindowServer/backboardd) can never overtake a Ring 1 client job (background/utility role,
+// explicit setGPUPriority:2, or gpu-preempt=2) and sample an in-flight drawable; default ON on
+// single-ring Adreno 750 (0x43051401).
 static inline int nm_v2_scheduled_present_env_override(void) {
     const char *optIn = getenv("NATIVE_METAL_SCHEDULED_PRESENT");
     const char *forceSync = getenv("NATIVE_METAL_PRESENT_CPU_SYNC");
@@ -992,18 +1004,19 @@ static inline int nm_v2_scheduled_present_env_override(void) {
     }
     return -1;
 }
-static inline BOOL nm_v2_scheduled_present_enabled(void) {
+static inline BOOL nm_v2_scheduled_present_enabled(uint32_t chipId) {
 #ifdef NM_V2_HOST_TEST
     const int ov = nm_v2_scheduled_present_env_override();
-    return (ov >= 0) ? (ov != 0) : YES;
+    if (ov >= 0) return (ov != 0) ? YES : NO;
 #else
     static int sScheduledPresentOverride = -1;
     static dispatch_once_t sSchedPresentOnce;
     dispatch_once(&sSchedPresentOnce, ^{
         sScheduledPresentOverride = nm_v2_scheduled_present_env_override();
     });
-    return (sScheduledPresentOverride >= 0) ? (sScheduledPresentOverride != 0) : YES;
+    if (sScheduledPresentOverride >= 0) return (sScheduledPresentOverride != 0) ? YES : NO;
 #endif
+    return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
 }
 
 // Platform-aware iOS GPUFamily 1..3 feature-set policy (enum 0..10, 12..14):
@@ -1407,13 +1420,16 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
         _acceleratorPort = 0;
         return nil;
     }
-    // Dual-Ring GPU priority separation: pin compositor (WindowServer/backboardd) to Ring 0
-    // (foreground=0 High, background=0) and normal client apps to Ring 1 (foreground=2 Normal,
-    // background=3 Low) at device open so compositor flips can preempt app workloads.
+    // GPU priority defaults (MTLGPUPriority numbering): compositor (WindowServer/backboardd)
+    // gets High (foreground=0, background=0 -> Ring 0), while normal client apps get Normal
+    // (foreground=1 -> Ring 0 FIFO under gpu-preempt=1, Ring 1 under gpu-preempt=2) and
+    // Disabled/background (background=3 -> Ring 1).
     const char *prog = getprogname();
     const bool isCompositor =
         (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
-    (void)nm_v2_device_set_priority(_dev, isCompositor ? 0u : 2u, isCompositor ? 0u : 3u);
+    uint32_t fgPrio = 1u, bgPrio = 3u;
+    nm_v2_default_gpu_priorities(isCompositor, &fgPrio, &bgPrio);
+    (void)nm_v2_device_set_priority(_dev, fgPrio, bgPrio);
     return self;
 }
 - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf {
@@ -19162,8 +19178,8 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
     self = [super init];
     if (!self) return nil;
     _maxCommandBufferCount = 64;
-    _gpuPriority = 2; // Normal (Ring 1); avoids 0 (High / Ring 0) when only bg priority is set
-    _bgPriority = 3;  // Low (Ring 1)
+    _gpuPriority = 1; // Normal (Ring 0 under gpu-preempt=1, Ring 1 under gpu-preempt=2)
+    _bgPriority = 3;  // Disabled/background (Ring 1)
     _executionEnabled = YES;
     _queueCond = [[NSCondition alloc] init];
     _enqueuedOrder = [[NSMutableArray alloc] init];
@@ -21997,16 +22013,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     const BOOL tailCommitOk = (!hasExistingError && commitRc == NM_V2_OK);
     const BOOL needSyncRetire = tailReservationsHeld || hasShadowedPresent;
 
-    // v79 / cd88bh: Scheduled-time CAMetalDrawable presentation on single-FIFO foreground Ring 0
-    // (Adreno 740 under gpu-preempt=1 per unixnu-xigua @ 0304bbc0, and single-ring Adreno 750).
-    // Once nm_v2_batch_commit has enqueued the GPU commands (ending with CCU_CLEAN + CACHE_FLUSH7
-    // + WAIT_MEM_WRITES + WFI) onto Ring 0, direct (non-shadowed) drawables are handed to
-    // CoreAnimation/WindowServer immediately at Scheduled time instead of stalling behind
-    // GPU completion + IRQ + _completionQueue + _presentQueue hops. WindowServer's own GPU
-    // composite executes strictly after our FIFO job on Ring 0, and direct DPU scanout waits on
-    // native_adreno_fences before latching. Roll back explicitly via NATIVE_METAL_SCHEDULED_PRESENT=0,
-    // NATIVE_METAL_PRESENT_CPU_SYNC=1, or NATIVE_METAL_POST_COMPLETE_PRESENT=1.
-    const BOOL sScheduledPresentEnabled = nm_v2_scheduled_present_enabled();
+    // v79 / cd88bi: Scheduled-time CAMetalDrawable presentation (default ON on single-ring
+    // Adreno 750; default OFF on dual-ring Adreno 740 so Ring 0 preemption can never overtake
+    // Ring 1 client jobs — opt-in on A740 via NATIVE_METAL_SCHEDULED_PRESENT=1 once foreground
+    // Normal priority=1 shares Ring 0 under gpu-preempt=1). Roll back on any chip via
+    // NATIVE_METAL_SCHEDULED_PRESENT=0, NATIVE_METAL_PRESENT_CPU_SYNC=1, or
+    // NATIVE_METAL_POST_COMPLETE_PRESENT=1.
+    const BOOL sScheduledPresentEnabled = nm_v2_scheduled_present_enabled(nm_v2_state_chip_id(st));
     if (tailCommitOk && !needSyncRetire && hasAnyPresent && sScheduledPresentEnabled &&
         st && st->_presentQueue &&
         st->_pendingDeferredPresents.load(std::memory_order_acquire) == 0u) {
@@ -33256,13 +33269,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         q->_rtCallbackExecutor = nm_v2_rt_sync::RealtimeExecutor::create("org.blu-sharky.NativeAdrenoMetalV2.rt-callback");
     }
     q->_maxCommandBufferCount = 64;
-    if (st && st->_useRealtimeExecutors) {
-        q->_gpuPriority = 0; // WindowServer compositor stays on High (Ring 0)
-        q->_bgPriority = 0;
-    } else {
-        q->_gpuPriority = 2; // Normal client apps default to Ring 1
-        q->_bgPriority = 3;
-    }
+    uint32_t fgPrio = 1u, bgPrio = 3u;
+    nm_v2_default_gpu_priorities(st && st->_useRealtimeExecutors, &fgPrio, &bgPrio);
+    q->_gpuPriority = fgPrio;
+    q->_bgPriority = bgPrio;
     return q;
 }
 
@@ -37344,8 +37354,14 @@ extern "C" uint32_t nm_v2_host_test_set_chip_id(id<MTLDevice> device, uint32_t c
     return prev;
 }
 
-extern "C" BOOL nm_v2_host_test_scheduled_present_enabled(void) {
-    return nm_v2_scheduled_present_enabled();
+extern "C" BOOL nm_v2_host_test_scheduled_present_enabled(id<MTLDevice> device) {
+    return nm_v2_scheduled_present_enabled(nm_v2_state_chip_id(nm_v2_state(device)));
+}
+
+extern "C" void nm_v2_host_test_default_gpu_priorities(BOOL isCompositor,
+                                                       uint32_t *outFg,
+                                                       uint32_t *outBg) {
+    nm_v2_default_gpu_priorities(isCompositor ? true : false, outFg, outBg);
 }
 
 #if NM_V2_HAS_AIR_REFLECTION_TYPES

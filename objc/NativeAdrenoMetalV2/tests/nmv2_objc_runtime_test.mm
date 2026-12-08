@@ -78,7 +78,10 @@ extern "C" id<MTLFunction> nm_v2_host_test_make_glir_function(id<MTLDevice> devi
 
 extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex);
 extern "C" uint32_t nm_v2_host_test_set_chip_id(id<MTLDevice> device, uint32_t chipId);
-extern "C" BOOL nm_v2_host_test_scheduled_present_enabled(void);
+extern "C" BOOL nm_v2_host_test_scheduled_present_enabled(id<MTLDevice> device);
+extern "C" void nm_v2_host_test_default_gpu_priorities(BOOL isCompositor,
+                                                       uint32_t *outFg,
+                                                       uint32_t *outBg);
 extern "C" uint32_t nm_v2_host_test_air_compile_flags(id<MTLDevice> device,
                                                      BOOL isFragment,
                                                      uint32_t rasterSampleCount);
@@ -5208,32 +5211,56 @@ static void test_a740_scheduled_present_and_ios_feature_sets(id<MTLDevice> dev) 
     unsetenv("NATIVE_METAL_PRESENT_CPU_SYNC");
     unsetenv("NATIVE_METAL_DISABLE_IOS_FEATURE_SETS");
 
-    // 1. cd88bh: scheduledPresent defaults YES on both A740 and A750, with clean rollback switches.
-    assert(nm_v2_host_test_scheduled_present_enabled() == YES);
+    // 1. cd88bi: scheduledPresent defaults OFF on dual-ring A740 (0x43050a01 / unknown) to prevent
+    //    Ring 0 preemption tearing on Ring 1 clients, defaults ON on single-ring A750 (0x43051401),
+    //    and honors explicit NATIVE_METAL_SCHEDULED_PRESENT=1/0, POST_COMPLETE_PRESENT=1, CPU_SYNC=1.
+    assert(nm_v2_host_test_scheduled_present_enabled(dev) == NO);
+    (void)nm_v2_host_test_set_chip_id(dev, 0u);
+    assert(nm_v2_host_test_scheduled_present_enabled(dev) == NO);
     (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_750);
-    assert(nm_v2_host_test_scheduled_present_enabled() == YES);
-    (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_740);
+    assert(nm_v2_host_test_scheduled_present_enabled(dev) == YES);
 
     setenv("NATIVE_METAL_SCHEDULED_PRESENT", "0", 1);
-    assert(nm_v2_host_test_scheduled_present_enabled() == NO);
+    assert(nm_v2_host_test_scheduled_present_enabled(dev) == NO);
     unsetenv("NATIVE_METAL_SCHEDULED_PRESENT");
 
     setenv("NATIVE_METAL_POST_COMPLETE_PRESENT", "1", 1);
-    assert(nm_v2_host_test_scheduled_present_enabled() == NO);
+    assert(nm_v2_host_test_scheduled_present_enabled(dev) == NO);
     unsetenv("NATIVE_METAL_POST_COMPLETE_PRESENT");
 
     setenv("NATIVE_METAL_PRESENT_CPU_SYNC", "1", 1);
-    assert(nm_v2_host_test_scheduled_present_enabled() == NO);
+    assert(nm_v2_host_test_scheduled_present_enabled(dev) == NO);
     unsetenv("NATIVE_METAL_PRESENT_CPU_SYNC");
 
+    (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_740);
     setenv("NATIVE_METAL_SCHEDULED_PRESENT", "1", 1);
-    assert(nm_v2_host_test_scheduled_present_enabled() == YES);
+    assert(nm_v2_host_test_scheduled_present_enabled(dev) == YES);
+    setenv("NATIVE_METAL_POST_COMPLETE_PRESENT", "1", 1);
+    assert(nm_v2_host_test_scheduled_present_enabled(dev) == NO);
+    unsetenv("NATIVE_METAL_POST_COMPLETE_PRESENT");
+    setenv("NATIVE_METAL_PRESENT_CPU_SYNC", "1", 1);
+    assert(nm_v2_host_test_scheduled_present_enabled(dev) == NO);
+    unsetenv("NATIVE_METAL_PRESENT_CPU_SYNC");
     unsetenv("NATIVE_METAL_SCHEDULED_PRESENT");
 
-    // 2. Live FIFO presentDrawable: delivery across 3 consecutive CBs under BOTH scheduledPresent=YES
-    //    (default A740) and NATIVE_METAL_SCHEDULED_PRESENT=0 rollback (zero UAF / out-of-order / deadlock).
+    // 1b. cd88bi: GPU priority defaults use MTLGPUPriority numbering (0=High, 1=Normal, 2=Low, 3=Disabled):
+    //     compositor -> (0, 0) Ring 0; foreground client apps -> (1, 3) so gpu-preempt=1 shares Ring 0 FIFO
+    //     while gpu-preempt=2 rollback and background roles still route to Ring 1.
+    uint32_t fgPrio = 99u, bgPrio = 99u;
+    nm_v2_host_test_default_gpu_priorities(YES, &fgPrio, &bgPrio);
+    assert(fgPrio == 0u && bgPrio == 0u);
+    nm_v2_host_test_default_gpu_priorities(NO, &fgPrio, &bgPrio);
+    assert(fgPrio == 1u && bgPrio == 3u);
+
+    // 2. Live FIFO presentDrawable: delivery across 3 consecutive CBs on A740 under BOTH default
+    //    (post-completion, scheduledPresent=NO) and opt-in NATIVE_METAL_SCHEDULED_PRESENT=1
+    //    (zero UAF / out-of-order / deadlock), plus default command queue priority check (1, 3).
     id<MTLCommandQueue> q = [dev newCommandQueue];
     assert(q != nil);
+    SEL getPrioSel = sel_registerName("getGPUPriority");
+    SEL getBgPrioSel = sel_registerName("getBackgroundGPUPriority");
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(q, getPrioSel) == 1u);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(q, getBgPrioSel) == 3u);
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                   width:64
                                                                                  height:64
@@ -5245,7 +5272,7 @@ static void test_a740_scheduled_present_and_ios_feature_sets(id<MTLDevice> dev) 
 
     for (int mode = 0; mode < 2; ++mode) {
         if (mode == 0) unsetenv("NATIVE_METAL_SCHEDULED_PRESENT");
-        else setenv("NATIVE_METAL_SCHEDULED_PRESENT", "0", 1);
+        else setenv("NATIVE_METAL_SCHEDULED_PRESENT", "1", 1);
         std::vector<uint32_t> order;
         os_unfair_lock logLock = OS_UNFAIR_LOCK_INIT;
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -5299,7 +5326,7 @@ static void test_a740_scheduled_present_and_ios_feature_sets(id<MTLDevice> dev) 
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, astcSel) == YES);
 
     restoreAll();
-    printf("PASS: A740 scheduledPresent default ON + FIFO rollback + macOS supportsFeatureSet iOS gating\n");
+    printf("PASS: A740 priority=1 default + scheduledPresent default OFF (A750 ON / A740 =1 opt-in) + FIFO + macOS supportsFeatureSet\n");
 }
 
 int main() {
