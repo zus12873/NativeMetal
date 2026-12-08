@@ -5732,6 +5732,112 @@ bool test_v24_mtlb_v22_without_mdsz() {
     return true;
 }
 
+static bool test_pr71_v34_undef_phi_cycles(ir3_compiler *ir3) {
+    // 1. Verify v34 AIR cache revision string bump.
+    const char *rev = nm_air_compiler_revision();
+    if (!rev || std::strncmp(rev, "air-to-nir-v34-", 15) != 0) {
+        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v34-* revision, got '%s'\n", rev ? rev : "<null>");
+        return false;
+    }
+
+    // 2. Construct a compute shader with a closed loop-carried phi + select cycle fed solely by undef
+    //    (matching VideoToolbox VTMTSComputeFunction state machines) and verify opt_undef_phi_cycles
+    //    collapses it cleanly through nir_validate -> Adreno 740 IR3.
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti1 = mb.t_int(1);
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tp_f32 = mb.t_ptr(tf32, 1);
+    const uint32_t fn_t = mb.t_fn(tv, {tp_f32, ti32});
+    const uint32_t fidx = mb.add_func("pr71_undef_phi_cycle_cs", fn_t, false);
+
+    const uint32_t c0 = mb.add_const_int(ti32, 0);
+    const uint32_t c1 = mb.add_const_int(ti32, 1);
+    const uint32_t c4 = mb.add_const_int(ti32, 4);
+    const uint32_t c_zero_f = mb.add_const_float(tf32, 0.0);
+    const uint32_t u_f = mb.add_const_undef(tf32);
+
+    mb.begin_func_body(fidx, 4);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+    // BB0 -> BB1 (loop header)
+    {
+        AirInst br{}; br.kind = InstKind::Br; br.type_id = tv; br.br_is_cond = false; br.br_true_bb = 1;
+        mb.emit(fidx, 0, br, false);
+    }
+
+    // BB1 (loop header): i = phi [0, BB0], [i_next, BB2];
+    //                    cyc_a = phi [undef, BB0], [cyc_sel, BB2];
+    //                    cyc_b = phi [undef, BB0], [cyc_a, BB2];
+    //                    cond = icmp ult i, 4; br cond, BB2, BB3
+    AirInst phi_i{}; phi_i.kind = InstKind::Phi; phi_i.type_id = ti32;
+    const uint32_t v_i = mb.emit(fidx, 1, phi_i);
+    AirInst phi_a{}; phi_a.kind = InstKind::Phi; phi_a.type_id = tf32;
+    const uint32_t v_a = mb.emit(fidx, 1, phi_a);
+    AirInst phi_b{}; phi_b.kind = InstKind::Phi; phi_b.type_id = tf32;
+    const uint32_t v_b = mb.emit(fidx, 1, phi_b);
+    AirInst lt4{}; lt4.kind = InstKind::Cmp; lt4.opcode = 36; /* ULT */ lt4.type_id = ti1; lt4.operands = {v_i, c4};
+    const uint32_t v_lt4 = mb.emit(fidx, 1, lt4);
+    AirInst br1{}; br1.kind = InstKind::Br; br1.type_id = tv; br1.br_is_cond = true;
+    br1.br_cond_val = v_lt4; br1.br_true_bb = 2; br1.br_false_bb = 3;
+    mb.emit(fidx, 1, br1, false);
+
+    // BB2 (loop body): eq0 = icmp eq i, 0; cyc_sel = select eq0, cyc_b, cyc_a; i_next = i + 1; br BB1
+    AirInst eq0{}; eq0.kind = InstKind::Cmp; eq0.opcode = 32; /* EQ */ eq0.type_id = ti1; eq0.operands = {v_i, c0};
+    const uint32_t v_eq0 = mb.emit(fidx, 2, eq0);
+    AirInst sel{}; sel.kind = InstKind::Select; sel.type_id = tf32; sel.operands = {v_eq0, v_b, v_a};
+    const uint32_t v_sel = mb.emit(fidx, 2, sel);
+    AirInst inc{}; inc.kind = InstKind::BinOp; inc.opcode = 0; /* ADD */ inc.type_id = ti32; inc.operands = {v_i, c1};
+    const uint32_t v_inext = mb.emit(fidx, 2, inc);
+    AirInst br2{}; br2.kind = InstKind::Br; br2.type_id = tv; br2.br_is_cond = false; br2.br_true_bb = 1;
+    mb.emit(fidx, 2, br2, false);
+
+    // Patch back-edges of the 3 loop phis
+    auto &bb1_insts = mb.mod.functions[fidx].blocks[1].insts;
+    bb1_insts[0].phi = {{c0, 0}, {v_inext, 2}};
+    bb1_insts[1].phi = {{u_f, 0}, {v_sel, 2}};
+    bb1_insts[2].phi = {{u_f, 0}, {v_a, 2}};
+
+    // BB3 (exit): dead = fcmp ogt cyc_a, 0.0; out_val = select dead, 0.0, 0.0; out[tid] = out_val; ret
+    AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.opcode = 2; /* FCMP OGT */ cmp.type_id = ti1; cmp.operands = {v_a, c_zero_f};
+    const uint32_t v_cmp = mb.emit(fidx, 3, cmp);
+    AirInst out_sel{}; out_sel.kind = InstKind::Select; out_sel.type_id = tf32; out_sel.operands = {v_cmp, c_zero_f, c_zero_f};
+    const uint32_t v_out = mb.emit(fidx, 3, out_sel);
+    AirInst gep{}; gep.kind = InstKind::Gep; gep.type_id = tp_f32; gep.aux_type_id = tf32; gep.operands = {args[0], args[1]};
+    const uint32_t v_ptr = mb.emit(fidx, 3, gep);
+    AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {v_ptr, v_out}; st.alignment = 4;
+    mb.emit(fidx, 3, st, false);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 3, ret, false);
+
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "pr71_undef_phi_cycle_cs";
+    ep.inputs = {
+        make_buf_arg(0, 0, 1, 0, 4),
+        make_sys_arg(1, AirArgKind::ThreadPosInGrid),
+    };
+
+    LoweringOptions opts{};
+    opts.capture_nir = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+        std::fprintf(stderr, "[FAIL] pr71 undef-phi-cycle compile failed: st=%d err=%s\n%s\n",
+                     res.status, res.error_detail.c_str(), res.nir_text.c_str());
+        return false;
+    }
+    if (res.nir_text.find("phi ") != std::string::npos) {
+        std::fprintf(stderr, "[FAIL] pr71 expected pure-undef phi cycle to be collapsed out of NIR:\n%s\n",
+                     res.nir_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] pr71 v34 + opt_undef_phi_cycles: revision='%s', collapsed undef loop phi cycle (ir3=%zuB)\n",
+                rev, res.ir3_bytes.size());
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
@@ -6063,6 +6169,7 @@ int main() {
     if (!test_v24_inline_asm_noop_and_contract7_guard(ir3)) ++failures;
     if (!test_v24_bitcode_inlineasm_and_old_mdnode()) ++failures;
     if (!test_v24_mtlb_v22_without_mdsz()) ++failures;
+    if (!test_pr71_v34_undef_phi_cycles(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
