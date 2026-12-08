@@ -2968,6 +2968,51 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
         assert(cb.error == nil);
     }
 
+    // Guardrail 2b: Small-slab (<= 64 KiB) 4x MSAA Stencil8 + >64 KiB 4x MSAA BGRA8 color (Steam chrome bars).
+    // Small linear textures hitting the <= 64 KiB small-slab path MUST propagate lowered _hwSampleCount = 1u
+    // so render pass sampleCount validation matches the >64 KiB color attachment.
+    {
+        MTLTextureDescriptor *barColorDesc = [[MTLTextureDescriptor alloc] init];
+        barColorDesc.textureType = MTLTextureType2DMultisample;
+        barColorDesc.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        barColorDesc.width = 1280;
+        barColorDesc.height = 48;
+        barColorDesc.sampleCount = 4;
+        barColorDesc.storageMode = MTLStorageModePrivate;
+        barColorDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+
+        MTLTextureDescriptor *barStencilDesc = [[MTLTextureDescriptor alloc] init];
+        barStencilDesc.textureType = MTLTextureType2DMultisample;
+        barStencilDesc.pixelFormat = MTLPixelFormatStencil8;
+        barStencilDesc.width = 1280;
+        barStencilDesc.height = 48; // 1280 * 48 * 1 B = 61,440 B <= 64 KiB small-slab fast path!
+        barStencilDesc.sampleCount = 4;
+        barStencilDesc.storageMode = MTLStorageModePrivate;
+        barStencilDesc.usage = MTLTextureUsageRenderTarget;
+
+        id<MTLTexture> barColor = [dev newTextureWithDescriptor:barColorDesc];
+        id<MTLTexture> barStencil = [dev newTextureWithDescriptor:barStencilDesc];
+        assert(barColor != nil && barStencil != nil);
+        assert(barColor.sampleCount == 4 && barStencil.sampleCount == 4);
+        assert(nm_v2_host_test_texture_hw_sample_count(barColor) == 1u);
+        assert(nm_v2_host_test_texture_hw_sample_count(barStencil) == 1u);
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = barColor;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.stencilAttachment.texture = barStencil;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        assert(enc != nil);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.error == nil);
+    }
+
     // Guardrail 2b: Load + MultisampleResolve, StoreAndMultisampleResolve, Unknown -> setColorStoreAction(Resolve/DontCare).
     for (int mode = 0; mode < 4; ++mode) {
         id<MTLCommandBuffer> cb = [q commandBuffer];
