@@ -19,6 +19,7 @@
 #import <OSLog/OSLog.h>
 #include <os/log.h>
 #import <IOSurface/IOSurface.h>
+#include <IOKit/IOTypes.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <mach/mach.h>
@@ -5008,6 +5009,143 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
     printf("PASS: IOSurface active RO -> concurrent RW shadow fallback, RW-seen promotion, and SkyLight CASurface formats\n");
 }
 
+static void test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface(id<MTLDevice> dev) {
+    const char *origSharedUbwc = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
+    const bool hadOrigSharedUbwc = (origSharedUbwc != nullptr);
+    const std::string savedSharedUbwc = origSharedUbwc ? std::string(origSharedUbwc) : std::string();
+    const uint32_t origChipId = nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_740);
+    auto restoreAll = [&]() {
+        (void)nm_v2_host_test_set_chip_id(dev, origChipId);
+        if (hadOrigSharedUbwc) setenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC", savedSharedUbwc.c_str(), 1);
+        else unsetenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
+    };
+    unsetenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
+
+    // 1. A740 default: Shared RT (standalone & MTLHeap) is LINEAR (zero cross-queue UBWC replaceRegion hazard),
+    //    while Private RT (standalone & MTLHeap) keeps UBWC 4.0 ON!
+    {
+        MTLTextureDescriptor *sharedRtDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                                width:256
+                                                                                               height:256
+                                                                                            mipmapped:NO];
+        sharedRtDesc.storageMode = MTLStorageModeShared;
+        sharedRtDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> sharedRt = [dev newTextureWithDescriptor:sharedRtDesc];
+        assert(sharedRt != nil);
+        assert(nm_v2_host_test_texture_layout(sharedRt) == NM_LAYOUT_LINEAR);
+
+        MTLTextureDescriptor *privRtDesc = [sharedRtDesc copy];
+        privRtDesc.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> privRt = [dev newTextureWithDescriptor:privRtDesc];
+        assert(privRt != nil);
+        assert(nm_v2_host_test_texture_layout(privRt) == NM_LAYOUT_UBWC_4);
+
+        MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
+        hd.size = 2 * 1024 * 1024;
+        hd.storageMode = MTLStorageModeShared;
+        id<MTLHeap> sharedHeap = [dev newHeapWithDescriptor:hd];
+        assert(sharedHeap != nil);
+        id<MTLTexture> heapSharedRt = [sharedHeap newTextureWithDescriptor:sharedRtDesc];
+        assert(heapSharedRt != nil);
+        assert(nm_v2_host_test_texture_layout(heapSharedRt) == NM_LAYOUT_LINEAR);
+
+        MTLHeapDescriptor *phd = [[MTLHeapDescriptor alloc] init];
+        phd.size = 2 * 1024 * 1024;
+        phd.storageMode = MTLStorageModePrivate;
+        id<MTLHeap> privHeap = [dev newHeapWithDescriptor:phd];
+        assert(privHeap != nil);
+        id<MTLTexture> heapPrivRt = [privHeap newTextureWithDescriptor:privRtDesc];
+        assert(heapPrivRt != nil);
+        assert(nm_v2_host_test_texture_layout(heapPrivRt) == NM_LAYOUT_UBWC_4);
+    }
+
+    // 2. Opt-in env override NATIVE_METAL_DISABLE_SHARED_RT_UBWC=0 enables Shared-RT UBWC on A740;
+    //    and on A750 default (unset) Shared-RT UBWC stays ON.
+    {
+        MTLTextureDescriptor *sharedRtDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                                width:256
+                                                                                               height:256
+                                                                                            mipmapped:NO];
+        sharedRtDesc.storageMode = MTLStorageModeShared;
+        sharedRtDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+
+        setenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC", "0", 1);
+        id<MTLTexture> optInSharedRt = [dev newTextureWithDescriptor:sharedRtDesc];
+        assert(optInSharedRt != nil);
+        assert(nm_v2_host_test_texture_layout(optInSharedRt) == NM_LAYOUT_UBWC_4);
+
+        unsetenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
+        (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_750);
+        id<MTLTexture> a750SharedRt = [dev newTextureWithDescriptor:sharedRtDesc];
+        assert(a750SharedRt != nil);
+        assert(nm_v2_host_test_texture_layout(a750SharedRt) == NM_LAYOUT_UBWC_4);
+
+        (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_740);
+    }
+
+    // 3. fca69623 >= 16384 px color UBWC gate + small-texture slab + !_smallSlab purge guard:
+    //    64x64 (4096 px < 16384) Private BGRA8 routes to linear slab (zero BO_ALLOC, _hwSampleCount == 1,
+    //    purgeable Empty does NOT drop slab slice); 128x128 (16384 px) stays UBWC 4.0.
+    {
+        MTLTextureDescriptor *smallPriv = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                             width:64
+                                                                                            height:64
+                                                                                         mipmapped:NO];
+        smallPriv.storageMode = MTLStorageModePrivate;
+        smallPriv.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> t64 = [dev newTextureWithDescriptor:smallPriv];
+        assert(t64 != nil);
+        assert(nm_v2_host_test_texture_layout(t64) == NM_LAYOUT_LINEAR);
+        assert(nm_v2_host_test_texture_hw_sample_count(t64) == 1u);
+        assert(t64.allocatedSize > 0);
+        // Slab texture must not be purged to allocatedSize==0 by setPurgeableState:Empty.
+        (void)[t64 setPurgeableState:MTLPurgeableStateEmpty];
+        assert(t64.allocatedSize > 0);
+
+        MTLTextureDescriptor *medPriv = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                           width:128
+                                                                                          height:128
+                                                                                       mipmapped:NO];
+        medPriv.storageMode = MTLStorageModePrivate;
+        medPriv.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> t128 = [dev newTextureWithDescriptor:medPriv];
+        assert(t128 != nil);
+        assert(nm_v2_host_test_texture_layout(t128) == NM_LAYOUT_UBWC_4);
+    }
+
+    // 4. fca69623 WC shared RT IOSurfaces: copyIOSurfaceSharedTextureProperties: sets
+    //    kIOSurfaceCacheMode = kIOMapWriteCombineCache for >= 262144 px RT surfaces only.
+    {
+        SEL copyPropsSel = sel_registerName("copyIOSurfaceSharedTextureProperties:");
+        MTLTextureDescriptor *bigRt = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                         width:512
+                                                                                        height:512
+                                                                                     mipmapped:NO];
+        bigRt.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        NSMutableDictionary *bigProps = ((NSMutableDictionary * (*)(id, SEL, id))objc_msgSend)(dev, copyPropsSel, bigRt);
+        assert(bigProps != nil);
+        assert([bigProps[(id)kIOSurfaceCacheMode] integerValue] == (NSInteger)kIOMapWriteCombineCache);
+
+        MTLTextureDescriptor *smallRt = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                           width:256
+                                                                                          height:256
+                                                                                       mipmapped:NO];
+        smallRt.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        NSMutableDictionary *smallProps = ((NSMutableDictionary * (*)(id, SEL, id))objc_msgSend)(dev, copyPropsSel, smallRt);
+        assert(smallProps != nil);
+        assert(smallProps[(id)kIOSurfaceCacheMode] == nil);
+
+        MTLTextureDescriptor *bigRo = [bigRt copy];
+        bigRo.usage = MTLTextureUsageShaderRead;
+        NSMutableDictionary *roProps = ((NSMutableDictionary * (*)(id, SEL, id))objc_msgSend)(dev, copyPropsSel, bigRo);
+        assert(roProps != nil);
+        assert(roProps[(id)kIOSurfaceCacheMode] == nil);
+    }
+
+    restoreAll();
+    printf("PASS: A740 Shared-RT UBWC gate, >=16384px small-tex slab + purge guard, and WC shared RT IOSurfaces\n");
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -5065,6 +5203,7 @@ int main() {
         NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
         NMV2_RUN_TEST(test_iosurface_active_ro_then_rw_shadow_fallback, dev);
+        NMV2_RUN_TEST(test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

@@ -2287,6 +2287,9 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
             },
             flags: 0,
         };
+        let has_heap_overlap = img_layout == ImageLayout::Ubwc4
+            && g.registry
+                .heap_range_has_overlap(heap_tok, byte_offset, size_bytes);
         if g.registry
             .create_heap_subresource(
                 heap_tok,
@@ -2306,6 +2309,32 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
         }
 
         let root_tok = g.root_bo_token(heap_tok);
+        if img_layout == ImageLayout::Ubwc4 && !has_heap_overlap {
+            let root_va = g
+                .backend
+                .bo_descriptor(root_tok)
+                .map(|d| d.gpu_addr.va)
+                .unwrap_or(sub_va);
+            let total_off = sub_va.saturating_sub(root_va);
+            if g.backend
+                .init_ubwc_flag_plane_at_offset(
+                    root_tok,
+                    total_off,
+                    size_bytes,
+                    width,
+                    height,
+                    pixel_format,
+                    1,
+                    stride_bytes,
+                )
+                .is_ok()
+            {
+                g.cache.mark_cpu_written(sub_tok);
+                if root_tok != sub_tok {
+                    g.cache.mark_cpu_written(root_tok);
+                }
+            }
+        }
         let sub_cpu_ptr = g
             .backend
             .bo_cpu_ptr(root_tok)
@@ -16209,6 +16238,140 @@ mod tests {
                 NM_V2_OK
             );
         }
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn heap_ubwc_alloc_inits_flags_when_unaliased_and_preserves_live_overlap() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let u = metal_plan::compute_ubwc4_layout(128, 128, PixelFormat::Bgra8Unorm as u16, 1, 1, 1)
+            .unwrap();
+        let heap_bytes = u.total_bo_bytes * 2 + 65536;
+        let mut heap = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Heap as u16,
+                heap_bytes,
+                4096,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &mut heap,
+            ),
+            NM_V2_OK
+        );
+        assert!(!heap.cpu_ptr.is_null());
+        let flag_len = u.flag_total_bytes as usize;
+        assert!(flag_len > 0);
+
+        // 1. Fresh non-overlapping UBWC_4 heap allocation initializes its UBWC flag plane to 0xFF.
+        let mut tex1 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_in_heap(
+                dev,
+                heap.token_id,
+                heap.token_generation,
+                heap.token_kind,
+                heap.token_flags,
+                ResourceKind::Texture2D as u16,
+                0,
+                u.total_bo_bytes,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Ubwc4 as u16,
+                128,
+                128,
+                u.pixel_pitch,
+                &mut tex1,
+            ),
+            NM_V2_OK
+        );
+        assert!(!tex1.cpu_ptr.is_null());
+        let f1 = unsafe { core::slice::from_raw_parts(tex1.cpu_ptr.cast::<u8>(), flag_len) };
+        assert!(
+            f1.iter().all(|&b| b == 0xFF),
+            "fresh heap UBWC_4 allocation must initialize flag plane to 0xFF"
+        );
+
+        // 2. Overlapping placement-heap allocation while tex1 is STILL live must NOT overwrite tex1's bytes.
+        unsafe {
+            core::ptr::write_bytes(tex1.cpu_ptr.cast::<u8>(), 0x5A, flag_len);
+        }
+        let mut tex2 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_in_heap(
+                dev,
+                heap.token_id,
+                heap.token_generation,
+                heap.token_kind,
+                heap.token_flags,
+                ResourceKind::Texture2D as u16,
+                0,
+                u.total_bo_bytes,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Ubwc4 as u16,
+                128,
+                128,
+                u.pixel_pitch,
+                &mut tex2,
+            ),
+            NM_V2_OK
+        );
+        let f2 = unsafe { core::slice::from_raw_parts(tex2.cpu_ptr.cast::<u8>(), flag_len) };
+        assert!(
+            f2.iter().all(|&b| b == 0x5A),
+            "overlapping live heap UBWC_4 allocation must not clobber live alias bytes"
+        );
+
+        // 3. After destroying both overlapping resources, reusing offset 0 re-inits flags to 0xFF.
+        assert_eq!(
+            nm_v2_resource_destroy(dev, tex1.token_id, tex1.token_generation, tex1.token_kind, tex1.token_flags),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(dev, tex2.token_id, tex2.token_generation, tex2.token_kind, tex2.token_flags),
+            NM_V2_OK
+        );
+        let mut tex3 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_in_heap(
+                dev,
+                heap.token_id,
+                heap.token_generation,
+                heap.token_kind,
+                heap.token_flags,
+                ResourceKind::Texture2D as u16,
+                0,
+                u.total_bo_bytes,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Ubwc4 as u16,
+                128,
+                128,
+                u.pixel_pitch,
+                &mut tex3,
+            ),
+            NM_V2_OK
+        );
+        let f3 = unsafe { core::slice::from_raw_parts(tex3.cpu_ptr.cast::<u8>(), flag_len) };
+        assert!(
+            f3.iter().all(|&b| b == 0xFF),
+            "retired/non-overlapping heap UBWC_4 allocation must re-initialize flag plane to 0xFF"
+        );
+
+        assert_eq!(
+            nm_v2_resource_destroy(dev, tex3.token_id, tex3.token_generation, tex3.token_kind, tex3.token_flags),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags),
+            NM_V2_OK
+        );
         nm_v2_device_destroy(dev);
     }
 }

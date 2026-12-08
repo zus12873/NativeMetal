@@ -965,6 +965,19 @@ static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint
     const NSUInteger s = requested ? requested : 1;
     return (nm_v2_single_sample_enabled(chipId) && s > 1) ? 1 : s;
 }
+
+// Chip-aware Shared-RT UBWC 4.0 policy:
+// Explicit NATIVE_METAL_DISABLE_SHARED_RT_UBWC ("0" -> allow, non-empty non-"0" -> disable) always wins.
+// Default OFF on Adreno 740 (0x43050a01 / unknown) so ANGLE/Skia/Steam MTLStorageModeShared render targets
+// use direct CPU linear replaceRegion:/getBytes: instead of unordered cross-queue _internalUploadQueue A2D
+// blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON), and ON on A750.
+static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
+    const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
+    if (e != nullptr && e[0] != '\0') {
+        return (strcmp(e, "0") == 0) ? YES : NO;
+    }
+    return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
+}
 #if NM_V2_HAS_AIR_REFLECTION_TYPES
 static inline BOOL nm_v2_tier2_argbuf_enabled(id<MTLDevice> airDev) {
     const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
@@ -12481,7 +12494,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
 }
 - (BOOL)_isPurgeableEligibleLocked {
     if (!nm_v2_volatile_backing_purge_enabled()) return NO;
-    return (!_heap && !_parentBuffer && !_parentTexture && _childViewPinCount == 0u && !_iosurface &&
+    return (!_heap && !_smallSlab && !_parentBuffer && !_parentTexture && _childViewPinCount == 0u && !_iosurface &&
             !_iosurfaceRoot && !_iosurfaceShadowRoot && !_plane1ShadowRoot &&
             _plane1Res.token_id == 0 && _rootRes.token_id == 0 &&
             _desc && _desc.storageMode != MTLStorageModeMemoryless &&
@@ -14429,7 +14442,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
                                                         NSUInteger sampleCount,
                                                         NSUInteger mips,
                                                         BOOL is3D,
-                                                        NSUInteger slices) {
+                                                        NSUInteger slices,
+                                                        uint32_t chipId) {
     static const BOOL sDisableHeapTiled = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_TILED");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
@@ -14451,14 +14465,11 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     if (sDisableHeapTiled || is3D || mips != 1 || slices != 1 || sampleCount != 1) {
         return NM_LAYOUT_LINEAR;
     }
-    static const BOOL sDisableSharedRtUbwc = []() {
-        const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
     const MTLTextureUsage usage = desc.usage;
     const BOOL isRt = (usage & MTLTextureUsageRenderTarget) != 0;
     const BOOL isStorage = (usage & MTLTextureUsageShaderWrite) != 0;
-    const BOOL sharedRtAllowed = (!sDisableSharedRtUbwc && desc.storageMode == MTLStorageModeShared && isRt);
+    const BOOL sharedRtAllowed =
+        (nm_v2_shared_rt_ubwc_allowed(chipId) && desc.storageMode == MTLStorageModeShared && isRt);
     if ((desc.textureType != MTLTextureType2D &&
          desc.textureType != MTLTextureType2DMultisample &&
          !(desc.textureType == MTLTextureType2DArray && slices == 1) &&
@@ -14500,7 +14511,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
-    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_device_chip_id(_device, _backendBox));
+    const uint32_t chipId = nm_v2_device_chip_id(_device, _backendBox);
+    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, chipId);
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     if (fmt == NM_FMT_NONE) return nil;
     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
@@ -14518,7 +14530,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
 
     const uint16_t heapColorLayout = isDepthStencil
         ? NM_LAYOUT_LINEAR
-        : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices);
+        : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);
 
     if (is3D && mips > 1) {
         if (isDepthStencil || sampleCount > 1 ||
@@ -15204,6 +15216,7 @@ static inline uint64_t nm_v2_texture_root_token(NMV2Texture *tex) {
         if (cur->_parentBuffer) return nm_v2_buffer_root_token(cur->_parentBuffer);
         if (cur->_heap && cur->_heap->_res.token_id != 0ULL) return cur->_heap->_res.token_id;
         if (cur->_iosurfaceRoot && cur->_iosurfaceRoot->_res.token_id != 0ULL) return cur->_iosurfaceRoot->_res.token_id;
+        if (cur->_smallSlab && cur->_smallSlab->_res.token_id != 0ULL) return cur->_smallSlab->_res.token_id;
         if (cur->_rootRes.token_id != 0ULL) return cur->_rootRes.token_id;
         if (!cur->_parentTexture || cur->_parentTexture == cur) {
             return cur->_res.token_id;
@@ -31763,14 +31776,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     //   eligible, otherwise ALWAYS allocate Depth/Stencil as NM_LAYOUT_TILED_6_3.
     // - Color Private/Memoryless 1x 2D textures (width >= 16, mips == 1, layers == 1) use UBWC 4.0
     //   when format supports UBWC unless NATIVE_METAL_DISABLE_UBWC=1.
-    static const BOOL sDisableSharedRtUbwc = []() {
-        const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
     const BOOL isPrivOrMem =
         (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless);
     const BOOL isSharedRtUbwc =
-        (!sDisableSharedRtUbwc && desc.storageMode == MTLStorageModeShared &&
+        (nm_v2_shared_rt_ubwc_allowed(nm_v2_state_chip_id(st)) && desc.storageMode == MTLStorageModeShared &&
          ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0 || isDepthStencil));
     NmA740Ubwc4Layout ubwc{};
     const BOOL ubwcEligible =
@@ -31779,7 +31788,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         mips == 1 && layers == 1 &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
         ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) && (isPrivOrMem || isSharedRtUbwc)) ||
-         (!isDepthStencil && sampleCount == 1 && (isPrivOrMem || isSharedRtUbwc)));
+         (!isDepthStencil && sampleCount == 1 &&
+          (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL &&
+          (isPrivOrMem || isSharedRtUbwc)));
     if (ubwcEligible &&
         nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
                                      (uint32_t)sampleCount, 1, 1, &ubwc) == NM_EMIT_OK) {
@@ -32093,9 +32104,14 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 fmt, (uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)bpr, &viewInfo);
             if (vrc == NM_V2_OK && viewInfo.token_id != 0 && viewInfo.cpu_ptr) {
                 if (!isFresh) {
-                    memset(viewInfo.cpu_ptr, 0, (size_t)totalBytes);
-                    nm_v2_resource_mark_cpu_written(st->_dev, viewInfo.token_id, viewInfo.token_generation,
-                                                    viewInfo.token_kind, viewInfo.token_flags);
+                    const BOOL skipSlabZero =
+                        (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+                        ((desc.usage & MTLTextureUsageRenderTarget) != 0);
+                    if (!skipSlabZero) {
+                        memset(viewInfo.cpu_ptr, 0, (size_t)totalBytes);
+                        nm_v2_resource_mark_cpu_written(st->_dev, viewInfo.token_id, viewInfo.token_generation,
+                                                        viewInfo.token_kind, viewInfo.token_flags);
+                    }
                 }
                 NMV2Texture *tex = [[NMV2Texture alloc] init];
                 tex->_device = (id<MTLDevice>)self;
@@ -32111,6 +32127,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 tex->_layerSizeBytes = 0u;
                 tex->_bufferOffset = 0;
                 tex->_nmPixelFormat = fmt;
+                tex->_layout = NM_LAYOUT_LINEAR;
                 nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
                 return tex;
             }
@@ -32252,13 +32269,20 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         rows > (uint64_t)UINT32_MAX / (uint64_t)bpr) {
         return nil;
     }
-    return [@{
+    NSMutableDictionary *props = [@{
         (id)kIOSurfaceWidth: @(desc.width),
         (id)kIOSurfaceHeight: @(desc.height),
         (id)kIOSurfaceBytesPerElement: @(bpp),
         (id)kIOSurfaceBytesPerRow: @(bpr),
         (id)kIOSurfaceAllocSize: @((uint64_t)bpr * rows),
     } mutableCopy];
+    // Mark large shared render-target IOSurfaces write-combined (matching GL drawables and
+    // iPadOS 27 sheng display surfaces) so GPU writes skip per-frame Submit/Complete dc civac.
+    if ((desc.usage & MTLTextureUsageRenderTarget) != 0 &&
+        (uint64_t)desc.width * (uint64_t)desc.height >= 262144ULL) {
+        props[(id)kIOSurfaceCacheMode] = @(kIOMapWriteCombineCache);
+    }
+    return props;
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
@@ -33050,7 +33074,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) {
         return MTLSizeAndAlign{ 0, 4096u };
     }
-    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_state_chip_id(nm_v2_state(self)));
+    const uint32_t chipId = nm_v2_state_chip_id(nm_v2_state(self));
+    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, chipId);
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     if (fmt == NM_FMT_NONE) return MTLSizeAndAlign{ 0, 4096u };
     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
@@ -33074,7 +33099,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         }
         return MTLSizeAndAlign{ 0, 4096u };
     }
-    const uint16_t heapColorLayout = nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices);
+    const uint16_t heapColorLayout = nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);
     if (heapColorLayout == NM_LAYOUT_UBWC_4) {
         NmA740Ubwc4Layout ubwc{};
         if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,

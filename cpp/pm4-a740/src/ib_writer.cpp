@@ -971,16 +971,19 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     const uint32_t kCcuStages = NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL;
     const uint32_t kShaderStages = NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT;
     const bool src_has_shader = (src_stages == 0u) || ((src_stages & kShaderStages) != 0u);
-    const bool src_has_non_ccu = (src_stages == 0u) || ((src_stages & ~kCcuStages) != 0u);
+    const bool src_has_non_ccu_color = (src_stages == 0u) || ((src_stages & ~NM_STAGE_COLOR_OUTPUT) != 0u);
+    const bool src_has_non_ccu_depth = (src_stages == 0u) || ((src_stages & ~NM_STAGE_DEPTH_STENCIL) != 0u);
     const bool dst_has_non_ccu = (dst_stages == 0u) || ((dst_stages & ~kCcuStages) != 0u);
+    const bool dst_has_non_ccu_color = (dst_stages == 0u) || ((dst_stages & ~NM_STAGE_COLOR_OUTPUT) != 0u);
+    const bool dst_has_non_ccu_depth = (dst_stages == 0u) || ((dst_stages & ~NM_STAGE_DEPTH_STENCIL) != 0u);
 
-    // Fast Path B (Mesa tu_cmd_buffer.cc:5863-5950): Same-domain CCU -> CCU
-    // (e.g. Color->Color, Depth->Depth, or Color+Depth->Color+Depth across consecutive SYSMEM
-    // passes sharing RTs/depth buffer). Both passes access the exact same 3 MiB SYSMEM CCU
-    // partition coherently — only WFI is needed (ZERO CCU_CLEAN, ZERO CCU_INVALIDATE, ZERO UCHE!).
-    if (fast_ccu && src_stages != 0u && dst_stages != 0u &&
-        !src_has_non_ccu && !dst_has_non_ccu &&
-        (src_stages & dst_stages) != 0u) {
+    // Fast Path B (Mesa tu_cmd_buffer.cc:5863-5950): Exact same-domain CCU -> CCU
+    // (Color->Color or Depth->Depth across consecutive SYSMEM passes sharing the same CCU
+    // partition). Never elide clean/invalidate on cross-domain CCU transitions (e.g.
+    // DEPTH->COLOR, COLOR->DEPTH, or COLOR|DEPTH->COLOR), since CCU Color and CCU Depth are
+    // separate non-coherent cache partitions!
+    if (fast_ccu && src_stages != 0u && src_stages == dst_stages &&
+        (src_stages == NM_STAGE_COLOR_OUTPUT || src_stages == NM_STAGE_DEPTH_STENCIL)) {
         g_fs_ccu_saved.fetch_add(1u, std::memory_order_relaxed);
         g_fs_wfi_saved.fetch_add(1u, std::memory_order_relaxed);
         if (barrier_wfi_done_) {
@@ -1014,22 +1017,22 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
 
     // Coalesce redundant back-to-back barriers when no GPU memory/draw/dispatch/blit work
     // has been emitted since the previous barrier satisfied the requested clean/invalidate phases.
-    const bool want_ccu_clean_color =
+    bool want_ccu_clean_color =
         eff_clean_ccu && has_dirty_ccu_color && !barrier_ccu_flushed_ &&
         (!fast_ccu ||
-         (dst_has_non_ccu &&
+         (dst_has_non_ccu_color &&
           (src_stages == 0u || (src_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_BLIT)) != 0u)));
-    const bool want_ccu_clean_depth =
+    bool want_ccu_clean_depth =
         eff_clean_ccu && has_dirty_ccu_depth && !barrier_ccu_flushed_ &&
         (!fast_ccu ||
-         (dst_has_non_ccu &&
+         (dst_has_non_ccu_depth &&
           (src_stages == 0u || (src_stages & (NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) != 0u)));
-    const bool want_ccu_clean_blit =
+    bool want_ccu_clean_blit =
         eff_clean_ccu && has_dirty_blit && !barrier_ccu_flushed_ &&
         (!fast_ccu ||
-         (dst_has_non_ccu &&
+         (dst_has_non_ccu_color &&
           (src_stages == 0u || (src_stages & NM_STAGE_BLIT) != 0u)));
-    const bool want_ccu_clean = want_ccu_clean_color || want_ccu_clean_depth || want_ccu_clean_blit;
+    bool want_ccu_clean = want_ccu_clean_color || want_ccu_clean_depth || want_ccu_clean_blit;
     // Mesa tu_cmd_buffer.cc:10298 ubwc_coherency_quirk: CACHE_CLEAN ONLY when a shader stage
     // (or generic src_stages==0) wrote UCHE/storage images — NEVER on pure COLOR/DEPTH -> FRAGMENT!
     const bool want_uche_clean =
@@ -1041,25 +1044,60 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
                   ((resource_hints & 1u) != 0u)))
               : (((dirty_domains_ & (NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE)) != 0u) ||
                  ((resource_hints & 1u) != 0u))));
-    const bool did_clean = want_ccu_clean || want_uche_clean;
+    bool did_clean = want_ccu_clean || want_uche_clean;
     // Mesa tu_cmd_buffer.cc:5925: CCU_INVALIDATE ONLY when destination writes/reads via CCU
-    // after a non-CCU producer (e.g. COMPUTE/BLIT -> COLOR/DEPTH), NEVER when FRAGMENT samples RTs!
+    // after a producer outside that CCU partition (e.g. COMPUTE/BLIT/DEPTH -> COLOR), NEVER
+    // when FRAGMENT samples RTs, and NEVER when caller explicitly passed clean_ccu=false
+    // (e.g. mid-GMEM-tile replay barriers).
     const bool dst_wants_ccu_color =
         (dst_stages == 0u) || ((dst_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_BLIT)) != 0u);
     const bool dst_wants_ccu_depth =
         (dst_stages == 0u) || ((dst_stages & (NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) != 0u);
     const bool want_ccu_inv_color =
-        invalidate_reads &&
+        clean_ccu && invalidate_reads &&
         (fast_ccu
-             ? (dst_wants_ccu_color && src_has_non_ccu && (did_clean || !barrier_ccu_invalidated_))
+             ? (dst_wants_ccu_color && src_has_non_ccu_color && (did_clean || !barrier_ccu_invalidated_))
              : (eff_clean_ccu && has_dirty_ccu_color && (did_clean || !barrier_ccu_invalidated_)));
     const bool want_ccu_inv_depth =
-        invalidate_reads &&
+        clean_ccu && invalidate_reads &&
         (fast_ccu
              ? (dst_wants_ccu_depth &&
-                (src_has_non_ccu || (dst_stages & NM_STAGE_BLIT) != 0u) &&
+                (src_has_non_ccu_depth || (dst_stages & NM_STAGE_BLIT) != 0u) &&
                 (did_clean || !barrier_ccu_invalidated_))
              : (eff_clean_ccu && has_dirty_ccu_depth && (did_clean || !barrier_ccu_invalidated_)));
+
+    // Turnip CCU clean-before-invalidate invariant (Mesa tu_cmd_buffer.cc):
+    // CCU_INVALIDATE_COLOR / CCU_INVALIDATE_DEPTH discards ALL cache lines in the entire CCU
+    // partition without writing back to DRAM. Whenever an invalidate fires while dirty lines
+    // exist in that partition (e.g. FRAGMENT->COLOR WAR after an unflushed SYSMEM pass,
+    // BLIT->COLOR/DEPTH, COMPUTE->COLOR, or cross-domain DEPTH->COLOR), force the matching
+    // CCU_CLEAN_* (and CCU_RESOLVE_CLEAN if dirty blit) ahead of the invalidate!
+    if (want_ccu_inv_color && !barrier_ccu_flushed_) {
+        if (has_dirty_ccu_color) {
+            want_ccu_clean_color = true;
+        }
+        if (has_dirty_blit) {
+            want_ccu_clean_blit = true;
+        }
+    }
+    if (want_ccu_inv_depth && !barrier_ccu_flushed_) {
+        if (has_dirty_ccu_depth) {
+            want_ccu_clean_depth = true;
+        }
+        // A2D CP_BLIT writes depth/color through CCU Color (not CCU Depth), so BLIT -> DEPTH_STENCIL
+        // must also clean CCU Color + blit cache before DEPTH_STENCIL reads from DRAM.
+        if (src_stages == 0u || (src_stages & NM_STAGE_BLIT) != 0u) {
+            if (has_dirty_ccu_color) {
+                want_ccu_clean_color = true;
+            }
+            if (has_dirty_blit) {
+                want_ccu_clean_blit = true;
+            }
+        }
+    }
+    want_ccu_clean = want_ccu_clean_color || want_ccu_clean_depth || want_ccu_clean_blit;
+    did_clean = want_ccu_clean || want_uche_clean;
+
     const bool want_ccu_inv = want_ccu_inv_color || want_ccu_inv_depth;
     const bool want_uche_inv =
         ((invalidate_reads && (!fast_ccu || dst_has_non_ccu)) || (is_a750() && want_uche_clean)) &&
@@ -1264,7 +1302,13 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
     st = emit_ev(CACHE_INVALIDATE7);
     if (st != NM_EMIT_OK) return st;
 
-    return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    dirty_domains_ &= ~(NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE);
+    barrier_uche_invalidated_ = true;
+    barrier_cche_invalidated_ = true;
+    barrier_wfi_done_ = true;
+    return NM_EMIT_OK;
 }
 
 NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {

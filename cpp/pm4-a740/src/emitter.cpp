@@ -4407,6 +4407,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 sys_fb_raster_order = true;
                             }
                             uint64_t est_dw = 1808ULL + static_cast<uint64_t>(clear_prepass_dwords) + 48ULL +
+                                ((sys_fb_tex_count > 0u || sys_fb_raster_order) ? 16ULL : 0ULL) +
                                 100ULL * static_cast<uint64_t>(std::popcount(resolve_mask)) +
                                 static_cast<uint64_t>(cur_pass_oq.extra_host_dwords());
                             PassTokenList unseen_bos;
@@ -4466,7 +4467,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         (!cur_pass_oq.slots.empty() && !limits.skip_reloc_tables &&
                          limits.oq_scratch_token.id != 0u &&
                          !writer.has_bo_ref(limits.oq_scratch_token)) ? 1u : 0u;
-                    st = writer.ensure_budget(1820u + clear_prepass_dwords + oq_init_dw,
+                    st = writer.ensure_budget(1820u + clear_prepass_dwords + oq_init_dw +
+                                                  ((sys_fb_tex_count > 0u || sys_fb_raster_order) ? 16u : 0u),
                                               count_new_bos_for(writer, ci) + oq_extra_bo, n_relocs,
                                               NM_IB_SEG_CONTAINS_RENDER_PASS,
                                               static_cast<uint32_t>(sys_fb_desc_words.size()));
@@ -4698,6 +4700,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // would drop it. Each framebuffer-fetch bind loads these descriptors.
                         cur_pass_state.fb_tex_desc_off = sys_fb_off;
                         cur_pass_state.fb_tex_count = sys_fb_tex_count;
+                    }
+                    if (sys_fb_tex_count > 0u || sys_fb_raster_order) {
+                        // Match gmem_a740.cpp:2570-2585 pre-Draw-#0 FB-fetch sync:
+                        // Clean dirty CCU Color / blit lines (from A2D LoadAction::Clear or an
+                        // earlier SYSMEM pass whose end-of-pass flush was skipped) and invalidate
+                        // L2 UCHE so Draw #0 TPL1 [[color(0..7)]] / self-feedback reads never
+                        // observe stale UCHE or unflushed CCU lines.
+                        st = writer.emit_a740_fb_fetch_barrier();
+                        if (st != NM_EMIT_OK) return st;
                     }
                     active_sysmem_w = rp.render_width;
                     active_sysmem_h = rp.render_height;
