@@ -7054,6 +7054,28 @@ private:
                 return true;
             }
             case InstKind::Call: {
+                if (const AirConstant *callee_c = cur_mod_->lookup_constant(&fn, inst.callee_val_id);
+                    callee_c && callee_c->kind == ValueKind::ConstInlineAsm) {
+                    // Chromium / ANGLE Metal injects empty side-effect inline asm (`__asm__("")`)
+                    // inside GLSL->MSL loops to preserve forward progress. Lower an exact empty
+                    // void/0-arg inline asm barrier as a no-op; reject any non-empty template,
+                    // constraints, arguments, or return value honestly under Contract 7.
+                    bool fn_ret_is_void = true;
+                    if (inst.aux_type_id < cur_mod_->types.size() &&
+                        cur_mod_->types[inst.aux_type_id].kind == TypeKind::Function) {
+                        const uint32_t rtid = cur_mod_->types[inst.aux_type_id].elem_type;
+                        fn_ret_is_void = (rtid < cur_mod_->types.size() &&
+                                          cur_mod_->types[rtid].kind == TypeKind::Void);
+                    }
+                    if (callee_c->inline_asm.empty() && callee_c->inline_asm_constraints.empty() &&
+                        inst.value_id == 0 && inst.operands.empty() && fn_ret_is_void) {
+                        return true;
+                    }
+                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                "unsupported inline assembly call (asm=\"" + callee_c->inline_asm +
+                                    "\", constraints=\"" + callee_c->inline_asm_constraints + "\")");
+                }
+
                 std::vector<AirVal> cargs;
                 cargs.reserve(inst.operands.size());
                 for (uint32_t op_id : inst.operands) cargs.push_back(get_val(fn, vals, op_id));

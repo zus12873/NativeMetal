@@ -5344,6 +5344,394 @@ bool test_v23_quadgroup_sysvals_metadata_and_lowering(struct ir3_compiler *ir3) 
     return true;
 }
 
+// 32. v24: Steam/Chromium ANGLE empty inline asm (`__asm__("")`) no-op lowering + Contract 7 rejection
+bool test_v24_inline_asm_noop_and_contract7_guard(struct ir3_compiler *ir3) {
+    auto run_case = [&](const std::string &asm_str, const std::string &constr_str,
+                        bool non_void, bool pass_arg) -> LoweringResult {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv4f = mb.t_vec(tf32, 4);
+        const uint32_t asm_fn_t = mb.t_fn(non_void ? ti32 : tv, pass_arg ? std::vector<uint32_t>{ti32} : std::vector<uint32_t>{});
+        const uint32_t asm_ptr_t = mb.t_ptr(asm_fn_t, 0);
+        const uint32_t main_t = mb.t_fn(tv4f, {ti32});
+        const uint32_t fidx = mb.add_func("v24_inline_asm_fs", main_t, false);
+
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c4 = mb.add_const_int(ti32, 4);
+        const uint32_t cz4 = mb.add_const_null(tv4f);
+        const uint32_t cf1 = mb.add_const_float(tf32, 1.0f);
+
+        AirConstant ac;
+        ac.kind = ValueKind::ConstInlineAsm;
+        ac.type_id = asm_ptr_t;
+        ac.int_val = 1u; // hasSideEffects
+        ac.opcode = asm_fn_t;
+        ac.inline_asm = asm_str;
+        ac.inline_asm_constraints = constr_str;
+        const uint32_t ac_idx = static_cast<uint32_t>(mb.mod.constants.size());
+        mb.mod.constants.push_back(std::move(ac));
+        const uint32_t asm_vid = static_cast<uint32_t>(mb.mod.values.size());
+        mb.mod.values.push_back(AirValueRef{ValueKind::ConstInlineAsm, asm_ptr_t, ac_idx});
+
+        // 3-block loop: bb0 (entry) -> bb1 (loop body with inline asm) -> bb2 (exit)
+        mb.begin_func_body(fidx, 3);
+        const uint32_t limit_arg = mb.mod.functions[fidx].arg_value_ids[0];
+        {
+            AirInst br{}; br.kind = InstKind::Br; br.br_is_cond = false; br.br_true_bb = 1;
+            mb.emit(fidx, 0, br, false);
+        }
+        {
+            AirInst phi{}; phi.kind = InstKind::Phi; phi.type_id = ti32;
+            phi.phi = {{c0, 0}};
+            const uint32_t iv = mb.emit(fidx, 1, phi);
+
+            AirInst call{}; call.kind = InstKind::Call;
+            call.type_id = non_void ? ti32 : tv;
+            call.aux_type_id = asm_fn_t;
+            call.callee_val_id = asm_vid;
+            if (pass_arg) call.operands = {iv};
+            mb.emit(fidx, 1, call, non_void);
+
+            AirInst add{}; add.kind = InstKind::BinOp; add.opcode = 0; add.type_id = ti32; add.operands = {iv, c1};
+            const uint32_t iv_next = mb.emit(fidx, 1, add);
+            mb.mod.functions[fidx].blocks[1].insts[0].phi.push_back({iv_next, 1});
+
+            AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.opcode = 40; /* ICMP_SLT */ cmp.type_id = ti1;
+            cmp.operands = {iv_next, limit_arg};
+            const uint32_t cond = mb.emit(fidx, 1, cmp);
+
+            AirInst br{}; br.kind = InstKind::Br; br.br_is_cond = true; br.br_cond_val = cond;
+            br.br_true_bb = 1; br.br_false_bb = 2;
+            mb.emit(fidx, 1, br, false);
+        }
+        {
+            (void)c4;
+            AirInst ins{}; ins.kind = InstKind::InsertElement; ins.type_id = tv4f; ins.operands = {cz4, cf1, c0};
+            const uint32_t out_v = mb.emit(fidx, 2, ins);
+            AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {out_v};
+            mb.emit(fidx, 2, ret, false);
+        }
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v24_inline_asm_fs";
+        AirArgMeta a0{}; a0.arg_index = 0; a0.kind = AirArgKind::FragmentInput; a0.interp = AirInterpMode::Flat;
+        a0.stage_io_tag = "user(locn0)"; a0.type_name = "int";
+        ep.inputs = {a0};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0; o0.type_name = "float4";
+        ep.outputs = {o0};
+
+        LoweringOptions opts{};
+        return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    };
+
+    const LoweringResult ok_res = run_case("", "", false, false);
+    if (ok_res.status != NM_AIR_OK || ok_res.ir3_bytes.empty()) {
+        std::fprintf(stderr, "[FAIL] v24 empty inline asm loop failed: st=%d err=%s\n",
+                     ok_res.status, ok_res.error_detail.c_str());
+        return false;
+    }
+    const LoweringResult bad_asm = run_case("nop", "", false, false);
+    const LoweringResult bad_clob = run_case("", "~{memory}", false, false);
+    const LoweringResult bad_arg = run_case("", "", false, true);
+    const LoweringResult bad_ret = run_case("", "", true, false);
+    if (bad_asm.status != NM_AIR_ERR_UNSUPPORTED_OPCODE ||
+        bad_clob.status != NM_AIR_ERR_UNSUPPORTED_OPCODE ||
+        bad_arg.status != NM_AIR_ERR_UNSUPPORTED_OPCODE ||
+        bad_ret.status != NM_AIR_ERR_UNSUPPORTED_OPCODE) {
+        std::fprintf(stderr, "[FAIL] v24 Contract 7 inline asm guards unexpected statuses: %d %d %d %d\n",
+                     bad_asm.status, bad_clob.status, bad_arg.status, bad_ret.status);
+        return false;
+    }
+
+    std::printf("[PASS] v24 inline asm: empty loop barrier -> IR3 (%zuB) + non-empty/arg/ret Contract 7 guards green\n",
+                ok_res.ir3_bytes.size());
+    return true;
+}
+
+// 33. v24: Bitcode reader CST_INLINEASM (30) / CST_INLINEASM_OLD (18) + legacy AIR 1.x MD_OLD_NODE (8)
+bool test_v24_bitcode_inlineasm_and_old_mdnode() {
+    struct BitWriter {
+        std::vector<uint8_t> bytes;
+        uint32_t bitpos = 0;
+
+        void write(unsigned n, uint64_t val) {
+            for (unsigned i = 0; i < n; ++i) {
+                const size_t bi = bitpos >> 3;
+                const unsigned bo = bitpos & 7u;
+                if (bi >= bytes.size()) bytes.push_back(0);
+                if ((val >> i) & 1ull) bytes[bi] |= static_cast<uint8_t>(1u << bo);
+                ++bitpos;
+            }
+        }
+        void write_vbr(unsigned w, uint64_t val) {
+            const uint64_t mask = (1ull << (w - 1u)) - 1u;
+            const uint64_t hi = 1ull << (w - 1u);
+            while (val > mask) {
+                write(w, (val & mask) | hi);
+                val >>= (w - 1u);
+            }
+            write(w, val);
+        }
+        void align32() {
+            while (bitpos & 31u) write(1, 0);
+        }
+        size_t enter_subblock(unsigned cur_aw, uint32_t block_id, unsigned new_aw) {
+            write(cur_aw, 1u); // ENTER_SUBBLOCK
+            write_vbr(8, block_id);
+            write_vbr(4, new_aw);
+            align32();
+            const size_t len_word_byte_off = bytes.size();
+            write(32, 0u); // placeholder word count
+            return len_word_byte_off;
+        }
+        void exit_block(unsigned cur_aw, size_t len_word_byte_off) {
+            write(cur_aw, 0u); // END_BLOCK
+            align32();
+            const uint32_t words = static_cast<uint32_t>((bytes.size() - (len_word_byte_off + 4u)) / 4u);
+            bytes[len_word_byte_off + 0] = static_cast<uint8_t>(words & 0xFFu);
+            bytes[len_word_byte_off + 1] = static_cast<uint8_t>((words >> 8) & 0xFFu);
+            bytes[len_word_byte_off + 2] = static_cast<uint8_t>((words >> 16) & 0xFFu);
+            bytes[len_word_byte_off + 3] = static_cast<uint8_t>((words >> 24) & 0xFFu);
+        }
+        void unabbrev_record(unsigned cur_aw, uint32_t code, const std::vector<uint64_t> &ops) {
+            write(cur_aw, 3u); // UNABBREV_RECORD
+            write_vbr(6, code);
+            write_vbr(6, ops.size());
+            for (uint64_t v : ops) write_vbr(6, v);
+        }
+    };
+
+    auto build_bc = [&](bool corrupt_asm_len) -> std::vector<uint8_t> {
+        BitWriter bw;
+        bw.write(32, 0xdec04342u); // 'B','C',0xc0,0xde
+        const size_t mod_len = bw.enter_subblock(2, 8u /*BLK_MODULE*/, 3);
+        bw.unabbrev_record(3, 1u /*MOD_VERSION*/, {1u});
+
+        // TYPE_BLOCK_NEW (17):
+        //   0: i32, 1: void, 2: fn void(), 3: ptr(fn void()), 4: metadata, 5: opaque ptr
+        const size_t ty_len = bw.enter_subblock(3, 17u, 3);
+        bw.unabbrev_record(3, 1u /*TYPE_NUMENTRY*/, {6u});
+        bw.unabbrev_record(3, 7u /*TYPE_INTEGER*/, {32u});
+        bw.unabbrev_record(3, 2u /*TYPE_VOID*/, {});
+        bw.unabbrev_record(3, 21u /*TYPE_FUNCTION*/, {0u, 1u});
+        bw.unabbrev_record(3, 8u /*TYPE_POINTER*/, {2u, 0u});
+        bw.unabbrev_record(3, 16u /*TYPE_METADATA*/, {});
+        bw.unabbrev_record(3, 25u /*TYPE_OPAQUE_POINTER*/, {0u});
+        bw.exit_block(3, ty_len);
+
+        // MOD_FUNCTION (v1): val_id = 0 -> fn type 3 (ptr to fn void()), non-proto
+        bw.unabbrev_record(3, 8u /*MOD_FUNCTION*/, {3u, 0u, 0u, 0u});
+
+        // VALUE_SYMTAB (14): name val 0 -> "old_entry"
+        const size_t vst_len = bw.enter_subblock(3, 14u, 3);
+        bw.unabbrev_record(3, 1u /*VST_ENTRY*/, {0u, 'o','l','d','_','e','n','t','r','y'});
+        bw.exit_block(3, vst_len);
+
+        // CONSTANTS_BLOCK (11):
+        //   val 1: CST_INLINEASM (30) empty ("", "") with fnty=2
+        //   val 2: CST_INLINEASM_OLD (18) ("nop", "~{memory}")
+        const size_t cst_len = bw.enter_subblock(3, 11u, 3);
+        bw.unabbrev_record(3, 1u /*CST_SETTYPE*/, {5u}); // opaque ptr
+        if (corrupt_asm_len) {
+            bw.unabbrev_record(3, 30u /*CST_INLINEASM*/, {2u, 1u, 999u, 0u});
+        } else {
+            bw.unabbrev_record(3, 30u /*CST_INLINEASM*/, {2u, 1u, 0u, 0u});
+            bw.unabbrev_record(3, 1u /*CST_SETTYPE*/, {3u}); // ptr to fn void()
+            bw.unabbrev_record(3, 18u /*CST_INLINEASM_OLD*/,
+                               {1u, 3u, 'n','o','p', 9u, '~','{','m','e','m','o','r','y','}'});
+        }
+        bw.exit_block(3, cst_len);
+
+        // METADATA_BLOCK (15) with legacy LLVM 3.x MD_OLD_NODE (8):
+        //   md[1] (0-based 0): empty outputs OLD_NODE ()
+        //   md[2] (0-based 1): empty inputs OLD_NODE ()
+        //   md[3] (0-based 2): entry OLD_NODE (ptr(fn) val 0, md 0, md 1)
+        //   named_md "air.kernel" = [2] (-> 1-based md[3])
+        const size_t md_len = bw.enter_subblock(3, 15u, 3);
+        bw.unabbrev_record(3, 8u /*MD_OLD_NODE*/, {});
+        bw.unabbrev_record(3, 8u /*MD_OLD_NODE*/, {});
+        bw.unabbrev_record(3, 8u /*MD_OLD_NODE*/, {3u, 0u, 4u, 0u, 4u, 1u});
+        bw.unabbrev_record(3, 4u /*MD_NAME*/, {'a','i','r','.','k','e','r','n','e','l'});
+        bw.unabbrev_record(3, 10u /*MD_NAMED_NODE*/, {2u});
+        bw.exit_block(3, md_len);
+
+        bw.exit_block(3, mod_len);
+        return bw.bytes;
+    };
+
+    const auto bc_ok = build_bc(false);
+    AirModule mod;
+    std::string err;
+    if (!parse_air_bitcode(bc_ok.data(), bc_ok.size(), mod, err)) {
+        std::fprintf(stderr, "[FAIL] v24 synthetic bitcode parse failed: %s\n", err.c_str());
+        return false;
+    }
+    const AirConstant *c_empty = mod.lookup_constant(nullptr, 1u);
+    const AirConstant *c_old = mod.lookup_constant(nullptr, 2u);
+    if (!c_empty || c_empty->kind != ValueKind::ConstInlineAsm ||
+        !c_empty->inline_asm.empty() || !c_empty->inline_asm_constraints.empty() || c_empty->opcode != 2u ||
+        !c_old || c_old->kind != ValueKind::ConstInlineAsm ||
+        c_old->inline_asm != "nop" || c_old->inline_asm_constraints != "~{memory}") {
+        std::fprintf(stderr, "[FAIL] v24 CST_INLINEASM / CST_INLINEASM_OLD constant decode mismatch\n");
+        return false;
+    }
+    if (!parse_air_metadata(mod, err) || mod.entries.size() != 1 ||
+        mod.entries[0].stage != AirStage::Compute || mod.entries[0].func_name != "old_entry" ||
+        mod.entries[0].func_val_id != 0u) {
+        std::fprintf(stderr, "[FAIL] v24 MD_OLD_NODE metadata parse failed: err=%s entries=%zu\n",
+                     err.c_str(), mod.entries.size());
+        return false;
+    }
+
+    const auto bc_bad = build_bc(true);
+    AirModule mod_bad;
+    std::string err_bad;
+    if (parse_air_bitcode(bc_bad.data(), bc_bad.size(), mod_bad, err_bad)) {
+        std::fprintf(stderr, "[FAIL] v24 expected out-of-bounds CST_INLINEASM asm_len to fail\n");
+        return false;
+    }
+
+    std::printf("[PASS] v24 bitcode_reader: CST_INLINEASM(30), CST_INLINEASM_OLD(18), MD_OLD_NODE(8) & bounds guard green\n");
+    return true;
+}
+
+// 34. v24: Legacy MTLB v2.2 without MDSZ tag (16B padded spans, shared offsets, SHA-256, explicit MDSZ=0)
+bool test_v24_mtlb_v22_without_mdsz() {
+    auto push_u16 = [](std::vector<uint8_t> &v, uint16_t x) {
+        v.push_back(static_cast<uint8_t>(x & 0xFFu));
+        v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+    };
+    auto push_u32 = [](std::vector<uint8_t> &v, uint32_t x) {
+        for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFu));
+    };
+    auto make_wrapper = [&](uint32_t payload_len, uint32_t pad_bytes) {
+        std::vector<uint8_t> w;
+        push_u32(w, 0x0b17c0deu); // wrapper magic
+        push_u32(w, 0u);          // version
+        push_u32(w, 20u);         // offset
+        push_u32(w, payload_len); // bitcode size
+        push_u32(w, 0u);          // cpu type
+        push_u32(w, 0xdec04342u); // 'B','C',0xc0,0xde
+        for (uint32_t i = 4; i < payload_len; ++i) w.push_back(static_cast<uint8_t>(0xA0u + (i & 0x0Fu)));
+        for (uint32_t i = 0; i < pad_bytes; ++i) w.push_back(0u);
+        return w;
+    };
+
+    // Mod0: 20B wrapper hdr + 8B bitcode + 4B alignment pad = 32B total span
+    // Mod1: 20B wrapper hdr + 12B bitcode + 0B pad = 32B total span (shared by fn_b & fn_c)
+    const auto mod0 = make_wrapper(8u, 4u);
+    const auto mod1 = make_wrapper(12u, 0u);
+    uint8_t sha0[32], sha1[32];
+    sha256_bytes(mod0.data(), mod0.size(), sha0);
+    sha256_bytes(mod1.data(), mod1.size(), sha1);
+
+    struct FnSpec {
+        std::string name;
+        uint8_t type;
+        uint64_t bc_off;
+        const uint8_t *sha;
+        bool emit_mdsz;
+        uint64_t mdsz;
+    };
+    auto build_mtlb = [&](const std::vector<FnSpec> &specs) {
+        std::vector<uint8_t> fn_sec;
+        push_u32(fn_sec, static_cast<uint32_t>(specs.size()));
+        const size_t list_start = fn_sec.size();
+        for (const auto &sp : specs) {
+            std::vector<uint8_t> body;
+            auto add_tag = [&](const char tag[4], const void *p, uint16_t len) {
+                body.insert(body.end(), tag, tag + 4);
+                push_u16(body, len);
+                const auto *bp = static_cast<const uint8_t *>(p);
+                body.insert(body.end(), bp, bp + len);
+            };
+            std::string nm = sp.name;
+            nm.push_back('\0');
+            add_tag("NAME", nm.data(), static_cast<uint16_t>(nm.size()));
+            add_tag("TYPE", &sp.type, 1);
+            if (sp.sha) add_tag("HASH", sp.sha, 32);
+            uint8_t offt[24] = {};
+            for (int i = 0; i < 8; ++i) offt[16 + i] = static_cast<uint8_t>((sp.bc_off >> (i * 8)) & 0xFFu);
+            add_tag("OFFT", offt, 24);
+            if (sp.emit_mdsz) {
+                uint8_t mdb[8] = {};
+                for (int i = 0; i < 8; ++i) mdb[i] = static_cast<uint8_t>((sp.mdsz >> (i * 8)) & 0xFFu);
+                add_tag("MDSZ", mdb, 8);
+            }
+            body.insert(body.end(), {'E','N','D','T'});
+            push_u32(fn_sec, static_cast<uint32_t>(4u + body.size()));
+            fn_sec.insert(fn_sec.end(), body.begin(), body.end());
+        }
+        const size_t fn_list_len = fn_sec.size() - list_start;
+
+        std::vector<uint8_t> bc_sec;
+        bc_sec.insert(bc_sec.end(), mod0.begin(), mod0.end());
+        bc_sec.insert(bc_sec.end(), mod1.begin(), mod1.end());
+
+        std::vector<uint8_t> out(88u, 0u);
+        const uint64_t fn_off = 88u;
+        const uint64_t bc_off = fn_off + fn_sec.size();
+        const uint64_t total_sz = bc_off + bc_sec.size();
+        std::memcpy(out.data() + 0, "MTLB", 4);
+        out[6] = 2; out[8] = 2; // version 2.2
+        auto put_u64 = [&](size_t at, uint64_t x) {
+            for (int i = 0; i < 8; ++i) out[at + i] = static_cast<uint8_t>((x >> (i * 8)) & 0xFFu);
+        };
+        put_u64(16, total_sz);
+        put_u64(24, fn_off);
+        put_u64(32, fn_list_len);
+        put_u64(72, bc_off);
+        put_u64(80, bc_sec.size());
+        out.insert(out.end(), fn_sec.begin(), fn_sec.end());
+        out.insert(out.end(), bc_sec.begin(), bc_sec.end());
+        return out;
+    };
+
+    // Positive: 3 legacy functions without MDSZ (fn_a padded, fn_b & fn_c shared offset) + 1 symbol-only MDSZ=0
+    auto good_buf = build_mtlb({
+        {"fn_a", 0, 0u, sha0, false, 0},
+        {"fn_b", 1, mod0.size(), sha1, false, 0},
+        {"fn_c", 1, mod0.size(), sha1, false, 0},
+        {"fn_sym_only", 2, 0u, nullptr, true, 0},
+    });
+    MtlbArchive arc;
+    std::string err;
+    if (!parse_mtlb(good_buf.data(), good_buf.size(), /*verify_sha256=*/true, arc, err) ||
+        arc.functions.size() != 4 ||
+        !arc.functions[0].has_bitcode || arc.functions[0].wrapper_size != 32u || arc.functions[0].bitcode_size != 8u ||
+        !arc.functions[1].has_bitcode || arc.functions[1].wrapper_size != 32u || arc.functions[1].bitcode_size != 12u ||
+        !arc.functions[2].has_bitcode || arc.functions[2].wrapper_size != 32u || arc.functions[2].bitcode_size != 12u ||
+        arc.functions[3].has_bitcode) {
+        std::fprintf(stderr, "[FAIL] v24 MTLB v2.2 without MDSZ parse mismatch: err=%s\n", err.c_str());
+        return false;
+    }
+
+    // Negative 1: corrupted bitcode byte must fail SHA-256 check
+    auto bad_sha = good_buf;
+    bad_sha[bad_sha.size() - mod1.size() - 1] ^= 0xFFu;
+    MtlbArchive arc_bad;
+    if (parse_mtlb(bad_sha.data(), bad_sha.size(), /*verify_sha256=*/true, arc_bad, err)) {
+        std::fprintf(stderr, "[FAIL] v24 expected corrupted MTLB v2.2 padding byte to fail SHA-256\n");
+        return false;
+    }
+
+    // Negative 2: out-of-bounds OFFT without MDSZ must fail cleanly
+    auto bad_oob = build_mtlb({{"fn_oob", 0, 9999u, sha0, false, 0}});
+    if (parse_mtlb(bad_oob.data(), bad_oob.size(), /*verify_sha256=*/false, arc_bad, err)) {
+        std::fprintf(stderr, "[FAIL] v24 expected OOB MTLB v2.2 OFFT without MDSZ to fail\n");
+        return false;
+    }
+
+    std::printf("[PASS] v24 MTLB v2.2 without MDSZ: padded span, shared offset, SHA-256, explicit MDSZ=0 & OOB guard green\n");
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
@@ -5672,6 +6060,9 @@ int main() {
     if (!test_air_mad_intrinsics(ir3)) ++failures;
     if (!test_v23_abs_diff_signed_and_unsigned_all_widths(ir3)) ++failures;
     if (!test_v23_quadgroup_sysvals_metadata_and_lowering(ir3)) ++failures;
+    if (!test_v24_inline_asm_noop_and_contract7_guard(ir3)) ++failures;
+    if (!test_v24_bitcode_inlineasm_and_old_mdnode()) ++failures;
+    if (!test_v24_mtlb_v22_without_mdsz()) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
