@@ -767,6 +767,49 @@ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
     return NM_EMIT_OK;
 }
 
+NmEmitStatus IbWriter::emit_a740_sysmem_pre_color_clear_sync() {
+    // Mesa Turnip tu_cmd_buffer.h:111-125 & tu_clear_blit.cc:5234-5237:
+    // Because Fast Path B (COLOR_OUTPUT -> COLOR_OUTPUT) can leave dirty 3D CCU Color lines
+    // resident across consecutive SYSMEM passes (potentially at MRT > 0 / layer > 0 hash slots),
+    // clean & invalidate CCU Color before an A2D CP_BLIT color clear whenever NM_DIRTY_CCU_COLOR
+    // is set so prior 3D CCU lines can never evict and clobber the freshly cleared surface.
+    // Zero extra events when CCU Color is already clean!
+    if ((dirty_domains_ & NM_DIRTY_CCU_COLOR) == 0u) {
+        if (!barrier_wfi_done_) {
+            struct ScopedBarrierEmit {
+                bool &flag;
+                explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
+                ~ScopedBarrierEmit() { flag = false; }
+            } scoped_guard(in_barrier_emit_);
+            NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            barrier_wfi_done_ = true;
+        }
+        return NM_EMIT_OK;
+    }
+    struct ScopedBarrierEmit {
+        bool &flag;
+        explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
+        ~ScopedBarrierEmit() { flag = false; }
+    } scoped_guard(in_barrier_emit_);
+    const auto emit_ev = [&](enum vgt_event_type ev) -> NmEmitStatus {
+        const auto ev0 = CP_EVENT_WRITE7_0(
+            .event = ev, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
+        const uint32_t w0 = static_cast<uint32_t>(ev0.value);
+        return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
+    };
+    NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_ev(CCU_INVALIDATE_COLOR);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    dirty_domains_ &= ~NM_DIRTY_CCU_COLOR;
+    ccu_color_multi_mrt_or_layered_ = false;
+    barrier_wfi_done_ = true;
+    return NM_EMIT_OK;
+}
+
 NmEmitStatus IbWriter::emit_a740_sysmem_pre_ds_clear_sync() {
     // A2D clears write depth/stencil through CCU color, not CCU depth. If a preceding
     // SYSMEM 3D pass left dirty lines in CCU depth, clean & invalidate CCU depth first so
@@ -851,6 +894,7 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
     dirty_domains_ &= ~(NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE);
+    ccu_color_multi_mrt_or_layered_ = false;
     if (ds_cleared) {
         dirty_domains_ &= ~NM_DIRTY_CCU_DEPTH;
     }
@@ -977,13 +1021,18 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     const bool dst_has_non_ccu_color = (dst_stages == 0u) || ((dst_stages & ~NM_STAGE_COLOR_OUTPUT) != 0u);
     const bool dst_has_non_ccu_depth = (dst_stages == 0u) || ((dst_stages & ~NM_STAGE_DEPTH_STENCIL) != 0u);
 
-    // Fast Path B (Mesa tu_cmd_buffer.cc:5863-5950): Exact same-domain CCU -> CCU
-    // (Color->Color or Depth->Depth across consecutive SYSMEM passes sharing the same CCU
-    // partition). Never elide clean/invalidate on cross-domain CCU transitions (e.g.
-    // DEPTH->COLOR, COLOR->DEPTH, or COLOR|DEPTH->COLOR), since CCU Color and CCU Depth are
-    // separate non-coherent cache partitions!
+    // Fast Path B (Mesa tu_cmd_buffer.cc:5863-5950 & tu_cmd_buffer.h:111-125):
+    // Exact same-domain CCU -> CCU (Color->Color or Depth->Depth across consecutive SYSMEM
+    // passes sharing the same CCU partition). Never elide clean/invalidate on cross-domain CCU
+    // transitions (DEPTH->COLOR, COLOR->DEPTH, COLOR|DEPTH->COLOR), and never elide on
+    // COLOR->COLOR after a multi-MRT or layered pass (since Adreno CCU hashing incorporates
+    // attachment MRT/layer state per Mesa tu_cmd_buffer.h:111-125)!
+    const bool color_multi_mrt_incoherent =
+        (src_stages == NM_STAGE_COLOR_OUTPUT && dst_stages == NM_STAGE_COLOR_OUTPUT &&
+         ccu_color_multi_mrt_or_layered_);
     if (fast_ccu && src_stages != 0u && src_stages == dst_stages &&
-        (src_stages == NM_STAGE_COLOR_OUTPUT || src_stages == NM_STAGE_DEPTH_STENCIL)) {
+        ((src_stages == NM_STAGE_COLOR_OUTPUT && !color_multi_mrt_incoherent) ||
+         src_stages == NM_STAGE_DEPTH_STENCIL)) {
         g_fs_ccu_saved.fetch_add(1u, std::memory_order_relaxed);
         g_fs_wfi_saved.fetch_add(1u, std::memory_order_relaxed);
         if (barrier_wfi_done_) {
@@ -1020,6 +1069,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     bool want_ccu_clean_color =
         eff_clean_ccu && has_dirty_ccu_color && !barrier_ccu_flushed_ &&
         (!fast_ccu ||
+         color_multi_mrt_incoherent ||
          (dst_has_non_ccu_color &&
           (src_stages == 0u || (src_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_BLIT)) != 0u)));
     bool want_ccu_clean_depth =
@@ -1056,7 +1106,8 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     const bool want_ccu_inv_color =
         clean_ccu && invalidate_reads &&
         (fast_ccu
-             ? (dst_wants_ccu_color && src_has_non_ccu_color && (did_clean || !barrier_ccu_invalidated_))
+             ? (dst_wants_ccu_color && (src_has_non_ccu_color || color_multi_mrt_incoherent) &&
+                (did_clean || !barrier_ccu_invalidated_))
              : (eff_clean_ccu && has_dirty_ccu_color && (did_clean || !barrier_ccu_invalidated_)));
     const bool want_ccu_inv_depth =
         clean_ccu && invalidate_reads &&
@@ -1193,7 +1244,10 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         if (st != NM_EMIT_OK) return st;
         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
-        if (want_ccu_clean_color) dirty_domains_ &= ~NM_DIRTY_CCU_COLOR;
+        if (want_ccu_clean_color) {
+            dirty_domains_ &= ~NM_DIRTY_CCU_COLOR;
+            ccu_color_multi_mrt_or_layered_ = false;
+        }
         if (want_ccu_clean_depth) dirty_domains_ &= ~NM_DIRTY_CCU_DEPTH;
         if (want_ccu_clean_blit || emitted_resolve_clean) dirty_domains_ &= ~NM_DIRTY_BLIT_CACHE;
         if (want_ccu_clean &&
@@ -1305,6 +1359,7 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
     dirty_domains_ &= ~(NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE);
+    ccu_color_multi_mrt_or_layered_ = false;
     barrier_uche_invalidated_ = true;
     barrier_cche_invalidated_ = true;
     barrier_wfi_done_ = true;
@@ -1359,6 +1414,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
     dirty_domains_ = 0u;
+    ccu_color_multi_mrt_or_layered_ = false;
 
     st = emit_reg32(SP_UPDATE_CNTL(
         A7XX,

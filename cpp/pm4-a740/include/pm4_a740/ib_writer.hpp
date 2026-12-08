@@ -266,6 +266,8 @@ public:
         NM_DIRTY_ALL          = 0x3Fu,
     };
     void mark_dirty(uint32_t domains) { dirty_domains_ |= domains; }
+    void mark_ccu_color_multi_mrt_or_layered() { ccu_color_multi_mrt_or_layered_ = true; }
+    [[nodiscard]] bool ccu_color_multi_mrt_or_layered() const { return ccu_color_multi_mrt_or_layered_; }
     [[nodiscard]] uint32_t dirty_domains() const { return dirty_domains_; }
     [[nodiscard]] bool is_pure_uche_dirty() const { return dirty_domains_ == NM_DIRTY_UCHE_WRITE; }
     [[nodiscard]] bool barrier_wfi_done() const { return barrier_wfi_done_; }
@@ -277,6 +279,7 @@ public:
     // Mesa Turnip tu_clear_blit.cc:5401-5411 exact SYSMEM A2D clear sync:
     // flushes CCU color (+ CCU depth if ds_cleared) and invalidates only the cleared CCU domain(s)
     // with a single WFI — ZERO CACHE_CLEAN and ZERO CACHE_INVALIDATE7 (keeps L2 UCHE hot).
+    NmEmitStatus emit_a740_sysmem_pre_color_clear_sync();
     NmEmitStatus emit_a740_sysmem_pre_ds_clear_sync();
     NmEmitStatus emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_cleared);
     // Mesa Turnip UCHE-coherent compute->compute barrier: WFI + CP_CCHE_INVALIDATE only
@@ -362,6 +365,7 @@ private:
     bool barrier_ccu_invalidated_ = false;
     bool barrier_cche_invalidated_ = false;
     bool barrier_wfi_done_ = false;
+    bool ccu_color_multi_mrt_or_layered_ = false;
     uint32_t dirty_domains_ = NM_DIRTY_ALL;
     uint32_t current_segment_ib2_dwords_ = 0;
     uint32_t active_pass_id_ = 0;

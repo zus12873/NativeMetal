@@ -914,9 +914,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (att.pixel_format == NM_FMT_NONE || att.load_action != NM_LOAD_ACTION_CLEAR) {
             continue;
         }
-        if (!emitted_clear && !writer.barrier_wfi_done()) {
-            NmEmitStatus wst = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-            if (wst != NM_EMIT_OK) return wst;
+        if (!emitted_clear) {
+            NmEmitStatus pre_st = writer.emit_a740_sysmem_pre_color_clear_sync();
+            if (pre_st != NM_EMIT_OK) return pre_st;
         }
         emitted_clear = true;
         emitted_color_clear = true;
@@ -1534,6 +1534,10 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
 
     st = writer.emit_context_reg_bunch(bunch, bunch_n);
     if (st != NM_EMIT_OK) return st;
+
+    if (pl.color_count > 1u || pl.reserved > 1u) {
+        writer.mark_ccu_color_multi_mrt_or_layered();
+    }
 
     // Reset full Metal default dynamic render-encoder state at every Sysmem pass begin
     // so zero depth/stencil/blend-color/depth-bias/cull/winding/clip/viewport/prefetch/restart

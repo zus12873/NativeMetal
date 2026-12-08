@@ -78,6 +78,7 @@ extern "C" id<MTLFunction> nm_v2_host_test_make_glir_function(id<MTLDevice> devi
 
 extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex);
 extern "C" uint32_t nm_v2_host_test_set_chip_id(id<MTLDevice> device, uint32_t chipId);
+extern "C" BOOL nm_v2_host_test_scheduled_present_enabled(void);
 extern "C" uint32_t nm_v2_host_test_air_compile_flags(id<MTLDevice> device,
                                                      BOOL isFragment,
                                                      uint32_t rasterSampleCount);
@@ -5146,6 +5147,161 @@ static void test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface(id<MTLDevi
     printf("PASS: A740 Shared-RT UBWC gate, >=16384px small-tex slab + purge guard, and WC shared RT IOSurfaces\n");
 }
 
+@interface NMV2HostTestDrawable : NSObject <MTLDrawable> {
+@public
+    id<MTLTexture> _texture;
+    uint32_t _seq;
+    std::vector<uint32_t> *_orderLog;
+    dispatch_semaphore_t _sem;
+    os_unfair_lock *_logLock;
+}
+- (id<MTLTexture>)texture;
+@end
+
+@implementation NMV2HostTestDrawable
+- (id<MTLTexture>)texture { return _texture; }
+- (CFTimeInterval)presentedTime { return 0.0; }
+- (NSUInteger)drawableID { return (NSUInteger)_seq; }
+- (void)addPresentedHandler:(MTLDrawablePresentedHandler)block { (void)block; }
+- (void)present {
+    if (_logLock && _orderLog) {
+        os_unfair_lock_lock(_logLock);
+        _orderLog->push_back(_seq);
+        os_unfair_lock_unlock(_logLock);
+    }
+    if (_sem) dispatch_semaphore_signal(_sem);
+}
+- (void)presentAtTime:(CFTimeInterval)presentationTime {
+    (void)presentationTime;
+    [self present];
+}
+- (void)presentAfterMinimumDuration:(CFTimeInterval)duration {
+    (void)duration;
+    [self present];
+}
+@end
+
+static void test_a740_scheduled_present_and_ios_feature_sets(id<MTLDevice> dev) {
+    auto saveEnv = [](const char *k) -> std::pair<bool, std::string> {
+        const char *v = getenv(k);
+        return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string());
+    };
+    auto restoreEnv = [](const char *k, const std::pair<bool, std::string> &sv) {
+        if (sv.first) setenv(k, sv.second.c_str(), 1);
+        else unsetenv(k);
+    };
+    const auto origSp = saveEnv("NATIVE_METAL_SCHEDULED_PRESENT");
+    const auto origPost = saveEnv("NATIVE_METAL_POST_COMPLETE_PRESENT");
+    const auto origSync = saveEnv("NATIVE_METAL_PRESENT_CPU_SYNC");
+    const auto origIosFs = saveEnv("NATIVE_METAL_DISABLE_IOS_FEATURE_SETS");
+    const uint32_t origChipId = nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_740);
+    auto restoreAll = [&]() {
+        (void)nm_v2_host_test_set_chip_id(dev, origChipId);
+        restoreEnv("NATIVE_METAL_SCHEDULED_PRESENT", origSp);
+        restoreEnv("NATIVE_METAL_POST_COMPLETE_PRESENT", origPost);
+        restoreEnv("NATIVE_METAL_PRESENT_CPU_SYNC", origSync);
+        restoreEnv("NATIVE_METAL_DISABLE_IOS_FEATURE_SETS", origIosFs);
+    };
+
+    unsetenv("NATIVE_METAL_SCHEDULED_PRESENT");
+    unsetenv("NATIVE_METAL_POST_COMPLETE_PRESENT");
+    unsetenv("NATIVE_METAL_PRESENT_CPU_SYNC");
+    unsetenv("NATIVE_METAL_DISABLE_IOS_FEATURE_SETS");
+
+    // 1. cd88bh: scheduledPresent defaults YES on both A740 and A750, with clean rollback switches.
+    assert(nm_v2_host_test_scheduled_present_enabled() == YES);
+    (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_750);
+    assert(nm_v2_host_test_scheduled_present_enabled() == YES);
+    (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_740);
+
+    setenv("NATIVE_METAL_SCHEDULED_PRESENT", "0", 1);
+    assert(nm_v2_host_test_scheduled_present_enabled() == NO);
+    unsetenv("NATIVE_METAL_SCHEDULED_PRESENT");
+
+    setenv("NATIVE_METAL_POST_COMPLETE_PRESENT", "1", 1);
+    assert(nm_v2_host_test_scheduled_present_enabled() == NO);
+    unsetenv("NATIVE_METAL_POST_COMPLETE_PRESENT");
+
+    setenv("NATIVE_METAL_PRESENT_CPU_SYNC", "1", 1);
+    assert(nm_v2_host_test_scheduled_present_enabled() == NO);
+    unsetenv("NATIVE_METAL_PRESENT_CPU_SYNC");
+
+    setenv("NATIVE_METAL_SCHEDULED_PRESENT", "1", 1);
+    assert(nm_v2_host_test_scheduled_present_enabled() == YES);
+    unsetenv("NATIVE_METAL_SCHEDULED_PRESENT");
+
+    // 2. Live FIFO presentDrawable: delivery across 3 consecutive CBs under BOTH scheduledPresent=YES
+    //    (default A740) and NATIVE_METAL_SCHEDULED_PRESENT=0 rollback (zero UAF / out-of-order / deadlock).
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:64
+                                                                                 height:64
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> linTex = [dev newTextureWithDescriptor:td];
+    assert(linTex != nil && nm_v2_host_test_texture_layout(linTex) == NM_LAYOUT_LINEAR);
+
+    for (int mode = 0; mode < 2; ++mode) {
+        if (mode == 0) unsetenv("NATIVE_METAL_SCHEDULED_PRESENT");
+        else setenv("NATIVE_METAL_SCHEDULED_PRESENT", "0", 1);
+        std::vector<uint32_t> order;
+        os_unfair_lock logLock = OS_UNFAIR_LOCK_INIT;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        std::vector<id<MTLCommandBuffer>> cbs;
+        for (uint32_t s = 1u; s <= 3u; ++s) {
+            NMV2HostTestDrawable *drw = [[NMV2HostTestDrawable alloc] init];
+            drw->_texture = linTex;
+            drw->_seq = s;
+            drw->_orderLog = &order;
+            drw->_sem = sem;
+            drw->_logLock = &logLock;
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            assert(cb != nil);
+            [cb presentDrawable:drw];
+            [cb commit];
+            cbs.push_back(cb);
+        }
+        for (int i = 0; i < 3; ++i) {
+            const long w = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+            assert(w == 0);
+        }
+        for (id<MTLCommandBuffer> cb : cbs) {
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+        }
+        assert(order.size() == 3u && order[0] == 1u && order[1] == 2u && order[2] == 3u);
+    }
+    unsetenv("NATIVE_METAL_SCHEDULED_PRESENT");
+
+    // 3. cd88bh Rank #3: On macOS (!TARGET_OS_IOS), supportsFeatureSet: returns YES for macOS
+    //    10000..10005, NO by default for iOS GPUFamily 1..3 (0..14), YES for 0..10 & 12..14 under
+    //    explicit NATIVE_METAL_DISABLE_IOS_FEATURE_SETS=0 opt-in (11/15/16 remain NO), while
+    //    supportsASTCTextureCompression remains YES independently.
+    SEL fsSel = sel_registerName("supportsFeatureSet:");
+    auto checkFs = [&](NSUInteger fs) -> BOOL {
+        return ((BOOL (*)(id, SEL, NSUInteger))objc_msgSend)(dev, fsSel, fs);
+    };
+    assert(checkFs(10000) == YES && checkFs(10005) == YES);
+    assert(checkFs(0) == NO && checkFs(4) == NO && checkFs(10) == NO && checkFs(14) == NO);
+    assert(checkFs(11) == NO && checkFs(15) == NO && checkFs(16) == NO);
+
+    setenv("NATIVE_METAL_DISABLE_IOS_FEATURE_SETS", "0", 1);
+    assert(checkFs(0) == YES && checkFs(4) == YES && checkFs(10) == YES && checkFs(12) == YES && checkFs(14) == YES);
+    assert(checkFs(11) == NO && checkFs(15) == NO && checkFs(16) == NO);
+
+    setenv("NATIVE_METAL_DISABLE_IOS_FEATURE_SETS", "1", 1);
+    assert(checkFs(0) == NO && checkFs(4) == NO && checkFs(14) == NO);
+    assert(checkFs(10000) == YES && checkFs(10005) == YES);
+
+    SEL astcSel = sel_registerName("supportsASTCTextureCompression");
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, astcSel) == YES);
+
+    restoreAll();
+    printf("PASS: A740 scheduledPresent default ON + FIFO rollback + macOS supportsFeatureSet iOS gating\n");
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -5204,6 +5360,7 @@ int main() {
         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
         NMV2_RUN_TEST(test_iosurface_active_ro_then_rw_shadow_fallback, dev);
         NMV2_RUN_TEST(test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface, dev);
+        NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

@@ -971,6 +971,60 @@ static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint
 // Default OFF on Adreno 740 (0x43050a01 / unknown) so ANGLE/Skia/Steam MTLStorageModeShared render targets
 // use direct CPU linear replaceRegion:/getBytes: instead of unordered cross-queue _internalUploadQueue A2D
 // blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON), and ON on A750.
+// Chip/platform-aware scheduled-time CAMetalDrawable presentation policy:
+// Explicit rollback via NATIVE_METAL_PRESENT_CPU_SYNC=1, NATIVE_METAL_POST_COMPLETE_PRESENT=1,
+// or NATIVE_METAL_SCHEDULED_PRESENT=0 disables scheduled-time presentation; explicit
+// NATIVE_METAL_SCHEDULED_PRESENT=1 enables it.
+// Default ON on both Adreno 740 (with foreground single-FIFO Ring 0 gpu-preempt=1 per
+// unixnu-xigua @ 0304bbc0) and Adreno 750, eliminating the inter-frame GPU completion bubble
+// and CEF/WindowServer popup first-frame present delay.
+static inline int nm_v2_scheduled_present_env_override(void) {
+    const char *optIn = getenv("NATIVE_METAL_SCHEDULED_PRESENT");
+    const char *forceSync = getenv("NATIVE_METAL_PRESENT_CPU_SYNC");
+    const char *forcePost = getenv("NATIVE_METAL_POST_COMPLETE_PRESENT");
+    if ((forceSync && forceSync[0] == '1') ||
+        (forcePost && forcePost[0] == '1') ||
+        (optIn && optIn[0] == '0')) {
+        return 0;
+    }
+    if (optIn && optIn[0] == '1') {
+        return 1;
+    }
+    return -1;
+}
+static inline BOOL nm_v2_scheduled_present_enabled(void) {
+#ifdef NM_V2_HOST_TEST
+    const int ov = nm_v2_scheduled_present_env_override();
+    return (ov >= 0) ? (ov != 0) : YES;
+#else
+    static int sScheduledPresentOverride = -1;
+    static dispatch_once_t sSchedPresentOnce;
+    dispatch_once(&sSchedPresentOnce, ^{
+        sScheduledPresentOverride = nm_v2_scheduled_present_env_override();
+    });
+    return (sScheduledPresentOverride >= 0) ? (sScheduledPresentOverride != 0) : YES;
+#endif
+}
+
+// Platform-aware iOS GPUFamily 1..3 feature-set policy (enum 0..10, 12..14):
+// In Apple's <Metal/MTLDevice.h>, MTLFeatureSet_iOS_GPUFamily* are API_UNAVAILABLE(macos):
+// real macOS GPUs return NO for 0..14 (only macOS feature sets 10000..10005 return YES),
+// preventing macOS frameworks/apps (Chromium/Skia/ANGLE/QuartzCore) from entering iOS-TBDR
+// paths while supportsFamily:Apple* and supportsMemorylessRenderTargets are NO.
+// On iOS/iPadOS (TARGET_OS_IOS) default YES; on macOS default NO (opt-in via
+// NATIVE_METAL_DISABLE_IOS_FEATURE_SETS=0 for PlayCover/iOS binaries, or =1 to force off).
+static inline BOOL nm_v2_ios_feature_sets_enabled(void) {
+    const char *e = getenv("NATIVE_METAL_DISABLE_IOS_FEATURE_SETS");
+    if (e != nullptr && e[0] != '\0') {
+        return (strcmp(e, "0") == 0) ? YES : NO;
+    }
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    return YES;
+#else
+    return NO;
+#endif
+}
+
 static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
     const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
     if (e != nullptr && e[0] != '\0') {
@@ -21943,34 +21997,16 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     const BOOL tailCommitOk = (!hasExistingError && commitRc == NM_V2_OK);
     const BOOL needSyncRetire = tailReservationsHeld || hasShadowedPresent;
 
-    // v79: Scheduled-time CAMetalDrawable presentation on single-ring IO-coherent hardware.
+    // v79 / cd88bh: Scheduled-time CAMetalDrawable presentation on single-FIFO foreground Ring 0
+    // (Adreno 740 under gpu-preempt=1 per unixnu-xigua @ 0304bbc0, and single-ring Adreno 750).
     // Once nm_v2_batch_commit has enqueued the GPU commands (ending with CCU_CLEAN + CACHE_FLUSH7
-    // + WAIT_MEM_WRITES + WFI) onto the single FIFO CP ring, direct (non-shadowed) drawables can
-    // be handed to CoreAnimation/WindowServer immediately at Scheduled time instead of waiting
-    // behind GPU completion + IRQ + _completionQueue + _presentQueue hops. WindowServer's own
-    // GPU composite executes strictly after our FIFO job on the same ring, and direct DPU scanout
-    // waits on native_adreno_fences before latching.
-    // R5 / v173: Default to post-GPU-completion presentation on A740 (2-ring preemption safety)
-    // and scheduled-time presentation on single-FIFO-ring A750 (OPD2404). Override explicitly via
-    // NATIVE_METAL_SCHEDULED_PRESENT=0|1, NATIVE_METAL_PRESENT_CPU_SYNC=1, or
-    // NATIVE_METAL_POST_COMPLETE_PRESENT=1.
-    static int sScheduledPresentOverride = -1; // -1 = chip default, 0 = disabled, 1 = enabled
-    static dispatch_once_t sSchedPresentOnce;
-    dispatch_once(&sSchedPresentOnce, ^{
-        const char *optIn = getenv("NATIVE_METAL_SCHEDULED_PRESENT");
-        const char *forceSync = getenv("NATIVE_METAL_PRESENT_CPU_SYNC");
-        const char *forcePost = getenv("NATIVE_METAL_POST_COMPLETE_PRESENT");
-        if ((forceSync && forceSync[0] == '1') ||
-            (forcePost && forcePost[0] == '1') ||
-            (optIn && optIn[0] == '0')) {
-            sScheduledPresentOverride = 0;
-        } else if (optIn && optIn[0] == '1') {
-            sScheduledPresentOverride = 1;
-        }
-    });
-    const BOOL isA750Present = (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
-    const BOOL sScheduledPresentEnabled =
-        (sScheduledPresentOverride >= 0) ? (sScheduledPresentOverride != 0) : isA750Present;
+    // + WAIT_MEM_WRITES + WFI) onto Ring 0, direct (non-shadowed) drawables are handed to
+    // CoreAnimation/WindowServer immediately at Scheduled time instead of stalling behind
+    // GPU completion + IRQ + _completionQueue + _presentQueue hops. WindowServer's own GPU
+    // composite executes strictly after our FIFO job on Ring 0, and direct DPU scanout waits on
+    // native_adreno_fences before latching. Roll back explicitly via NATIVE_METAL_SCHEDULED_PRESENT=0,
+    // NATIVE_METAL_PRESENT_CPU_SYNC=1, or NATIVE_METAL_POST_COMPLETE_PRESENT=1.
+    const BOOL sScheduledPresentEnabled = nm_v2_scheduled_present_enabled();
     if (tailCommitOk && !needSyncRetire && hasAnyPresent && sScheduledPresentEnabled &&
         st && st->_presentQueue &&
         st->_pendingDeferredPresents.load(std::memory_order_acquire) == 0u) {
@@ -30793,14 +30829,11 @@ static inline Class nm_v2_device_superclass(void) {
     if (featureSet >= 10000 && featureSet <= 10005) {
         return YES;
     }
-    // v155: Adreno 750 natively supports ETC2/EAC, ASTC (all 14 block sizes), programmable
-    // blending, texture views, cube arrays, and 32-bit float filtering (iOS GPUFamily 1..3:
-    // enum values 0..10 and 12..14; excludes 11/15/16 which require Apple tile shaders/imageblocks).
-    static const BOOL sDisableIosFs = []() {
-        const char *e = getenv("NATIVE_METAL_DISABLE_IOS_FEATURE_SETS");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
-    if (!sDisableIosFs && (featureSet <= 10 || (featureSet >= 12 && featureSet <= 14))) {
+    // iOS GPUFamily 1..3 (enum 0..10 and 12..14; excludes 11/15/16 which require Apple tile
+    // shaders/imageblocks). Default NO on macOS (API_UNAVAILABLE(macos), matching real macOS GPUs),
+    // default YES on iOS/iPadOS; explicit NATIVE_METAL_DISABLE_IOS_FEATURE_SETS=0 opts in on macOS.
+    if (nm_v2_ios_feature_sets_enabled() &&
+        (featureSet <= 10 || (featureSet >= 12 && featureSet <= 14))) {
         return YES;
     }
     return NO;
@@ -37309,6 +37342,10 @@ extern "C" uint32_t nm_v2_host_test_set_chip_id(id<MTLDevice> device, uint32_t c
     const uint32_t prev = state->_devInfo.chip_id;
     state->_devInfo.chip_id = chipId;
     return prev;
+}
+
+extern "C" BOOL nm_v2_host_test_scheduled_present_enabled(void) {
+    return nm_v2_scheduled_present_enabled();
 }
 
 #if NM_V2_HAS_AIR_REFLECTION_TYPES
