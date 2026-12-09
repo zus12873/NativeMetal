@@ -2273,6 +2273,15 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     st = writer.emit_pkt4(0x0d08u, &vsc_0d08_zero, 1u);
     if (st != NM_EMIT_OK) return st;
 
+    // Disable FS execution & FS early preamble before VSC_BINNING_START so BINNING_PASS
+    // never runs stale/cross-process FS preambles against unprogrammed SP_GFX_BINDLESS_BASE[1].
+    st = writer.emit_reg32(A6XX_SP_PS_CNTL_0(.dword = 0u));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_SP_PS_CONFIG(.enabled = false));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(SP_PS_CONST_CONFIG(A7XX, .constlen = 4u, .enabled = false));
+    if (st != NM_EMIT_OK) return st;
+
     st = emit_event_write7(writer, VSC_BINNING_START);
     if (st != NM_EMIT_OK) return st;
 
@@ -2320,7 +2329,11 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bo
 
     // Non-concurrent BR binning (CONCURRENT_BIN_DISABLE): do NOT emit BV-only RM7_BIN_VISIBILITY_END
     // or CP_MEM_TO_SCRATCH_MEM (Mesa tu_cmd_buffer.cc:3672 notes RM7_BIN_VISIBILITY_END is BV-only).
-    return writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = true));
+    st = writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = true));
+    if (st != NM_EMIT_OK) return st;
+    // Neutralize A7xx culled-draw early-preamble HW bug (Mesa tu_cmd_buffer.cc:2307-2324)
+    // before entering VSC tile replay.
+    return writer.emit_reg32(A6XX_SP_PS_CNTL_0(.dword = 0u));
 }
 
 NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
@@ -2675,6 +2688,11 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
         }
         if (st != NM_EMIT_OK) return st;
 
+        // Neutralize A7xx culled-draw early-preamble HW bug (Mesa tu_cmd_buffer.cc:2307-2324)
+        // at tile start so a culled first draw never fires the previous tile's FS early preamble.
+        st = writer.emit_reg32(A6XX_SP_PS_CNTL_0(.dword = 0u));
+        if (st != NM_EMIT_OK) return st;
+
         const uint32_t vis_off = 0u;
         st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_off, 1);
         if (st != NM_EMIT_OK) return st;
@@ -2902,13 +2920,11 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
     NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
     if (st != NM_EMIT_OK) return st;
 
-    // Reset software visibility override, IB2 skip, and VPC_SO_OVERRIDE before leaving GMEM pass.
-    const uint32_t vis_off = 0u;
-    st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_off, 1);
+    // Disable IB2 skip and restore VPC_SO_OVERRIDE before leaving GMEM pass.
+    const uint32_t skip_off = 0u;
+    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_off, 1);
     if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &vis_off, 1);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &vis_off, 1);
+    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &skip_off, 1);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = false));
     if (st != NM_EMIT_OK) return st;
@@ -2983,7 +2999,16 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
         {tpl_wo.reg, static_cast<uint32_t>(tpl_wo.value)},
         {tpla_wo.reg, static_cast<uint32_t>(tpla_wo.value)},
     };
-    return writer.emit_context_reg_bunch(restore_wo, 5);
+    st = writer.emit_context_reg_bunch(restore_wo, 5);
+    if (st != NM_EMIT_OK) return st;
+
+    // Restore visibility override = 1 and RM6_DIRECT_RENDER (USES_GMEM = 0) so IB1 end /
+    // subsequent SYSMEM draws / TTBR0 switch never inherit VISIBILITY_OVERRIDE=0 or RM6_BIN_RENDER_END.
+    const uint32_t vis_on = 1u;
+    st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_on, 1);
+    if (st != NM_EMIT_OK) return st;
+    const uint32_t m_direct = pack_marker(RM6_DIRECT_RENDER, false);
+    return writer.emit_pkt7(CP_SET_MARKER, &m_direct, 1);
 }
 
 } // namespace nm::pm4

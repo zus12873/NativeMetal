@@ -15121,6 +15121,577 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
     std::printf("PASS: test_pr71_fastsync_a740_vsc_gate_and_etc2_astc\n");
 }
 
+void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
+    using namespace nm::pm4;
+
+    const uint32_t reg_ps_cntl0 = A6XX_SP_PS_CNTL_0(.dword = 0u).reg;
+    const uint32_t reg_ps_cfg = A6XX_SP_PS_CONFIG(.enabled = false).reg;
+    const uint32_t reg_ps_ccfg = SP_PS_CONST_CONFIG(A7XX, .constlen = 4u, .enabled = false).reg;
+    const uint32_t reg_ps_base = pack_A6XX_SP_PS_BASE({.qword = 0ULL}).reg;
+    const uint32_t reg_ps_isz = A6XX_SP_PS_INSTR_SIZE(.sp_ps_instr_size = 0u).reg;
+    const uint32_t reg_ps_cntl1 = SP_PS_CNTL_1(A7XX, .dword = 0u).reg;
+    const uint32_t reg_ps_out_cntl = A6XX_SP_PS_OUTPUT_CNTL(.dword = 0u).reg;
+    const uint32_t reg_ps_out_mask = A6XX_SP_PS_OUTPUT_MASK(.dword = 0u).reg;
+    const uint32_t reg_ps_mrt_cntl = A6XX_SP_PS_MRT_CNTL(.dword = 0u).reg;
+    const uint32_t reg_ps_init_tex = A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL(.dword = 0u).reg;
+    const uint32_t reg_rb_mrt0 = A6XX_RB_MRT_CONTROL(0u, .dword = 0u).reg;
+    const uint32_t reg_sp_upd = SP_UPDATE_CNTL(A7XX, .dword = 0u).reg;
+    const uint32_t reg_vs_base = pack_A6XX_SP_VS_BASE({.qword = 0ULL}).reg;
+    const uint32_t reg_vs_cfg = A6XX_SP_VS_CONFIG(.enabled = false).reg;
+    const uint32_t reg_vs_cntl0 = A6XX_SP_VS_CNTL_0(.dword = 0u).reg;
+    const uint32_t reg_vpc_vs = VPC_VS_CNTL(A7XX, .dword = 0u).reg;
+    const uint32_t reg_pc_vs = PC_VS_CNTL(A7XX, .dword = 0u).reg;
+    const uint32_t reg_vfd0 = A6XX_VFD_CNTL_0(.dword = 0u).reg;
+    const uint32_t reg_vfd1 = A6XX_VFD_CNTL_1(.dword = 0u).reg;
+    const uint32_t reg_gras_su = GRAS_SU_CNTL(A7XX, .dword = 0u).reg;
+    const uint32_t reg_gras_cl = GRAS_CL_CNTL(A7XX, .dword = 0u).reg;
+
+    const uint32_t bit_ps_cfg_en = static_cast<uint32_t>(A6XX_SP_PS_CONFIG(.enabled = true).value);
+    const uint32_t bit_ps_ccfg_en = static_cast<uint32_t>(SP_PS_CONST_CONFIG(A7XX, .enabled = true).value);
+    const uint32_t val_ps_ccfg_dis4 = static_cast<uint32_t>(SP_PS_CONST_CONFIG(A7XX, .constlen = 4u, .enabled = false).value);
+    const uint32_t bit_upd_fs = static_cast<uint32_t>(SP_UPDATE_CNTL(A7XX, .fs_state = true).value);
+    const uint32_t bit_upd_vs = static_cast<uint32_t>(SP_UPDATE_CNTL(A7XX, .vs_state = true).value);
+
+    // Helper: visit every PKT4 and CP_CONTEXT_REG_BUNCH register write in a word stream.
+    auto visit_reg_writes = [](const uint32_t *words, size_t n, auto &&fn) {
+        for (size_t i = 0; i < n;) {
+            const uint32_t h = words[i];
+            const uint32_t ty = h >> 28u;
+            const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+            assert(i + 1u + cnt <= n);
+            if (ty == 4u) {
+                const uint32_t base = (h >> 8u) & 0x3FFFFu;
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    fn(base + k, words[i + 1u + k], i);
+                }
+            } else if (ty == 7u && ((h >> 16u) & 0x7Fu) == CP_CONTEXT_REG_BUNCH) {
+                for (uint32_t k = 0; k + 1u < cnt; k += 2u) {
+                    fn(words[i + 1u + k], words[i + 2u + k], i);
+                }
+            }
+            i += 1u + cnt;
+        }
+    };
+
+    // 1. Direct A740 helper verification:
+    //    - emit_gmem_binning_pass_begin clears SP_PS_CNTL_0/SP_PS_CONFIG/SP_PS_CONST_CONFIG before VSC_BINNING_START
+    //    - emit_render_pipeline_state_binning_vs_only emits VS/VPC/VFD/GRAS state and ZERO FS shader/SDS/SP_PS_CNTL_0
+    //    - emit_gmem_binning_pass_end clears SP_PS_CNTL_0=0
+    //    - emit_gmem_tile_begin clears SP_PS_CNTL_0=0 before VISIBILITY_OVERRIDE(0) when vsc != nullptr
+    //    - emit_gmem_pass_epilogue restores VISIBILITY_OVERRIDE(1) and RM6_DIRECT_RENDER
+    {
+        const uint32_t W = 1024u, H = 1024u;
+        NmA740Ubwc4Layout u{};
+        assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &u) == NM_EMIT_OK);
+        NmRenderPassBeginPayload rp{};
+        rp.render_width = W;
+        rp.render_height = H;
+        rp.color_count = 1u;
+        rp.sample_count = 1u;
+        rp.colors[0].va = 0x0000000180000000ULL;
+        rp.colors[0].size_bytes = u.total_bo_bytes;
+        rp.colors[0].width = W;
+        rp.colors[0].height = H;
+        rp.colors[0].stride_bytes = u.pixel_pitch;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        NmA740GmemTilePlan plan{};
+        assert(nm_a740_plan_gmem_tiles(&rp, &plan) == NM_EMIT_OK);
+        assert(plan.total_tiles >= 2u);
+        NmA740VscPlan vsc{};
+        assert(plan_gmem_vsc_pipes(plan, vsc, NM_A740_VSC_MIN_BO_BYTES));
+
+        IbLimits lim{};
+        lim.chip_id = NM_ADRENO740_CHIP_ID;
+        lim.emit_ib1_preamble = false;
+
+        // 1a. emit_gmem_binning_pass_begin
+        {
+            IbWriter w(lim);
+            assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(emit_gmem_binning_pass_begin(w, rp, plan, vsc, 0x00000001C0000000ULL) == NM_EMIT_OK);
+            SegmentedBatch sb{};
+            assert(w.finish(sb) == NM_EMIT_OK);
+            size_t pos_bin_start = SIZE_MAX, pos_ps_cntl0 = SIZE_MAX, pos_ps_cfg = SIZE_MAX, pos_ps_ccfg = SIZE_MAX;
+            for (size_t i = 0; i < sb.words.size();) {
+                const uint32_t h = sb.words[i];
+                const uint32_t ty = h >> 28u;
+                const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+                if (ty == 7u && ((h >> 16u) & 0x7Fu) == CP_EVENT_WRITE7 && cnt >= 1u &&
+                    (sb.words[i + 1u] & 0xFFu) == static_cast<uint32_t>(VSC_BINNING_START)) {
+                    pos_bin_start = i;
+                }
+                i += 1u + cnt;
+            }
+            visit_reg_writes(sb.words.data(), sb.words.size(), [&](uint32_t reg, uint32_t val, size_t off) {
+                if (reg == reg_ps_cntl0) { assert(val == 0u); pos_ps_cntl0 = off; }
+                if (reg == reg_ps_cfg) { assert((val & bit_ps_cfg_en) == 0u); pos_ps_cfg = off; }
+                if (reg == reg_ps_ccfg) { assert(val == val_ps_ccfg_dis4); pos_ps_ccfg = off; }
+            });
+            assert(pos_bin_start != SIZE_MAX);
+            assert(pos_ps_cntl0 < pos_bin_start && pos_ps_cfg < pos_bin_start && pos_ps_ccfg < pos_bin_start);
+        }
+
+        // 1b. emit_render_pipeline_state_binning_vs_only
+        {
+            NmRenderPipelinePayload pso{};
+            pso.vs_va = 0x0000000160000000ULL;
+            pso.fs_va = 0x0000000160010000ULL;
+            pso.vs_instrlen = 4u;
+            pso.fs_instrlen = 8u;
+            pso.vs_constlen_vec4s = 12u;
+            pso.fs_constlen_vec4s = 16u;
+            pso.vs_full_regs = 6u;
+            pso.fs_full_regs = 10u;
+            pso.vs_flags = 1u;
+            pso.fs_flags = 1u; // EARLYPREAMBLE = 1 in FS
+            pso.vpc_stride = 8u;
+            pso.pos_loc = 0u;
+            pso.psize_loc = 255u;
+            pso.vs_out_count = 2u;
+            pso.vfd_vertex_regid = 0u;
+            pso.vfd_instance_regid = 1u;
+            pso.ps_output_regid = 0u;
+            pso.color_write_mask = 0xFu;
+            pso.sample_count = 1u;
+            pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+
+            IbWriter w(lim);
+            assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(emit_render_pipeline_state_binning_vs_only(w, pso) == NM_EMIT_OK);
+            SegmentedBatch sb{};
+            assert(w.finish(sb) == NM_EMIT_OK);
+
+            bool saw_vs_base = false, saw_vs_cfg = false, saw_vs_cntl0 = false;
+            bool saw_vpc_vs = false, saw_pc_vs = false, saw_vfd0 = false, saw_vfd1 = false;
+            bool saw_gras_su = false, saw_gras_cl = false;
+            bool saw_ps_cfg = false, saw_ps_ccfg = false, saw_sp_upd = false;
+            visit_reg_writes(sb.words.data(), sb.words.size(), [&](uint32_t reg, uint32_t val, size_t) {
+                assert(reg != reg_ps_cntl0 && "VS-only binning must NEVER emit SP_PS_CNTL_0");
+                assert(reg != reg_ps_base && reg != reg_ps_base + 1u && "VS-only binning must NEVER emit SP_PS_BASE");
+                assert(reg != reg_ps_isz && reg != reg_ps_cntl1 && reg != reg_ps_out_cntl &&
+                       reg != reg_ps_out_mask && reg != reg_ps_mrt_cntl && reg != reg_ps_init_tex &&
+                       reg != reg_rb_mrt0 && "VS-only binning must NEVER emit FS/MRT state");
+                if (reg == reg_ps_cfg) {
+                    assert((val & bit_ps_cfg_en) == 0u);
+                    saw_ps_cfg = true;
+                }
+                if (reg == reg_ps_ccfg) {
+                    assert((val & bit_ps_ccfg_en) == 0u && val == val_ps_ccfg_dis4);
+                    saw_ps_ccfg = true;
+                }
+                if (reg == reg_sp_upd) {
+                    assert((val & bit_upd_fs) == 0u && "BINNING_PASS must never set SP_UPDATE_CNTL.fs_state=1");
+                    assert((val & bit_upd_vs) != 0u);
+                    saw_sp_upd = true;
+                }
+                if (reg == reg_vs_base) saw_vs_base = true;
+                if (reg == reg_vs_cfg) saw_vs_cfg = true;
+                if (reg == reg_vs_cntl0) saw_vs_cntl0 = true;
+                if (reg == reg_vpc_vs) saw_vpc_vs = true;
+                if (reg == reg_pc_vs) saw_pc_vs = true;
+                if (reg == reg_vfd0) saw_vfd0 = true;
+                if (reg == reg_vfd1) saw_vfd1 = true;
+                if (reg == reg_gras_su) saw_gras_su = true;
+                if (reg == reg_gras_cl) saw_gras_cl = true;
+            });
+            assert(saw_vs_base && saw_vs_cfg && saw_vs_cntl0 && saw_vpc_vs && saw_pc_vs &&
+                   saw_vfd0 && saw_vfd1 && saw_gras_su && saw_gras_cl);
+            assert(saw_ps_cfg && saw_ps_ccfg && saw_sp_upd);
+        }
+
+        // 1c. emit_gmem_binning_pass_end clears SP_PS_CNTL_0 = 0
+        {
+            IbWriter w(lim);
+            assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(emit_gmem_binning_pass_end(w, 0x00000001C0000000ULL, false) == NM_EMIT_OK);
+            SegmentedBatch sb{};
+            assert(w.finish(sb) == NM_EMIT_OK);
+            bool saw_zero = false;
+            visit_reg_writes(sb.words.data(), sb.words.size(), [&](uint32_t reg, uint32_t val, size_t) {
+                if (reg == reg_ps_cntl0) { assert(val == 0u); saw_zero = true; }
+            });
+            assert(saw_zero);
+        }
+
+        // 1d. emit_gmem_tile_begin emits SP_PS_CNTL_0=0 before VISIBILITY_OVERRIDE(0) when vsc != nullptr
+        {
+            IbWriter w(lim);
+            assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(emit_gmem_tile_begin(w, rp, plan, 0u, 0u, 0u, 0u, 0u, false, nullptr, &vsc) == NM_EMIT_OK);
+            SegmentedBatch sb{};
+            assert(w.finish(sb) == NM_EMIT_OK);
+            size_t pos_ps_cntl0 = SIZE_MAX, pos_vis_off = SIZE_MAX, pos_bin5 = SIZE_MAX;
+            for (size_t i = 0; i < sb.words.size();) {
+                const uint32_t h = sb.words[i];
+                const uint32_t ty = h >> 28u;
+                const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+                if (ty == 7u && ((h >> 16u) & 0x7Fu) == CP_SET_BIN_DATA5_OFFSET) {
+                    assert(cnt == 4u && "A740 must emit 4-dword CP_SET_BIN_DATA5_OFFSET");
+                    pos_bin5 = i;
+                } else if (ty == 7u && ((h >> 16u) & 0x7Fu) == CP_SET_VISIBILITY_OVERRIDE && cnt == 1u &&
+                           sb.words[i + 1u] == 0u) {
+                    pos_vis_off = i;
+                }
+                i += 1u + cnt;
+            }
+            visit_reg_writes(sb.words.data(), sb.words.size(), [&](uint32_t reg, uint32_t val, size_t off) {
+                if (reg == reg_ps_cntl0) { assert(val == 0u); pos_ps_cntl0 = off; }
+            });
+            assert(pos_bin5 != SIZE_MAX && pos_ps_cntl0 != SIZE_MAX && pos_vis_off != SIZE_MAX);
+            assert(pos_bin5 < pos_ps_cntl0 && pos_ps_cntl0 < pos_vis_off);
+        }
+
+        // 1e. emit_gmem_pass_epilogue restores VISIBILITY_OVERRIDE(1) and RM6_DIRECT_RENDER (USES_GMEM=0)
+        {
+            IbWriter w(lim);
+            assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(emit_gmem_pass_epilogue(w) == NM_EMIT_OK);
+            SegmentedBatch sb{};
+            assert(w.finish(sb) == NM_EMIT_OK);
+            bool saw_vis = false;
+            uint32_t last_vis = 0xFFFFFFFFu;
+            bool saw_marker = false;
+            uint32_t last_marker = 0xFFFFFFFFu;
+            for (size_t i = 0; i < sb.words.size();) {
+                const uint32_t h = sb.words[i];
+                const uint32_t ty = h >> 28u;
+                const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+                if (ty == 7u && cnt == 1u) {
+                    const uint32_t op = (h >> 16u) & 0x7Fu;
+                    if (op == CP_SET_VISIBILITY_OVERRIDE) {
+                        saw_vis = true;
+                        last_vis = sb.words[i + 1u];
+                    } else if (op == CP_SET_MARKER) {
+                        saw_marker = true;
+                        last_marker = sb.words[i + 1u];
+                    }
+                }
+                i += 1u + cnt;
+            }
+            assert(saw_vis && last_vis == 1u && "emit_gmem_pass_epilogue must restore VISIBILITY_OVERRIDE=1");
+            assert(saw_marker && last_marker == A6XX_CP_SET_MARKER_0_MODE(RM6_DIRECT_RENDER) &&
+                   "emit_gmem_pass_epilogue must restore RM6_DIRECT_RENDER (USES_GMEM=0)");
+        }
+    }
+
+    // 2. End-to-end HW-VSC batch test (SDS pipelines with EARLYPREAMBLE=1 + mid-pass WAIT_FENCE/SIGNAL_FENCE):
+    //    Verifies BOTH binning IB2 and tile-replay IB2 + IB1 epilogue!
+    {
+        const uint64_t as_gen = 9812u;
+        const uint32_t W = 1024u, H = 1024u;
+        NmA740Ubwc4Layout c_ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &c_ubwc) == NM_EMIT_OK);
+        NmA740Tiled63Layout d_t63{};
+        assert(nm_a740_compute_tiled63_layout(W, H, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &d_t63) == NM_EMIT_OK);
+
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(9810, NM_RES_TEXTURE_2D, 0x0000000180000000ULL, c_ubwc.total_bo_bytes, as_gen,
+                     NM_FMT_BGRA8_UNORM, W, H, c_ubwc.pixel_pitch, NM_LAYOUT_UBWC_4),
+            make_res(9811, NM_RES_TEXTURE_2D, 0x0000000184000000ULL, d_t63.total_bo_bytes, as_gen,
+                     NM_FMT_DEPTH32_FLOAT, W, H, d_t63.pixel_pitch, NM_LAYOUT_TILED_6_3),
+            make_res(9812, NM_RES_SHADER_BINARY, 0x0000000160000000ULL, 4096u, as_gen),
+            make_res(9813, NM_RES_SHADER_BINARY, 0x0000000160010000ULL, 4096u, as_gen),
+            make_res(9814, NM_RES_SHADER_BINARY, 0x0000000160020000ULL, 4096u, as_gen),
+            make_res(9815, NM_RES_SHADER_BINARY, 0x0000000160030000ULL, 4096u, as_gen),
+        };
+        std::vector<uint8_t> pay;
+        auto push_pod = [&](const auto &v) -> std::pair<uint32_t, uint32_t> {
+            while (pay.size() % 8u != 0u) pay.push_back(0u);
+            const uint32_t off = static_cast<uint32_t>(pay.size());
+            pay.resize(off + sizeof(v));
+            std::memcpy(pay.data() + off, &v, sizeof(v));
+            return {off, static_cast<uint32_t>(sizeof(v))};
+        };
+
+        NmRenderPassBeginPayload rp{};
+        rp.render_width = W;
+        rp.render_height = H;
+        rp.color_count = 1u;
+        rp.has_depth_stencil = 1u;
+        rp.sample_count = 1u;
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.colors[0].va = ress[0].gpu_addr.va;
+        rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
+        rp.colors[0].width = W;
+        rp.colors[0].height = H;
+        rp.colors[0].stride_bytes = c_ubwc.pixel_pitch;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.depth_stencil.va = ress[1].gpu_addr.va;
+        rp.depth_stencil.size_bytes = ress[1].gpu_addr.size_bytes;
+        rp.depth_stencil.width = W;
+        rp.depth_stencil.height = H;
+        rp.depth_stencil.stride_bytes = d_t63.pixel_pitch;
+        rp.depth_stencil.array_pitch_bytes = d_t63.layer_size;
+        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+        rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        rp.depth_stencil.clear_value[0] = 0x3F800000u;
+        auto [rp_off, rp_sz] = push_pod(rp);
+
+        auto make_pso = [&](uint64_t vs_va, uint64_t fs_va) {
+            NmRenderPipelinePayload pso{};
+            pso.vs_va = vs_va;
+            pso.fs_va = fs_va;
+            pso.vs_instrlen = 2u;
+            pso.fs_instrlen = 4u;
+            pso.vs_constlen_vec4s = 8u;
+            pso.fs_constlen_vec4s = 12u;
+            pso.vs_full_regs = 4u;
+            pso.fs_full_regs = 8u;
+            pso.fs_flags = 1u; // EARLYPREAMBLE=1
+            pso.vpc_stride = 4u;
+            pso.pos_loc = 0u;
+            pso.psize_loc = 255u;
+            pso.vs_out_count = 1u;
+            pso.vfd_vertex_regid = 0xFCu;
+            pso.vfd_instance_regid = 0xFCu;
+            pso.ps_ij_persp_pixel_regid = 0xFCu;
+            pso.ps_output_regid = 0u;
+            pso.color_write_mask = 0xFu;
+            pso.sample_count = 1u;
+            pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+            return push_pod(pso);
+        };
+        auto [pso1_off, pso1_sz] = make_pso(ress[2].gpu_addr.va, ress[3].gpu_addr.va);
+        auto [pso2_off, pso2_sz] = make_pso(ress[4].gpu_addr.va, ress[5].gpu_addr.va);
+        const uint64_t sds1_va = 0x0000000170000000ULL;
+        const uint64_t sds2_va = 0x0000000170001000ULL;
+        const uint32_t sds_dw = 120u;
+
+        std::vector<NmCommandRecord> cmds;
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS;
+        bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        bp.pass_id = 1u;
+        bp.resource_start = 0u;
+        bp.resource_count = 2u;
+        bp.payload_offset = rp_off;
+        bp.payload_bytes = rp_sz;
+        bp.inline_args[0] = 1u;
+        bp.inline_args[1] = 1u;
+        cmds.push_back(bp);
+
+        auto add_bind = [&](uint32_t res_start, uint32_t off, uint32_t sz, uint64_t sds_va) {
+            NmCommandRecord b{};
+            b.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            b.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            b.pass_id = 1u;
+            b.resource_start = res_start;
+            b.resource_count = 2u;
+            b.payload_offset = off;
+            b.payload_bytes = sz;
+            b.inline_args[2] = sds_va;
+            b.inline_args[3] = sds_dw;
+            cmds.push_back(b);
+        };
+        auto add_draw = [&]() {
+            NmCommandRecord drw{};
+            drw.opcode = NM_CMD_DRAW_PRIMITIVES;
+            drw.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            drw.pass_id = 1u;
+            drw.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            drw.inline_args[1] = (3ULL << 32u);
+            drw.inline_args[2] = 1ULL;
+            cmds.push_back(drw);
+        };
+        auto add_fence = [&](uint16_t op) {
+            NmCommandRecord f{};
+            f.opcode = op;
+            f.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            f.pass_id = 1u;
+            f.inline_args[0] = 0ULL;
+            cmds.push_back(f);
+        };
+
+        // Bind PSO1 (twice to verify dedup in binning_only!), 4 draws, mid-pass WAIT_FENCE + SIGNAL_FENCE,
+        // then switch to PSO2 and emit 4 more draws!
+        add_bind(2u, pso1_off, pso1_sz, sds1_va);
+        add_bind(2u, pso1_off, pso1_sz, sds1_va);
+        for (int k = 0; k < 4; ++k) add_draw();
+        add_fence(NM_CMD_WAIT_FENCE);
+        add_fence(NM_CMD_SIGNAL_FENCE);
+        add_bind(4u, pso2_off, pso2_sz, sds2_va);
+        for (int k = 0; k < 4; ++k) add_draw();
+
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS;
+        ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        ep.pass_id = 1u;
+        ep.inline_args[0] = 1u;
+        cmds.push_back(ep);
+
+        auto blob = build_batch(as_gen, cmds, ress, {}, {}, pay);
+
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib = 65536u;
+        cfg.max_bo_refs_per_ib = 256u;
+        cfg.max_relocs_per_ib = 1024u;
+        cfg.max_segments = 128u;
+        cfg.chip_id = NM_ADRENO750_CHIP_ID; // HW-VSC enabled by default on A750
+        cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        cfg.vsc_bo_va = 0x00000001C0000000ULL;
+        cfg.vsc_bo_bytes = NM_A740_VSC_MIN_BO_BYTES;
+
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a740_emit_batch(blob.data(), blob.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+        assert(res.segment_count == 1u);
+        const auto &seg = res.segments[0];
+        const uint32_t ib1_n = seg.word_count;
+        const uint32_t *all_w = res.words + seg.word_offset;
+
+        // Locate binning IB2 call (between VSC_BINNING_START and VSC_BINNING_END) and tile body IB2 call
+        // via exact res.ib2_patches!
+        bool in_binning = false;
+        bool in_tile = false;
+        uint32_t bin_ib2_off = UINT32_MAX, bin_ib2_cnt = 0u;
+        uint32_t body_ib2_off = UINT32_MAX, body_ib2_cnt = 0u;
+        uint32_t ib1_vis_override_last = 0xFFFFFFFFu;
+        uint32_t ib1_marker_last = 0xFFFFFFFFu;
+        uint32_t tile_ps_cntl0_zero_cnt = 0u;
+        uint32_t tile_start_cnt = 0u;
+
+        auto find_ib2_patch = [&](uint32_t ib1_pkt_word_idx, uint32_t &out_off, uint32_t &out_cnt) -> bool {
+            // ib1_word_offset in NmPm4Ib2Patch points to payload[0] (IB_BASE_LO = header + 1).
+            for (uint32_t p = 0u; p < res.ib2_patch_count; ++p) {
+                if (res.ib2_patches[p].segment_index == 0u &&
+                    res.ib2_patches[p].ib1_word_offset == ib1_pkt_word_idx + 1u) {
+                    out_off = res.ib2_patches[p].ib2_word_offset;
+                    out_cnt = res.ib2_patches[p].ib2_word_count;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        for (uint32_t i = 0u; i < ib1_n;) {
+            const uint32_t h = all_w[i];
+            const uint32_t ty = h >> 28u;
+            const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+            assert(i + 1u + cnt <= ib1_n);
+            if (ty == 4u && cnt >= 1u) {
+                const uint32_t reg = (h >> 8u) & 0x3FFFFu;
+                if (in_tile && reg == reg_ps_cntl0 && all_w[i + 1u] == 0u) {
+                    tile_ps_cntl0_zero_cnt += 1u;
+                }
+            } else if (ty == 7u) {
+                const uint32_t op = (h >> 16u) & 0x7Fu;
+                if (op == CP_EVENT_WRITE7 && cnt >= 1u) {
+                    const uint32_t ev = all_w[i + 1u] & 0xFFu;
+                    if (ev == static_cast<uint32_t>(VSC_BINNING_START)) in_binning = true;
+                    if (ev == static_cast<uint32_t>(VSC_BINNING_END)) in_binning = false;
+                } else if (op == CP_SET_MARKER && cnt == 1u) {
+                    ib1_marker_last = all_w[i + 1u];
+                    const uint32_t m = ib1_marker_last & 0xFu;
+                    if (m == static_cast<uint32_t>(RM6_BIN_RENDER_START)) {
+                        in_tile = true;
+                        tile_start_cnt += 1u;
+                    } else if (m == static_cast<uint32_t>(RM6_BIN_END_OF_DRAWS)) {
+                        in_tile = false;
+                    }
+                } else if (op == CP_SET_VISIBILITY_OVERRIDE && cnt == 1u) {
+                    ib1_vis_override_last = all_w[i + 1u];
+                } else if (op == CP_INDIRECT_BUFFER && cnt == 3u) {
+                    uint32_t p_off = 0u, p_cnt = 0u;
+                    assert(find_ib2_patch(i, p_off, p_cnt));
+                    if (in_binning) {
+                        bin_ib2_off = p_off;
+                        bin_ib2_cnt = p_cnt;
+                    } else if (in_tile && body_ib2_off == UINT32_MAX) {
+                        body_ib2_off = p_off;
+                        body_ib2_cnt = p_cnt;
+                    }
+                }
+            }
+            i += 1u + cnt;
+        }
+        assert(bin_ib2_off != UINT32_MAX && bin_ib2_cnt > 0u && bin_ib2_off + bin_ib2_cnt <= res.ib2_word_count);
+        assert(body_ib2_off != UINT32_MAX && body_ib2_cnt > 0u && body_ib2_off + body_ib2_cnt <= res.ib2_word_count);
+        assert(tile_start_cnt >= 2u && tile_ps_cntl0_zero_cnt == tile_start_cnt);
+        assert(ib1_vis_override_last == 1u && "IB1 after GMEM epilogue must leave VISIBILITY_OVERRIDE=1");
+        assert(ib1_marker_last == A6XX_CP_SET_MARKER_0_MODE(RM6_DIRECT_RENDER) &&
+               "IB1 after GMEM epilogue must leave RM6_DIRECT_RENDER");
+
+        // Verify binning IB2: ZERO SDS binds, ZERO SP_PS_CNTL_0/SP_PS_BASE, FS disabled,
+        // ZERO CACHE_INVALIDATE7 (mid-pass WAIT_FENCE/SIGNAL_FENCE skipped!), 2 VS binds (deduped!), 8 draws!
+        const uint32_t *bin_w = res.ib2_words + bin_ib2_off;
+        uint32_t bin_sds_en = 0u, bin_cache_inv = 0u, bin_draws = 0u, bin_vs_base_cnt = 0u;
+        for (uint32_t i = 0u; i < bin_ib2_cnt;) {
+            const uint32_t h = bin_w[i];
+            const uint32_t ty = h >> 28u;
+            const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+            assert(i + 1u + cnt <= bin_ib2_cnt);
+            if (ty == 7u) {
+                const uint32_t op = (h >> 16u) & 0x7Fu;
+                if (op == CP_SET_DRAW_STATE && cnt == 3u &&
+                    (bin_w[i + 1u] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) == 0u) {
+                    bin_sds_en += 1u;
+                } else if (op == CP_EVENT_WRITE7 && cnt >= 1u &&
+                           (bin_w[i + 1u] & 0xFFu) == static_cast<uint32_t>(CACHE_INVALIDATE7)) {
+                    bin_cache_inv += 1u;
+                } else if (op == CP_DRAW_INDX_OFFSET) {
+                    bin_draws += 1u;
+                }
+            }
+            i += 1u + cnt;
+        }
+        visit_reg_writes(bin_w, bin_ib2_cnt, [&](uint32_t reg, uint32_t val, size_t) {
+            assert(reg != reg_ps_cntl0 && "BINNING_PASS IB2 must NEVER write SP_PS_CNTL_0");
+            assert(reg != reg_ps_base && reg != reg_ps_base + 1u && "BINNING_PASS IB2 must NEVER write SP_PS_BASE");
+            if (reg == reg_ps_cfg) assert((val & bit_ps_cfg_en) == 0u);
+            if (reg == reg_ps_ccfg) assert((val & bit_ps_ccfg_en) == 0u);
+            if (reg == reg_sp_upd) assert((val & bit_upd_fs) == 0u);
+            if (reg == reg_vs_base) bin_vs_base_cnt += 1u;
+        });
+        assert(bin_sds_en == 0u && "BINNING_PASS IB2 must NEVER bind combined VS+FS SDS");
+        assert(bin_cache_inv == 0u && "Mid-pass WAIT_FENCE/SIGNAL_FENCE must NOT emit CACHE_INVALIDATE7 in BINNING_PASS");
+        assert(bin_vs_base_cnt == 2u && "BINNING_PASS IB2 should deduplicate duplicate pipeline bind (2 distinct VS)");
+        assert(bin_draws == 8u);
+
+        // Verify tile-replay body IB2:
+        // - Every CP_SET_DRAW_STATE enable (2 distinct PSOs) is IMMEDIATELY preceded by PKT4(SP_PS_CNTL_0 = 0)!
+        // - Mid-pass WAIT_FENCE/SIGNAL_FENCE still emits CACHE_INVALIDATE7 inside body IB2!
+        const uint32_t *body_w = res.ib2_words + body_ib2_off;
+        uint32_t body_sds_en = 0u, body_cache_inv = 0u;
+        bool prev_was_ps_cntl0_zero = false;
+        for (uint32_t i = 0u; i < body_ib2_cnt;) {
+            const uint32_t h = body_w[i];
+            const uint32_t ty = h >> 28u;
+            const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+            assert(i + 1u + cnt <= body_ib2_cnt);
+            bool cur_is_ps_cntl0_zero = false;
+            if (ty == 4u && cnt == 1u && ((h >> 8u) & 0x3FFFFu) == reg_ps_cntl0 && body_w[i + 1u] == 0u) {
+                cur_is_ps_cntl0_zero = true;
+            } else if (ty == 7u) {
+                const uint32_t op = (h >> 16u) & 0x7Fu;
+                if (op == CP_SET_DRAW_STATE && cnt == 3u &&
+                    (body_w[i + 1u] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) == 0u) {
+                    assert(prev_was_ps_cntl0_zero &&
+                           "VSC tile replay must emit SP_PS_CNTL_0=0 immediately before CP_SET_DRAW_STATE");
+                    body_sds_en += 1u;
+                } else if (op == CP_EVENT_WRITE7 && cnt >= 1u &&
+                           (body_w[i + 1u] & 0xFFu) == static_cast<uint32_t>(CACHE_INVALIDATE7)) {
+                    body_cache_inv += 1u;
+                }
+            }
+            prev_was_ps_cntl0_zero = cur_is_ps_cntl0_zero;
+            i += 1u + cnt;
+        }
+        assert(body_sds_en == 2u);
+        assert(body_cache_inv >= 1u);
+
+        nm_pm4_a740_result_free(&res);
+    }
+
+    std::printf("PASS: test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence\n");
+}
+
 int main(int argc, char **argv) {
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
@@ -15184,6 +15755,7 @@ int main(int argc, char **argv) {
     test_r11c_gl_yflip_empty_viewport_and_scissor();
     test_occlusion_queries();
     test_pr71_fastsync_a740_vsc_gate_and_etc2_astc();
+    test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence();
     {
         // R15-2: Verify NM_CMD_DISPATCH_COMPUTE_INDIRECT accepts 64B-aligned bindless VA
         // (not 4 KiB-aligned) and rejects 32B-aligned bindless VA.

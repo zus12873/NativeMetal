@@ -925,6 +925,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         std::vector<uint32_t> *fb_load_offsets = nullptr;
         bool indirect_wfm_done = false;
         bool binning_only = false;
+        bool clear_ps_cntl0_before_sds = false;
         NmSysmemLrzState lrz{};
         bool pipe_has_a2c_or_sample_shading = false;
         bool pipe_base_late_z = false;
@@ -1194,11 +1195,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 const uint32_t sds_dwords = static_cast<uint32_t>(sds_dw_raw);
+                const uint64_t eff_sds_va = pstate.binning_only ? 0ULL : sds_va;
+                const uint32_t eff_sds_dwords = pstate.binning_only ? 0u : sds_dwords;
                 const uint8_t *cur_pipe_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
                 if (pstate.last_pipe_valid &&
                     c.payload_bytes == pstate.last_pipe_len &&
-                    pstate.last_sds_va == sds_va &&
-                    pstate.last_sds_dwords == sds_dwords &&
+                    pstate.last_sds_va == eff_sds_va &&
+                    pstate.last_sds_dwords == eff_sds_dwords &&
                     std::memcmp(cur_pipe_ptr, batch_bytes + hdr.payload_offset + pstate.last_pipe_off,
                                 c.payload_bytes) == 0) {
                     if (!record_only) {
@@ -1240,8 +1243,28 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                if (sds_va != 0ULL) {
+                if (pstate.binning_only) {
+                    // BINNING_PASS (CP_SET_MODE=1): NEVER bind combined VS+FS SDS or enable
+                    // SP_PS_CONFIG / SP_PS_CNTL_0 / SP_UPDATE_CNTL(.fs_state=1). Emit VS/VPC/VFD
+                    // and primitive state only (Mesa tu_cmd_buffer.cc:1180-1195).
+                    if (pstate.last_sds_va != 0ULL) {
+                        rs = dst_writer.emit_disable_all_draw_states();
+                        if (rs != NM_EMIT_OK) return rs;
+                        pstate.last_sds_va = 0ULL;
+                        pstate.last_sds_dwords = 0u;
+                    }
+                    rs = emit_render_pipeline_state_binning_vs_only(
+                        dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
+                    if (rs != NM_EMIT_OK) return rs;
+                } else if (sds_va != 0ULL) {
                     if (pstate.last_sds_va != sds_va || pstate.last_sds_dwords != sds_dwords) {
+                        if (pstate.clear_ps_cntl0_before_sds) {
+                            // Neutralize A7xx culled-draw early-preamble HW bug (Mesa tu_cmd_buffer.cc:2307-2324):
+                            // write SP_PS_CNTL_0=0 inline right BEFORE CP_SET_DRAW_STATE(dirty=1) so culled draws
+                            // keep EARLYPREAMBLE=0, while visible draws execute deferred SDS to load real SP_PS_CNTL_0.
+                            rs = dst_writer.emit_reg32(A6XX_SP_PS_CNTL_0(.dword = 0u));
+                            if (rs != NM_EMIT_OK) return rs;
+                        }
                         rs = dst_writer.emit_draw_state_group(0u, sds_va, sds_dwords);
                         if (rs != NM_EMIT_OK) return rs;
                     }
@@ -1313,7 +1336,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 // The SP_UPDATE_CNTL(.fs_state = 1) just written (inline in both the SDS and the
                 // full path) dropped any earlier SB6_FS_TEX load, so reload it after this bind.
-                if (reads_fb) {
+                if (reads_fb && !pstate.binning_only) {
                     if (pstate.fb_load_offsets != nullptr) {
                         pstate.fb_load_offsets->push_back(dst_writer.word_count());
                     } else if (pstate.fb_tex_count > 0u) {
@@ -1921,6 +1944,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             case NM_CMD_WAIT_FENCE:
             case NM_CMD_SIGNAL_FENCE: {
                 pstate.indirect_wfm_done = false;
+                if (pstate.binning_only) {
+                    // Skip in-pass fence barriers inside VSC BINNING_PASS (CP_SET_MODE=1,
+                    // VSC_BINNING_START..END) so CACHE_INVALIDATE7 never discards dirty VSC
+                    // visibility streams in UCHE before VSC_BINNING_END + CACHE_CLEAN.
+                    return NM_EMIT_OK;
+                }
                 // In-pass MTLFence updateFence:/waitForFence: synchronization (safe in Sysmem & GMEM replay).
                 if (!record_only) {
                     rs = dst_writer.ensure_budget(24, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
@@ -2622,6 +2651,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                              has_sep_stencil);
                         gmem_pstate.color_count = rp.color_count;
                         gmem_pstate.fb_load_offsets = &body_fb_load_offsets;
+                        const bool vsc_may_run =
+                            !hw_vsc_disabled(limits.chip_id) &&
+                            limits.vsc_bo_va != 0ULL &&
+                            limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES &&
+                            plan.total_tiles >= 2u;
+                        gmem_pstate.clear_ps_cntl0_before_sds = vsc_may_run;
                         // v163 GMEM+VSC Hardware LRZ eligibility check (read-only peek into lrz_tracker;
                         // actual tracker mutation happens only after committing to GMEM).
                         static const bool sDisableLrzGmem = []() {
@@ -3387,6 +3422,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                          cand_rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
                                     p2_pstate.color_count = cand_rp.color_count;
                                     p2_pstate.fb_load_offsets = &cand_p2_fb_load_offsets;
+                                    p2_pstate.clear_ps_cntl0_before_sds = vsc_may_run;
                                     for (uint32_t j = next_ci + 1u; s_st == NM_EMIT_OK && j < end2; ++j) {
                                         s_st = emit_render_pass_inner_cmd(cand_seam_p2_w, j, true, p2_pstate);
                                     }
@@ -4017,7 +4053,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             ? ((static_cast<uint64_t>(binning_body_batch.words.size()) + 15ULL) & ~15ULL)
                             : 0ULL;
                         const uint64_t vsc_overhead_dw = use_hw_vsc
-                            ? (160ULL + tile_reset_dwords(tile_reset_mask) + static_cast<uint64_t>(gmem_active_tiles) * 24ULL)
+                            ? (160ULL + tile_reset_dwords(tile_reset_mask) + static_cast<uint64_t>(gmem_active_tiles) * 28ULL)
                             : 0ULL;
                         const uint64_t hoisted_fence_dw =
                             (gmem_hoisted_wait_fence ? 24ULL : 0ULL) +

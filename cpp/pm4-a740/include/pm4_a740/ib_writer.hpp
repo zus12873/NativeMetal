@@ -486,6 +486,15 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
     const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
     const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
     const NmRenderPipelineExt2Payload *ext2 = nullptr);
+// VS-only pipeline emission for Adreno 7XX HW VSC BINNING_PASS (CP_SET_MODE=1):
+// emits ONLY VS/VPC/PC/VFD/primitive/LRZ-depth-plane state with FS explicitly disabled
+// (SP_PS_CONFIG.enabled=0, SP_PS_CONST_CONFIG.enabled=0, SP_UPDATE_CNTL.fs_state=0) and
+// NEVER emits SP_PS_CNTL_0 or binds combined VS+FS SDS (Mesa tu_cmd_buffer.cc:1180-1195).
+NmEmitStatus emit_render_pipeline_state_binning_vs_only(
+    IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
+    const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
+    const NmRenderPipelineExt2Payload *ext2 = nullptr);
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
                                            uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);
