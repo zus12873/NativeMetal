@@ -1011,10 +1011,17 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         const char *e = getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
         return e && e[0] != '\0' && e[0] != '0';
     }();
+    static const bool sDisableShaderUcheFastSync = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_SHADER_UCHE_FAST_SYNC");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    const uint32_t kSpUcheStages = NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT;
     const bool sp_buffer_stages =
-        src_stages == NM_STAGE_COMPUTE &&
+        (sDisableShaderUcheFastSync
+             ? (src_stages == NM_STAGE_COMPUTE)
+             : (src_stages != 0u && ((src_stages & ~kSpUcheStages) == 0u))) &&
         dst_stages != 0u &&
-        ((dst_stages & ~(NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT)) == 0u);
+        ((dst_stages & ~kSpUcheStages) == 0u);
     const bool dirty_ccu_or_blit =
         (dirty_domains_ &
          (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE | NM_DIRTY_CP_MEM_WRITE)) != 0u;
@@ -1243,17 +1250,17 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
             if (st != NM_EMIT_OK) return st;
             emitted_resolve_clean = true;
         }
-        if (is_a750()) {
-            if (log_fast_sync_enabled()) {
-                g_fs_d_uche_clean.fetch_add(1u, std::memory_order_relaxed);
-                if (src_stages == 0u || dst_stages == 0u) {
-                    g_fs_d_uche_clean_zero.fetch_add(1u, std::memory_order_relaxed);
-                } else if (src_stages == NM_STAGE_COMPUTE &&
-                           ((dst_stages & ~(NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT)) == 0u) &&
-                           (resource_hints & 2u) == 0u && (resource_hints & 1u) != 0u) {
-                    g_fs_d_uche_clean_cs_tex.fetch_add(1u, std::memory_order_relaxed);
-                }
+        if (log_fast_sync_enabled()) {
+            g_fs_d_uche_clean.fetch_add(1u, std::memory_order_relaxed);
+            if (src_stages == 0u || dst_stages == 0u) {
+                g_fs_d_uche_clean_zero.fetch_add(1u, std::memory_order_relaxed);
+            } else if ((src_stages & ~kShaderStages) == 0u &&
+                       (dst_stages & ~kShaderStages) == 0u &&
+                       (resource_hints & 2u) == 0u && (resource_hints & 1u) != 0u) {
+                g_fs_d_uche_clean_cs_tex.fetch_add(1u, std::memory_order_relaxed);
             }
+        }
+        if (is_a750()) {
             // Adreno 750 ubwc_coherency_quirk (Mesa tu_cmd_buffer.cc:10298):
             // emit CACHE_CLEAN before CACHE_INVALIDATE7.
             NmEmitStatus st = emit_ev(CACHE_CLEAN);

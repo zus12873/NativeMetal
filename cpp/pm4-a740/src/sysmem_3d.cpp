@@ -905,6 +905,10 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     NmEmitStatus init_st = writer.ensure_a740_3d_static_init();
     if (init_st != NM_EMIT_OK) return init_st;
 
+    static const bool sDisableSysmemClearClip = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_SYSMEM_CLEAR_CLIP");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
     // 1. Emit A2D clear for any color attachment with NM_LOAD_ACTION_CLEAR before RM6_DIRECT_RENDER
     //    (exact pattern from golden 07_api_boundary__pid2909__sub1.txt:775-890 & 07_api_boundary__pid2909__sub9.txt:1958-2026).
     bool emitted_clear = false;
@@ -988,16 +992,20 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_regs, 3);
         if (st != NM_EMIT_OK) return st;
 
+        const uint32_t c_w = (!sDisableSysmemClearClip && pl.render_width > 0u && pl.render_width < att.width)
+            ? pl.render_width : att.width;
+        const uint32_t c_h = (!sDisableSysmemClearClip && pl.render_height > 0u && pl.render_height < att.height)
+            ? pl.render_height : att.height;
         const auto tl = GRAS_A2D_DEST_TL(A7XX, .x = 0, .y = 0);
-        const auto br = GRAS_A2D_DEST_BR(A7XX, .x = att.width - 1, .y = att.height - 1);
+        const auto br = GRAS_A2D_DEST_BR(A7XX, .x = c_w - 1, .y = c_h - 1);
         const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
         st = writer.emit_pkt4(tl.reg, rect, 2);
         if (st != NM_EMIT_OK) return st;
 
         const auto sx0 = GRAS_A2D_SRC_XMIN(A7XX, .gras_a2d_src_xmin = 0);
-        const auto sx1 = GRAS_A2D_SRC_XMAX(A7XX, .gras_a2d_src_xmax = static_cast<int32_t>(att.width - 1));
+        const auto sx1 = GRAS_A2D_SRC_XMAX(A7XX, .gras_a2d_src_xmax = static_cast<int32_t>(c_w - 1));
         const auto sy0 = GRAS_A2D_SRC_YMIN(A7XX, .gras_a2d_src_ymin = 0);
-        const auto sy1 = GRAS_A2D_SRC_YMAX(A7XX, .gras_a2d_src_ymax = static_cast<int32_t>(att.height - 1));
+        const auto sy1 = GRAS_A2D_SRC_YMAX(A7XX, .gras_a2d_src_ymax = static_cast<int32_t>(c_h - 1));
         const uint32_t src_win[4] = {
             static_cast<uint32_t>(sx0.value),
             static_cast<uint32_t>(sx1.value),
@@ -1008,7 +1016,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (st != NM_EMIT_OK) return st;
 
         const auto sc_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = 0, .y = 0);
-        const auto sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = att.width - 1, .y = att.height - 1);
+        const auto sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = c_w - 1, .y = c_h - 1);
         const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
         st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
         if (st != NM_EMIT_OK) return st;
@@ -1032,8 +1040,12 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         // A740 HW depth is always TILE6_3 (TILE6_LINEAR rejected above, #228.2).
         const auto dtile = TILE6_3;
         const uint64_t pixel_va = ubwc ? (ds.va + ds_ubwc.pixel_offset) : ds.va;
-        const uint32_t d_w = ds.width ? ds.width : pl.render_width;
-        const uint32_t d_h = ds.height ? ds.height : pl.render_height;
+        const uint32_t raw_d_w = ds.width ? ds.width : pl.render_width;
+        const uint32_t raw_d_h = ds.height ? ds.height : pl.render_height;
+        const uint32_t d_w = (!sDisableSysmemClearClip && pl.render_width > 0u && pl.render_width < raw_d_w)
+            ? pl.render_width : raw_d_w;
+        const uint32_t d_h = (!sDisableSysmemClearClip && pl.render_height > 0u && pl.render_height < raw_d_h)
+            ? pl.render_height : raw_d_h;
         emitted_clear = true;
         emitted_ds_clear = true;
 
@@ -1111,8 +1123,12 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     }
     if (pl.has_depth_stencil && ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR) {
         // Mesa tu_clear_blit.cc:186,400,5384: Sysmem S8 clear uses A2D FMT6_8_UINT / R2D_INT8 / TILE6_3.
-        const uint32_t d_w = ds_stencil_w ? ds_stencil_w : pl.render_width;
-        const uint32_t d_h = ds_stencil_h ? ds_stencil_h : pl.render_height;
+        const uint32_t raw_s_w = ds_stencil_w ? ds_stencil_w : pl.render_width;
+        const uint32_t raw_s_h = ds_stencil_h ? ds_stencil_h : pl.render_height;
+        const uint32_t d_w = (!sDisableSysmemClearClip && pl.render_width > 0u && pl.render_width < raw_s_w)
+            ? pl.render_width : raw_s_w;
+        const uint32_t d_h = (!sDisableSysmemClearClip && pl.render_height > 0u && pl.render_height < raw_s_h)
+            ? pl.render_height : raw_s_h;
         emitted_clear = true;
         emitted_ds_clear = true;
 

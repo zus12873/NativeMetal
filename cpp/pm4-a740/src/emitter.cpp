@@ -758,6 +758,166 @@ enum a6xx_tile_mode map_tile_mode(uint16_t layout, bool &ubwc_flags_out) {
     return TILE6_LINEAR;
 }
 
+struct B2tA2dPlan {
+    bool use_a2d = false;
+    bool unaligned_src = false;
+    bool widened = false;
+    uint32_t eff_origin_x = 0u;
+    uint32_t eff_copy_w = 0u;
+    uint32_t start_offset_texels = 0u;
+    uint64_t src_va_aligned = 0ULL;
+    enum a6xx_format copy_hw_fmt = FMT6_NONE;
+    enum a6xx_2d_ifmt raw_ifmt = R2D_UNORM8;
+    enum a6xx_format sp_fmt = FMT6_NONE;
+    enum a6xx_sp_a2d_output_ifmt_type sp_ifmt_type = OUTPUT_IFMT_2D_FLOAT;
+    bool sp_half_precision = false;
+    enum a3xx_color_swap fmt_swap = WZYX;
+};
+
+// Decide whether a validated (post-BC-alias) Buffer <-> Texture copy uses A2D hardware
+// (including Mesa Turnip A7XX r2d_src_buffer_unaligned via A6XX_TEX_IMG_BUFFER +
+// start_offset_texels and LINEAR 16B/4B texel widening) or falls back to CP_MEMCPY/M2M.
+bool plan_b2t_t2b_a2d(bool b2t,
+                      const NmBufferTextureCopyPayload &cp,
+                      enum a6xx_format hw_fmt,
+                      enum a3xx_color_swap fmt_swap,
+                      enum a6xx_2d_ifmt fmt_ifmt,
+                      uint32_t bpp,
+                      bool disable_unaligned_a2d,
+                      uint64_t unaligned_min_bytes,
+                      B2tA2dPlan &out) {
+    out = B2tA2dPlan{};
+    const uint64_t row_bytes = static_cast<uint64_t>(cp.copy_width) * static_cast<uint64_t>(bpp);
+    const uint64_t total_bytes = row_bytes * static_cast<uint64_t>(cp.copy_height);
+    const bool a2d_aligned =
+        ((cp.buf_va & 0x3FULL) == 0ULL) &&
+        ((cp.tex_va & 0x3FULL) == 0ULL) &&
+        ((cp.buf_bytes_per_row & 0x3Fu) == 0u) &&
+        ((cp.tex_bytes_per_row & 0x3Fu) == 0u);
+
+    const enum a6xx_2d_ifmt default_raw_ifmt = (fmt_ifmt == R2D_UNORM8_SRGB) ? R2D_UNORM8 : fmt_ifmt;
+    const enum a6xx_format default_copy_fmt = map_a2d_raw_copy_fmt(hw_fmt);
+
+    if (!b2t) {
+        if (!a2d_aligned) return false;
+        out.use_a2d = true;
+        out.eff_origin_x = cp.origin_x;
+        out.eff_copy_w = cp.copy_width;
+        out.src_va_aligned = cp.buf_va;
+        out.copy_hw_fmt = default_copy_fmt;
+        out.raw_ifmt = default_raw_ifmt;
+        out.sp_fmt = map_a2d_sp_fmt(default_copy_fmt);
+        out.sp_ifmt_type = map_a2d_output_ifmt_type(cp.pixel_format);
+        out.sp_half_precision = map_a2d_is_half_precision(cp.pixel_format);
+        out.fmt_swap = fmt_swap;
+        return true;
+    }
+
+    const bool tex_ok =
+        ((cp.tex_va & 0x3FULL) == 0ULL) &&
+        ((cp.tex_bytes_per_row & 0x3Fu) == 0u);
+    const uint64_t x_off_bytes = static_cast<uint64_t>(cp.origin_x) * static_cast<uint64_t>(bpp);
+
+    // 1. LINEAR 16B widening (FMT6_32_32_32_32_UINT): turns e.g. 1920x1088 R8Unorm video uploads
+    //    into 120x1088 16B/px hardware A2D blits (~35 GB/s instead of ~0.73 GB/s CP_MEMCPY).
+    if (!disable_unaligned_a2d && tex_ok && cp.tex_layout == NM_LAYOUT_LINEAR &&
+        total_bytes >= unaligned_min_bytes && (bpp <= 2u || !a2d_aligned) &&
+        (cp.buf_va & 15ULL) == 0ULL && (x_off_bytes & 15ULL) == 0ULL &&
+        (row_bytes & 15ULL) == 0ULL && (cp.buf_bytes_per_row & 15u) == 0u &&
+        cp.buf_bytes_per_row <= 0x1FFFFFu &&
+        (row_bytes / 16ULL) >= 1ULL && (row_bytes / 16ULL) <= 0x7FFFu &&
+        cp.copy_height <= 0x7FFFu &&
+        (x_off_bytes + row_bytes) <= cp.tex_bytes_per_row) {
+        const uint32_t off_tex = static_cast<uint32_t>((cp.buf_va & 0x3FULL) / 16ULL);
+        out.use_a2d = true;
+        out.widened = true;
+        out.eff_origin_x = static_cast<uint32_t>(x_off_bytes / 16ULL);
+        out.eff_copy_w = static_cast<uint32_t>(row_bytes / 16ULL);
+        out.src_va_aligned = cp.buf_va & ~0x3FULL;
+        out.start_offset_texels = off_tex;
+        out.unaligned_src = (off_tex != 0u) || ((cp.buf_bytes_per_row & 0x3Fu) != 0u);
+        out.copy_hw_fmt = FMT6_32_32_32_32_UINT;
+        out.raw_ifmt = R2D_INT32;
+        out.sp_fmt = FMT6_32_32_32_32_UINT;
+        out.sp_ifmt_type = OUTPUT_IFMT_2D_UINT;
+        out.sp_half_precision = false;
+        out.fmt_swap = WZYX;
+        return true;
+    }
+
+    // 2. LINEAR 4B widening (FMT6_32_UINT): covers 4B-aligned R8/RG8/R16 and 4B-unaligned 8B/16B formats.
+    if (!disable_unaligned_a2d && tex_ok && cp.tex_layout == NM_LAYOUT_LINEAR &&
+        total_bytes >= unaligned_min_bytes && (bpp <= 2u || !a2d_aligned) &&
+        (cp.buf_va & 3ULL) == 0ULL && (x_off_bytes & 3ULL) == 0ULL &&
+        (row_bytes & 3ULL) == 0ULL && (cp.buf_bytes_per_row & 3u) == 0u &&
+        cp.buf_bytes_per_row <= 0x1FFFFFu &&
+        (row_bytes / 4ULL) >= 1ULL && (row_bytes / 4ULL) <= 0x7FFFu &&
+        cp.copy_height <= 0x7FFFu &&
+        (x_off_bytes + row_bytes) <= cp.tex_bytes_per_row) {
+        const uint32_t off_tex = static_cast<uint32_t>((cp.buf_va & 0x3FULL) / 4ULL);
+        out.use_a2d = true;
+        out.widened = true;
+        out.eff_origin_x = static_cast<uint32_t>(x_off_bytes / 4ULL);
+        out.eff_copy_w = static_cast<uint32_t>(row_bytes / 4ULL);
+        out.src_va_aligned = cp.buf_va & ~0x3FULL;
+        out.start_offset_texels = off_tex;
+        out.unaligned_src = (off_tex != 0u) || ((cp.buf_bytes_per_row & 0x3Fu) != 0u);
+        out.copy_hw_fmt = FMT6_32_UINT;
+        out.raw_ifmt = R2D_INT32;
+        out.sp_fmt = FMT6_32_UINT;
+        out.sp_ifmt_type = OUTPUT_IFMT_2D_UINT;
+        out.sp_half_precision = false;
+        out.fmt_swap = WZYX;
+        return true;
+    }
+
+    // 3. Standard 64B-aligned A2D path (A6XX_TEX_2D).
+    if (a2d_aligned) {
+        out.use_a2d = true;
+        out.eff_origin_x = cp.origin_x;
+        out.eff_copy_w = cp.copy_width;
+        out.src_va_aligned = cp.buf_va;
+        out.copy_hw_fmt = default_copy_fmt;
+        out.raw_ifmt = default_raw_ifmt;
+        out.sp_fmt = map_a2d_sp_fmt(default_copy_fmt);
+        out.sp_ifmt_type = map_a2d_output_ifmt_type(cp.pixel_format);
+        out.sp_half_precision = map_a2d_is_half_precision(cp.pixel_format);
+        out.fmt_swap = fmt_swap;
+        return true;
+    }
+
+    // 4. Native-format Mesa Turnip A7XX r2d_src_buffer_unaligned (A6XX_TEX_IMG_BUFFER + start_offset_texels):
+    //    covers unaligned TILED_6_3/UBWC_4 (all sizes), LINEAR >= min_bytes, and non-4B-aligned LINEAR.
+    const bool cp_m2m_possible =
+        (cp.tex_layout == NM_LAYOUT_LINEAR) &&
+        (((cp.buf_va | cp.tex_va | x_off_bytes | row_bytes |
+           static_cast<uint64_t>(cp.buf_bytes_per_row) |
+           static_cast<uint64_t>(cp.tex_bytes_per_row)) & 3ULL) == 0ULL);
+    if (!disable_unaligned_a2d && tex_ok &&
+        ((cp.buf_va & 0x3FULL) % bpp) == 0ULL &&
+        (cp.buf_bytes_per_row % bpp) == 0u &&
+        cp.buf_bytes_per_row <= 0x1FFFFFu &&
+        cp.copy_width <= 0x7FFFu && cp.copy_height <= 0x7FFFu &&
+        (cp.tex_layout != NM_LAYOUT_LINEAR || total_bytes >= unaligned_min_bytes || !cp_m2m_possible)) {
+        const uint32_t off_tex = static_cast<uint32_t>((cp.buf_va & 0x3FULL) / bpp);
+        out.use_a2d = true;
+        out.unaligned_src = true;
+        out.eff_origin_x = cp.origin_x;
+        out.eff_copy_w = cp.copy_width;
+        out.src_va_aligned = cp.buf_va & ~0x3FULL;
+        out.start_offset_texels = off_tex;
+        out.copy_hw_fmt = default_copy_fmt;
+        out.raw_ifmt = default_raw_ifmt;
+        out.sp_fmt = map_a2d_sp_fmt(default_copy_fmt);
+        out.sp_ifmt_type = map_a2d_output_ifmt_type(cp.pixel_format);
+        out.sp_half_precision = map_a2d_is_half_precision(cp.pixel_format);
+        out.fmt_swap = fmt_swap;
+        return true;
+    }
+
+    return false;
+}
+
 uint32_t pack_set_marker(enum a6xx_marker mode) {
     // Mesa adreno_pm4.xml: CP_SET_MARKER dword 0 = A6XX_CP_SET_MARKER_0_MODE(mode)
     return A6XX_CP_SET_MARKER_0_MODE(mode);
@@ -2099,6 +2259,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         const char *v = getenv("NATIVE_METAL_DISABLE_A2D_COPY_BUF");
         return v && v[0] && v[0] != '0';
     }();
+    static const bool sDisableB2tUnalignedA2d = []() {
+        const char *v = getenv("NATIVE_METAL_DISABLE_B2T_UNALIGNED_A2D");
+        return v && v[0] && v[0] != '0';
+    }();
+    static const uint64_t sB2tUnalignedA2dMinBytes = []() -> uint64_t {
+        const char *v = getenv("NATIVE_METAL_B2T_UNALIGNED_A2D_MIN_BYTES");
+        if (!v || !v[0]) return 4096ULL;
+        long long x = strtoll(v, nullptr, 10);
+        return (x >= 0LL) ? static_cast<uint64_t>(x) : 4096ULL;
+    }();
     static const uint64_t sA2dCopyMinBytes = []() -> uint64_t {
         const char *v = getenv("NATIVE_METAL_A2D_COPY_MIN_BYTES");
         if (!v || !v[0]) return 65536ULL;
@@ -2118,8 +2288,32 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         if (c.payload_bytes < sizeof(NmBufferTextureCopyPayload)) return false;
         NmBufferTextureCopyPayload cp{};
         std::memcpy(&cp, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(cp));
-        return ((cp.buf_va & 0x3FULL) == 0ULL) && ((cp.tex_va & 0x3FULL) == 0ULL) &&
-               ((cp.buf_bytes_per_row & 0x3Fu) == 0u) && ((cp.tex_bytes_per_row & 0x3Fu) == 0u);
+        if (cp.buf_va == 0ULL || cp.tex_va == 0ULL ||
+            cp.tex_width == 0u || cp.tex_height == 0u ||
+            cp.copy_width == 0u || cp.copy_height == 0u ||
+            cp.buf_bytes_per_row == 0u || cp.tex_bytes_per_row == 0u) return false;
+        uint32_t bc_bw = 1u, bc_bh = 1u;
+        const uint16_t bc_alias = bc_raw_copy_alias_format(cp.pixel_format, bc_bw, bc_bh);
+        if (bc_alias != NM_FMT_NONE) {
+            if (cp.tex_layout == NM_LAYOUT_UBWC_4 ||
+                (cp.origin_x % bc_bw) != 0u || (cp.origin_y % bc_bh) != 0u) return false;
+            cp.pixel_format = bc_alias;
+            cp.tex_width = (cp.tex_width + bc_bw - 1u) / bc_bw;
+            cp.tex_height = (cp.tex_height + bc_bh - 1u) / bc_bh;
+            cp.origin_x /= bc_bw;
+            cp.origin_y /= bc_bh;
+            cp.copy_width = (cp.copy_width + bc_bw - 1u) / bc_bw;
+            cp.copy_height = (cp.copy_height + bc_bh - 1u) / bc_bh;
+        }
+        enum a3xx_color_swap sw{};
+        enum a6xx_2d_ifmt ifmt{};
+        bool srgb = false;
+        const enum a6xx_format hw_fmt = map_copy_pixel_format(cp.pixel_format, sw, ifmt, srgb);
+        const uint32_t bpp = pixel_format_bpp(cp.pixel_format);
+        if (hw_fmt == FMT6_NONE || bpp == 0u) return false;
+        B2tA2dPlan plan{};
+        return plan_b2t_t2b_a2d(c.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE, cp, hw_fmt, sw, ifmt, bpp,
+                                sDisableB2tUnalignedA2d, sB2tUnalignedA2dMinBytes, plan);
     };
     auto is_cp_memcpy_blit_rec = [&](const NmCommandRecord &c) -> bool {
         if (sDisableCpMemcpy) return false;
@@ -2131,6 +2325,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         }
         if (c.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE ||
             c.opcode == NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER) {
+            if (is_b2t_a2d_rec(c)) return false;
             if (c.payload_bytes < sizeof(NmBufferTextureCopyPayload)) return false;
             NmBufferTextureCopyPayload cp{};
             std::memcpy(&cp, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(cp));
@@ -2138,10 +2333,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 cp.buf_va == 0ULL || cp.tex_va == 0ULL ||
                 cp.copy_width == 0u || cp.copy_height == 0u ||
                 cp.buf_bytes_per_row == 0u || cp.tex_bytes_per_row == 0u) return false;
-            const bool a2d_al =
-                ((cp.buf_va & 0x3FULL) == 0ULL) && ((cp.tex_va & 0x3FULL) == 0ULL) &&
-                ((cp.buf_bytes_per_row & 0x3Fu) == 0u) && ((cp.tex_bytes_per_row & 0x3Fu) == 0u);
-            if (a2d_al) return false;
             uint32_t bc_bw = 1u, bc_bh = 1u;
             const uint16_t bc_alias = bc_raw_copy_alias_format(cp.pixel_format, bc_bw, bc_bh);
             uint16_t eff_fmt = cp.pixel_format;
@@ -6647,33 +6838,42 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
 
                 const bool b2t = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
-                const bool a2d_aligned =
-                    ((cp.buf_va & 0x3FULL) == 0ULL) &&
-                    ((cp.tex_va & 0x3FULL) == 0ULL) &&
-                    ((cp.buf_bytes_per_row & 0x3Fu) == 0u) &&
-                    ((cp.tex_bytes_per_row & 0x3Fu) == 0u);
+                B2tA2dPlan b2t_plan{};
+                const bool use_a2d = plan_b2t_t2b_a2d(
+                    b2t, cp, hw_fmt, fmt_swap, fmt_ifmt, bpp,
+                    sDisableB2tUnalignedA2d, sB2tUnalignedA2dMinBytes, b2t_plan);
                 static const bool log_b2t_stats = []() {
                     const char *v = getenv("NATIVE_METAL_LOG_BLIT_STATS");
                     return v && v[0] && v[0] != '0';
                 }();
                 if (log_b2t_stats) {
-                    static std::atomic<uint64_t> g_b2t_a2d_n{0}, g_b2t_a2d_b{0}, g_b2t_cp_n{0}, g_b2t_cp_b{0};
+                    static std::atomic<uint64_t> g_b2t_a2d_n{0}, g_b2t_a2d_b{0}, g_b2t_ua2d_n{0}, g_b2t_ua2d_b{0},
+                                                 g_b2t_cp_n{0}, g_b2t_cp_b{0};
                     const uint64_t bytes = row_bytes * static_cast<uint64_t>(cp.copy_height);
-                    const uint64_t n = a2d_aligned
+                    const uint64_t n = use_a2d
                                            ? (g_b2t_a2d_n.fetch_add(1u, std::memory_order_relaxed) + 1u)
                                            : (g_b2t_cp_n.fetch_add(1u, std::memory_order_relaxed) + 1u);
-                    if (a2d_aligned) g_b2t_a2d_b.fetch_add(bytes, std::memory_order_relaxed);
-                    else g_b2t_cp_b.fetch_add(bytes, std::memory_order_relaxed);
+                    if (use_a2d) {
+                        g_b2t_a2d_b.fetch_add(bytes, std::memory_order_relaxed);
+                        if (b2t_plan.unaligned_src || b2t_plan.widened) {
+                            g_b2t_ua2d_n.fetch_add(1u, std::memory_order_relaxed);
+                            g_b2t_ua2d_b.fetch_add(bytes, std::memory_order_relaxed);
+                        }
+                    } else {
+                        g_b2t_cp_b.fetch_add(bytes, std::memory_order_relaxed);
+                    }
                     if (n <= 5u || (n % 200u) == 0u) {
-                        fprintf(stderr, "[NM-BLIT] B2T/T2B A2D: n=%llu mb=%.1f | CP: n=%llu mb=%.1f\n",
+                        fprintf(stderr, "[NM-BLIT] B2T/T2B A2D: n=%llu mb=%.1f (unaligned/wide: n=%llu mb=%.1f) | CP: n=%llu mb=%.1f\n",
                                 (unsigned long long)g_b2t_a2d_n.load(std::memory_order_relaxed),
                                 g_b2t_a2d_b.load(std::memory_order_relaxed) / (1024.0 * 1024.0),
+                                (unsigned long long)g_b2t_ua2d_n.load(std::memory_order_relaxed),
+                                g_b2t_ua2d_b.load(std::memory_order_relaxed) / (1024.0 * 1024.0),
                                 (unsigned long long)g_b2t_cp_n.load(std::memory_order_relaxed),
                                 g_b2t_cp_b.load(std::memory_order_relaxed) / (1024.0 * 1024.0));
                     }
                 }
 
-                if (!a2d_aligned) {
+                if (!use_a2d) {
                     // Non-64B-aligned fallback: strictly Linear <-> Linear 4B-aligned CP_MEM_TO_MEM row copy.
                     if (cp.tex_layout != NM_LAYOUT_LINEAR) {
                         fprintf(stderr, "[NM-PM4-ALIGN] BLIT_B2T/T2B non-linear unaligned layout=%u buf=0x%llx tex=0x%llx bpr=%u tpr=%u\n",
@@ -6852,7 +7052,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     break;
                 }
 
-                // 64B-aligned A2D hardware path (supports Linear, TILED_6_3, AND UBWC_4 directly!).
+                // Hardware A2D path (64B-aligned A6XX_TEX_2D, plus Mesa Turnip A7XX r2d_src_buffer_unaligned
+                // A6XX_TEX_IMG_BUFFER + start_offset_texels and LINEAR 16B/4B widening for B2T).
                 bool tex_ubwc = false;
                 const enum a6xx_tile_mode tex_tile = map_tile_mode(cp.tex_layout, tex_ubwc);
                 NmA740Ubwc4Layout tex_ubwc_layout{};
@@ -6872,25 +7073,27 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 const uint64_t tex_pixel_va = tex_ubwc ? (cp.tex_va + tex_ubwc_layout.pixel_offset) : cp.tex_va;
                 // Bit-preserving raw transfer: never apply sRGB EOTF/OETF or SNORM 0x80->0x81 clamping (#240.4)!
-                const enum a6xx_2d_ifmt raw_ifmt = (fmt_ifmt == R2D_UNORM8_SRGB) ? R2D_UNORM8 : fmt_ifmt;
-                const enum a6xx_format copy_hw_fmt = map_a2d_raw_copy_fmt(hw_fmt);
-                const enum a3xx_color_swap tex_eff_swap = (tex_tile != TILE6_LINEAR) ? WZYX : fmt_swap;
+                const enum a6xx_2d_ifmt raw_ifmt = b2t_plan.raw_ifmt;
+                const enum a6xx_format copy_hw_fmt = b2t_plan.copy_hw_fmt;
+                const enum a3xx_color_swap plan_swap = b2t_plan.fmt_swap;
+                const enum a3xx_color_swap tex_eff_swap = (tex_tile != TILE6_LINEAR) ? WZYX : plan_swap;
 
                 const bool src_ubwc = (!b2t) && tex_ubwc;
                 const bool dst_ubwc = b2t && tex_ubwc;
                 const enum a6xx_tile_mode src_tile = b2t ? TILE6_LINEAR : tex_tile;
                 const enum a6xx_tile_mode dst_tile = b2t ? tex_tile : TILE6_LINEAR;
-                const enum a3xx_color_swap src_swap = b2t ? fmt_swap : tex_eff_swap;
-                const enum a3xx_color_swap dst_swap = b2t ? tex_eff_swap : fmt_swap;
-                const uint64_t src_pixel_va = b2t ? cp.buf_va : tex_pixel_va;
+                const enum a3xx_color_swap src_swap = b2t ? plan_swap : tex_eff_swap;
+                const enum a3xx_color_swap dst_swap = b2t ? tex_eff_swap : plan_swap;
+                const uint64_t src_pixel_va = b2t ? b2t_plan.src_va_aligned : tex_pixel_va;
                 const uint64_t dst_pixel_va = b2t ? tex_pixel_va : cp.buf_va;
-                const uint32_t src_w = b2t ? cp.copy_width : cp.tex_width;
+                const uint32_t eff_copy_w = b2t_plan.eff_copy_w;
+                const uint32_t src_w = b2t ? eff_copy_w : cp.tex_width;
                 const uint32_t src_h = b2t ? cp.copy_height : cp.tex_height;
                 const uint32_t src_pitch = b2t ? cp.buf_bytes_per_row : cp.tex_bytes_per_row;
                 const uint32_t dst_pitch = b2t ? cp.tex_bytes_per_row : cp.buf_bytes_per_row;
                 const uint32_t src_x0 = b2t ? 0u : cp.origin_x;
                 const uint32_t src_y0 = b2t ? 0u : cp.origin_y;
-                const uint32_t dst_x0 = b2t ? cp.origin_x : 0u;
+                const uint32_t dst_x0 = b2t ? b2t_plan.eff_origin_x : 0u;
                 const uint32_t dst_y0 = b2t ? cp.origin_y : 0u;
 
                 st = writer.ensure_budget(72, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
@@ -6914,20 +7117,25 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     A7XX, .rotate = ROTATE_0, .color_format = copy_hw_fmt, .scissor = true, .mask = 0xFu,
                     .ifmt = raw_ifmt, .raster_mode = TYPE_TILED));
                 if (st != NM_EMIT_OK) return st;
-                st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(A7XX, .type = A6XX_TEX_2D, .start_offset_texels = 0));
+                st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(
+                    A7XX,
+                    .raw_copy = false,
+                    .type = b2t_plan.unaligned_src ? A6XX_TEX_IMG_BUFFER : A6XX_TEX_2D,
+                    .start_offset_texels = b2t_plan.start_offset_texels));
                 if (st != NM_EMIT_OK) return st;
                 st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
                     A7XX,
-                    .half_precision = map_a2d_is_half_precision(cp.pixel_format),
-                    .ifmt_type = map_a2d_output_ifmt_type(cp.pixel_format),
-                    .color_format = map_a2d_sp_fmt(copy_hw_fmt),
+                    .half_precision = b2t_plan.sp_half_precision,
+                    .ifmt_type = b2t_plan.sp_ifmt_type,
+                    .color_format = b2t_plan.sp_fmt,
                     .srgb = false,
                     .mask = 0xFu));
                 if (st != NM_EMIT_OK) return st;
 
                 enum a3xx_color_swap tpl_src_swap = src_swap;
-                const enum a6xx_format tpl_src_fmt =
-                    map_a2d_src_fmt(cp.pixel_format, src_tile, copy_hw_fmt, tpl_src_swap);
+                const enum a6xx_format tpl_src_fmt = b2t_plan.widened
+                    ? copy_hw_fmt
+                    : map_a2d_src_fmt(cp.pixel_format, src_tile, copy_hw_fmt, tpl_src_swap);
                 const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
                     A7XX,
                     .color_format = tpl_src_fmt,
@@ -6987,13 +7195,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (st != NM_EMIT_OK) return st;
 
                 const auto tl = GRAS_A2D_DEST_TL(A7XX, .x = dst_x0, .y = dst_y0);
-                const auto br = GRAS_A2D_DEST_BR(A7XX, .x = dst_x0 + cp.copy_width - 1u, .y = dst_y0 + cp.copy_height - 1u);
+                const auto br = GRAS_A2D_DEST_BR(A7XX, .x = dst_x0 + eff_copy_w - 1u, .y = dst_y0 + cp.copy_height - 1u);
                 const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
                 st = writer.emit_pkt4(tl.reg, rect, 2);
                 if (st != NM_EMIT_OK) return st;
 
                 const auto sx0 = GRAS_A2D_SRC_XMIN(A7XX, .gras_a2d_src_xmin = static_cast<int32_t>(src_x0));
-                const auto sx1 = GRAS_A2D_SRC_XMAX(A7XX, .gras_a2d_src_xmax = static_cast<int32_t>(src_x0 + cp.copy_width - 1u));
+                const auto sx1 = GRAS_A2D_SRC_XMAX(A7XX, .gras_a2d_src_xmax = static_cast<int32_t>(src_x0 + eff_copy_w - 1u));
                 const auto sy0 = GRAS_A2D_SRC_YMIN(A7XX, .gras_a2d_src_ymin = static_cast<int32_t>(src_y0));
                 const auto sy1 = GRAS_A2D_SRC_YMAX(A7XX, .gras_a2d_src_ymax = static_cast<int32_t>(src_y0 + cp.copy_height - 1u));
                 const uint32_t src_win[4] = {
@@ -7006,7 +7214,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (st != NM_EMIT_OK) return st;
 
                 const auto sc_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = dst_x0, .y = dst_y0);
-                const auto sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = dst_x0 + cp.copy_width - 1u, .y = dst_y0 + cp.copy_height - 1u);
+                const auto sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = dst_x0 + eff_copy_w - 1u, .y = dst_y0 + cp.copy_height - 1u);
                 const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
                 st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
                 if (st != NM_EMIT_OK) return st;

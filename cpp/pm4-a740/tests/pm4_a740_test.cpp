@@ -16665,6 +16665,363 @@ int main(int argc, char **argv) {
 
         std::printf("PASS: Track B a740_3d_sysmem_1x, desktop 2D GMEM preservation, 12-slot LRZ, D32F/D32S8 alias, and read-only depth LRZ\n");
     }
+
+    // Track D (cd88br): A7XX unaligned B2T hardware A2D (A6XX_TEX_IMG_BUFFER + start_offset_texels +
+    // LINEAR 16B/4B widening), SYSMEM clear clipping to render_width x render_height, and
+    // FastSync shader-to-shader (VS/FS/CS) L2 UCHE coherency.
+    {
+        const bool b2t_unaligned_disabled = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_B2T_UNALIGNED_A2D");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool clear_clip_disabled = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_SYSMEM_CLEAR_CLIP");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool shader_uche_disabled = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_SHADER_UCHE_FAST_SYNC");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool fast_sync_disabled = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+
+        auto count_pkt7_br = [](const std::vector<uint32_t> &words, uint8_t op) -> uint32_t {
+            uint32_t n = 0u;
+            for (size_t i = 0; i < words.size();) {
+                const uint32_t h = words[i];
+                const uint32_t ty = h >> 28u;
+                const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+                if (ty == 7u && (((h >> 16u) & 0x7Fu) == op)) ++n;
+                i += 1u + cnt;
+            }
+            return n;
+        };
+        auto count_ev7_br = [](const std::vector<uint32_t> &words, enum vgt_event_type ev) -> uint32_t {
+            uint32_t n = 0u;
+            for (size_t i = 0; i < words.size();) {
+                const uint32_t h = words[i];
+                const uint32_t ty = h >> 28u;
+                const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+                if (ty == 7u && (((h >> 16u) & 0x7Fu) == CP_EVENT_WRITE7) && cnt >= 1u && (i + 1u) < words.size()) {
+                    if ((words[i + 1u] & 0xFFu) == static_cast<uint32_t>(ev)) ++n;
+                }
+                i += 1u + cnt;
+            }
+            return n;
+        };
+
+        auto last_reg_br = [](const std::vector<uint32_t> &words, uint32_t target_reg, uint32_t *val_out) -> bool {
+            bool found = false;
+            for (const auto &[reg, val] : extract_reg_writes(words.data(), static_cast<uint32_t>(words.size()))) {
+                if (reg == target_reg) {
+                    if (val_out) *val_out = val;
+                    found = true;
+                }
+            }
+            return found;
+        };
+        const uint32_t reg_tpl_blt = TPL1_A2D_BLT_CNTL(A7XX, .type = A6XX_TEX_2D).reg;
+        const uint32_t reg_src_info = TPL1_A2D_SRC_TEXTURE_INFO(A7XX, .unk20 = true).reg;
+        const uint32_t reg_src_size = TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = 1, .height = 1).reg;
+        const uint32_t reg_src_pitch = TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = 64).reg;
+        const uint32_t reg_dst_br = GRAS_A2D_DEST_BR(A7XX, .x = 0, .y = 0).reg;
+        const uint32_t reg_sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = 0, .y = 0).reg;
+
+        // 1a. 1920x1088 R8Unorm LINEAR B2T with 16B-aligned buf_va (+16) -> 16B widened FMT6_32_32_32_32_UINT A2D!
+        {
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_BUFFER, 0x00000001E1000000ULL, 4u * 1024u * 1024u, 1),
+                make_res(2, NM_RES_TEXTURE_2D, 0x00000001E2000000ULL, 4u * 1024u * 1024u, 1,
+                         NM_FMT_R8_UNORM, 1920u, 1088u, 1920u, NM_LAYOUT_LINEAR),
+            };
+            NmBufferTextureCopyPayload cp{};
+            cp.buf_va = ress[0].gpu_addr.va + 16ULL;
+            cp.tex_va = ress[1].gpu_addr.va;
+            cp.tex_size_bytes = 1920u * 1088u;
+            cp.buf_bytes_per_row = 1920u;
+            cp.tex_bytes_per_row = 1920u;
+            cp.tex_width = 1920u;
+            cp.tex_height = 1088u;
+            cp.copy_width = 1920u;
+            cp.copy_height = 1088u;
+            cp.pixel_format = NM_FMT_R8_UNORM;
+            cp.tex_layout = NM_LAYOUT_LINEAR;
+            std::vector<uint8_t> pl(sizeof(cp));
+            std::memcpy(pl.data(), &cp, sizeof(cp));
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.resource_start = 0u;
+            c.resource_count = 2u;
+            c.payload_bytes = sizeof(cp);
+            auto b = build_batch(1, {c}, ress, {}, {}, pl);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            lim.emit_ib1_preamble = false;
+            nm::pm4::SegmentedBatch out;
+            assert(nm::pm4::emit_command_batch(b.data(), b.size(), 1, lim, out) == NM_EMIT_OK);
+            if (!b2t_unaligned_disabled) {
+                assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_MEMCPY)) == 0u);
+                assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_BLIT)) == 1u);
+                uint32_t tpl_blt = 0u, src_info = 0u, src_size = 0u, src_pitch = 0u, dst_br = 0u;
+                assert(last_reg_br(out.words, reg_tpl_blt, &tpl_blt));
+                assert(last_reg_br(out.words, reg_src_info, &src_info));
+                assert(last_reg_br(out.words, reg_src_size, &src_size));
+                assert(last_reg_br(out.words, reg_src_pitch, &src_pitch));
+                assert(last_reg_br(out.words, reg_dst_br, &dst_br));
+                assert(tpl_blt == static_cast<uint32_t>(TPL1_A2D_BLT_CNTL(
+                    A7XX, .raw_copy = false, .type = A6XX_TEX_IMG_BUFFER, .start_offset_texels = 1u).value));
+                assert((src_info & 0xFFu) == FMT6_32_32_32_32_UINT);
+                assert(src_size == static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = 120u, .height = 1088u).value));
+                assert(src_pitch == static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = 1920u).value));
+                assert(dst_br == static_cast<uint32_t>(GRAS_A2D_DEST_BR(A7XX, .x = 119u, .y = 1087u).value));
+            } else {
+                assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_MEMCPY)) >= 1u);
+                assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_BLIT)) == 0u);
+            }
+        }
+
+        // 1b. 960x544 R8Unorm LINEAR B2T with 4B-aligned buf_va (+4) -> 4B widened FMT6_32_UINT A2D!
+        {
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_BUFFER, 0x00000001E3000000ULL, 1024u * 1024u, 1),
+                make_res(2, NM_RES_TEXTURE_2D, 0x00000001E4000000ULL, 1024u * 1024u, 1,
+                         NM_FMT_R8_UNORM, 960u, 544u, 960u, NM_LAYOUT_LINEAR),
+            };
+            NmBufferTextureCopyPayload cp{};
+            cp.buf_va = ress[0].gpu_addr.va + 4ULL;
+            cp.tex_va = ress[1].gpu_addr.va;
+            cp.tex_size_bytes = 960u * 544u;
+            cp.buf_bytes_per_row = 960u;
+            cp.tex_bytes_per_row = 960u;
+            cp.tex_width = 960u;
+            cp.tex_height = 544u;
+            cp.copy_width = 960u;
+            cp.copy_height = 544u;
+            cp.pixel_format = NM_FMT_R8_UNORM;
+            cp.tex_layout = NM_LAYOUT_LINEAR;
+            std::vector<uint8_t> pl(sizeof(cp));
+            std::memcpy(pl.data(), &cp, sizeof(cp));
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.resource_start = 0u;
+            c.resource_count = 2u;
+            c.payload_bytes = sizeof(cp);
+            auto b = build_batch(1, {c}, ress, {}, {}, pl);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            lim.emit_ib1_preamble = false;
+            nm::pm4::SegmentedBatch out;
+            assert(nm::pm4::emit_command_batch(b.data(), b.size(), 1, lim, out) == NM_EMIT_OK);
+            if (!b2t_unaligned_disabled) {
+                assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_MEMCPY)) == 0u);
+                assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_BLIT)) == 1u);
+                uint32_t tpl_blt = 0u, src_info = 0u, src_size = 0u, dst_br = 0u;
+                assert(last_reg_br(out.words, reg_tpl_blt, &tpl_blt));
+                assert(last_reg_br(out.words, reg_src_info, &src_info));
+                assert(last_reg_br(out.words, reg_src_size, &src_size));
+                assert(last_reg_br(out.words, reg_dst_br, &dst_br));
+                assert(tpl_blt == static_cast<uint32_t>(TPL1_A2D_BLT_CNTL(
+                    A7XX, .raw_copy = false, .type = A6XX_TEX_IMG_BUFFER, .start_offset_texels = 1u).value));
+                assert((src_info & 0xFFu) == FMT6_32_UINT);
+                assert(src_size == static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = 240u, .height = 544u).value));
+                assert(dst_br == static_cast<uint32_t>(GRAS_A2D_DEST_BR(A7XX, .x = 239u, .y = 543u).value));
+            }
+        }
+
+        // 1c. Native-format unaligned 1B-aligned R8Unorm B2T (buf_va + 1, bpr = 1921) + TILED_6_3 unaligned B2T!
+        if (!b2t_unaligned_disabled) {
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_BUFFER, 0x00000001E5000000ULL, 4u * 1024u * 1024u, 1),
+                make_res(2, NM_RES_TEXTURE_2D, 0x00000001E6000000ULL, 4u * 1024u * 1024u, 1,
+                         NM_FMT_R8_UNORM, 1920u, 1088u, 1920u, NM_LAYOUT_LINEAR),
+            };
+            NmBufferTextureCopyPayload cp{};
+            cp.buf_va = ress[0].gpu_addr.va + 1ULL;
+            cp.tex_va = ress[1].gpu_addr.va;
+            cp.tex_size_bytes = 1920u * 1088u;
+            cp.buf_bytes_per_row = 1921u;
+            cp.tex_bytes_per_row = 1920u;
+            cp.tex_width = 1920u;
+            cp.tex_height = 1088u;
+            cp.copy_width = 1920u;
+            cp.copy_height = 1088u;
+            cp.pixel_format = NM_FMT_R8_UNORM;
+            cp.tex_layout = NM_LAYOUT_LINEAR;
+            std::vector<uint8_t> pl(sizeof(cp));
+            std::memcpy(pl.data(), &cp, sizeof(cp));
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.resource_start = 0u;
+            c.resource_count = 2u;
+            c.payload_bytes = sizeof(cp);
+            auto b = build_batch(1, {c}, ress, {}, {}, pl);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            lim.emit_ib1_preamble = false;
+            nm::pm4::SegmentedBatch out;
+            assert(nm::pm4::emit_command_batch(b.data(), b.size(), 1, lim, out) == NM_EMIT_OK);
+            assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_BLIT)) == 1u);
+            uint32_t tpl_blt = 0u, src_info = 0u, src_pitch = 0u;
+            assert(last_reg_br(out.words, reg_tpl_blt, &tpl_blt));
+            assert(last_reg_br(out.words, reg_src_info, &src_info));
+            assert(last_reg_br(out.words, reg_src_pitch, &src_pitch));
+            assert(tpl_blt == static_cast<uint32_t>(TPL1_A2D_BLT_CNTL(
+                A7XX, .raw_copy = false, .type = A6XX_TEX_IMG_BUFFER, .start_offset_texels = 1u).value));
+            assert((src_info & 0xFFu) == FMT6_8_UNORM);
+            assert(src_pitch == static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = 1921u).value));
+
+            // TILED_6_3 RGBA8 with buf_va + 12 and bpr = 260
+            NmA740Tiled63Layout t63{};
+            assert(nm_a740_compute_tiled63_layout(64u, 64u, NM_FMT_RGBA8_UNORM, 1u, 1u, &t63) == NM_EMIT_OK);
+            std::vector<NmResourceDescriptor> ress2 = {
+                make_res(1, NM_RES_BUFFER, 0x00000001E7000000ULL, 1024u * 1024u, 1),
+                make_res(2, NM_RES_TEXTURE_2D, 0x00000001E8000000ULL, t63.total_bo_bytes, 1,
+                         NM_FMT_RGBA8_UNORM, 64u, 64u, t63.pixel_pitch, NM_LAYOUT_TILED_6_3),
+            };
+            NmBufferTextureCopyPayload cpt{};
+            cpt.buf_va = ress2[0].gpu_addr.va + 12ULL;
+            cpt.tex_va = ress2[1].gpu_addr.va;
+            cpt.tex_size_bytes = t63.total_bo_bytes;
+            cpt.buf_bytes_per_row = 260u;
+            cpt.tex_bytes_per_row = t63.pixel_pitch;
+            cpt.tex_width = 64u;
+            cpt.tex_height = 64u;
+            cpt.copy_width = 64u;
+            cpt.copy_height = 64u;
+            cpt.pixel_format = NM_FMT_RGBA8_UNORM;
+            cpt.tex_layout = NM_LAYOUT_TILED_6_3;
+            std::memcpy(pl.data(), &cpt, sizeof(cpt));
+            auto bt = build_batch(1, {c}, ress2, {}, {}, pl);
+            nm::pm4::SegmentedBatch out_t;
+            assert(nm::pm4::emit_command_batch(bt.data(), bt.size(), 1, lim, out_t) == NM_EMIT_OK);
+            assert(count_pkt7_br(out_t.words, static_cast<uint8_t>(CP_BLIT)) == 1u);
+            assert(last_reg_br(out_t.words, reg_tpl_blt, &tpl_blt));
+            assert(last_reg_br(out_t.words, reg_src_pitch, &src_pitch));
+            assert(tpl_blt == static_cast<uint32_t>(TPL1_A2D_BLT_CNTL(
+                A7XX, .raw_copy = false, .type = A6XX_TEX_IMG_BUFFER, .start_offset_texels = 3u).value));
+            assert(src_pitch == static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = 260u).value));
+        }
+
+        // 2. SYSMEM A2D Clear clipping: 2048x2048 D16 + RGBA8 pass with render_width=1672, render_height=1810
+        {
+            NmA740Tiled63Layout d16{};
+            assert(nm_a740_compute_tiled63_layout(2048u, 2048u, NM_FMT_DEPTH16_UNORM, 1u, 1u, &d16) == NM_EMIT_OK);
+            NmRenderPassBeginPayload rp{};
+            rp.render_mode = NM_RENDER_MODE_SYSMEM;
+            rp.render_width = 1672u;
+            rp.render_height = 1810u;
+            rp.sample_count = 1u;
+            rp.color_count = 1u;
+            rp.colors[0].va = 0x00000001EA000000ULL;
+            rp.colors[0].size_bytes = 2048ULL * 2048ULL * 4ULL;
+            rp.colors[0].width = 2048u;
+            rp.colors[0].height = 2048u;
+            rp.colors[0].stride_bytes = 2048u * 4u;
+            rp.colors[0].pixel_format = NM_FMT_RGBA8_UNORM;
+            rp.colors[0].layout = NM_LAYOUT_LINEAR;
+            rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+            rp.has_depth_stencil = 1u;
+            rp.depth_stencil.va = 0x00000001EC000000ULL;
+            rp.depth_stencil.size_bytes = d16.total_bo_bytes;
+            rp.depth_stencil.width = 2048u;
+            rp.depth_stencil.height = 2048u;
+            rp.depth_stencil.stride_bytes = d16.pixel_pitch;
+            rp.depth_stencil.pixel_format = NM_FMT_DEPTH16_UNORM;
+            rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+            rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+            rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+            rp.depth_stencil.clear_value[0] = 0x3F800000u;
+
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_TEXTURE_2D, rp.colors[0].va, rp.colors[0].size_bytes, 1,
+                         NM_FMT_RGBA8_UNORM, 2048u, 2048u, rp.colors[0].stride_bytes, NM_LAYOUT_LINEAR),
+                make_res(2, NM_RES_TEXTURE_2D, rp.depth_stencil.va, rp.depth_stencil.size_bytes, 1,
+                         NM_FMT_DEPTH16_UNORM, 2048u, 2048u, rp.depth_stencil.stride_bytes, NM_LAYOUT_TILED_6_3),
+            };
+            std::vector<uint8_t> pl(sizeof(rp));
+            std::memcpy(pl.data(), &rp, sizeof(rp));
+            NmCommandRecord bp{}, ep{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bp.pass_id = 1u;
+            bp.resource_start = 0u;
+            bp.resource_count = 2u;
+            bp.payload_bytes = sizeof(rp);
+            bp.inline_args[0] = 1u;
+            bp.inline_args[1] = 1u;
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.pass_id = 1u;
+            ep.inline_args[0] = 1u;
+            auto b = build_batch(1, {bp, ep}, ress, {}, {}, pl);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            lim.emit_ib1_preamble = false;
+            nm::pm4::SegmentedBatch out;
+            assert(nm::pm4::emit_command_batch(b.data(), b.size(), 1, lim, out) == NM_EMIT_OK);
+            const uint32_t exp_w = clear_clip_disabled ? 2048u : 1672u;
+            const uint32_t exp_h = clear_clip_disabled ? 2048u : 1810u;
+            const uint32_t exp_br = static_cast<uint32_t>(GRAS_A2D_DEST_BR(A7XX, .x = exp_w - 1u, .y = exp_h - 1u).value);
+            const uint32_t exp_sc = static_cast<uint32_t>(GRAS_A2D_SCISSOR_BR(A7XX, .x = exp_w - 1u, .y = exp_h - 1u).value);
+            const uint32_t pass_sc = static_cast<uint32_t>(GRAS_A2D_SCISSOR_BR(A7XX, .x = 1671u, .y = 1809u).value);
+            uint32_t br_hits = 0u, sc_hits = 0u;
+            for (const auto &[reg, val] : extract_reg_writes(out.words.data(), static_cast<uint32_t>(out.words.size()))) {
+                if (reg == reg_dst_br) { assert(val == exp_br); ++br_hits; }
+                if (reg == reg_sc_br) {
+                    if (sc_hits < 2u) assert(val == exp_sc);
+                    else assert(val == pass_sc);
+                    ++sc_hits;
+                }
+            }
+            assert(br_hits == 2u && sc_hits == 3u);
+        }
+
+        // 3. FastSync shader-to-shader (FRAGMENT -> COMPUTE) UCHE coherency without L2 wipe when CCU clean!
+        {
+            const uint32_t cs_args[4] = {0u, 1u, 1u, 1u};
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            lim.emit_ib1_preamble = false;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            // Clean initial segment dirty state (adds 1 CACHE_INVALIDATE7 + 1 CACHE_FLUSH7).
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_FRAGMENT | NM_STAGE_COMPUTE,
+                                          NM_STAGE_COMPUTE, 1u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            if (!fast_sync_disabled && !shader_uche_disabled) {
+                assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 1u);
+                assert(count_ev7_br(out.words, CACHE_INVALIDATE7) == 1u);
+                assert(count_ev7_br(out.words, CACHE_FLUSH7) == 1u);
+            } else if (!fast_sync_disabled) {
+                assert(count_pkt7_br(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 0u);
+                assert(count_ev7_br(out.words, CACHE_INVALIDATE7) == 2u);
+            }
+
+            // Safety invariant: when CCU color IS dirty, FRAGMENT -> COMPUTE with texture hint MUST flush/inv!
+            nm::pm4::IbWriter w2(lim);
+            assert(w2.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            assert(w2.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            assert(w2.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            w2.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR);
+            assert(w2.emit_a740_barrier_ex(true, true, true,
+                                           NM_STAGE_FRAGMENT, NM_STAGE_COMPUTE, 1u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out2;
+            assert(w2.finish(out2) == NM_EMIT_OK);
+            assert(count_ev7_br(out2.words, CACHE_INVALIDATE7) == 2u);
+        }
+
+        std::printf("PASS: Track D cd88br unaligned/widened B2T A2D, SYSMEM clear clip, and shader-to-shader UCHE FastSync\n");
+    }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }
