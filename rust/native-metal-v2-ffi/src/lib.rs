@@ -246,6 +246,15 @@ unsafe extern "C" {
         out_capacity_words: u32,
         out_word_count: *mut u32,
     ) -> i32;
+    fn nm_pm4_a740_compile_pso_draw_state_binning(
+        pl: *const native_metal_schema::NmRenderPipelinePayload,
+        mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
+        link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
+        ext2: *const native_metal_schema::NmRenderPipelineExt2Payload,
+        out_words: *mut u32,
+        out_capacity_words: u32,
+        out_word_count: *mut u32,
+    ) -> i32;
     fn nm_pm4_a740_profile_arm(ts_bo_va: u64, max_slots: u32);
     fn nm_pm4_a740_profile_take(
         out_entries: *mut NmPm4PassProfileEntry,
@@ -454,6 +463,33 @@ struct DeviceInner {
     /// Lazily allocated 16 KiB BO for NATIVE_METAL_PROFILE_PASSES=1 hardware CP timestamps:
     /// `(as_generation, token, gpu_va, cpu_ptr_usize)`.
     profile_ts_bo: Option<(u64, NmResourceToken, u64, usize)>,
+    /// Multi-submit full-frame P0-1 trigger capture state (armed when `/tmp/nm_prof_trigger*` holds N > 1).
+    #[allow(dead_code)]
+    prof_multi_remaining: u32,
+    #[allow(dead_code)]
+    prof_multi_target: u32,
+    #[allow(dead_code)]
+    prof_multi_submits: u32,
+    #[allow(dead_code)]
+    prof_multi_total_us: f64,
+    #[allow(dead_code)]
+    prof_multi_gmem_us: f64,
+    #[allow(dead_code)]
+    prof_multi_sys_us: f64,
+    #[allow(dead_code)]
+    prof_multi_cs_us: f64,
+    #[allow(dead_code)]
+    prof_multi_gmem_cnt: u32,
+    #[allow(dead_code)]
+    prof_multi_sys_cnt: u32,
+    #[allow(dead_code)]
+    prof_multi_cs_cnt: u32,
+    #[allow(dead_code)]
+    prof_multi_draws: u32,
+    #[allow(dead_code)]
+    prof_multi_bar: u32,
+    #[allow(dead_code)]
+    prof_multi_report: String,
     /// Freed BO `(va, size_bytes)` ranges pending cross-pass LRZ slot invalidation in Phase 2.
     pending_lrz_invalidations: Vec<(u64, u64)>,
     /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
@@ -1003,6 +1039,19 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             vsc_commit_pins: 0,
             pending_vsc_bo_frees: Vec::new(),
             profile_ts_bo: None,
+            prof_multi_remaining: 0,
+            prof_multi_target: 0,
+            prof_multi_submits: 0,
+            prof_multi_total_us: 0.0,
+            prof_multi_gmem_us: 0.0,
+            prof_multi_sys_us: 0.0,
+            prof_multi_cs_us: 0.0,
+            prof_multi_gmem_cnt: 0,
+            prof_multi_sys_cnt: 0,
+            prof_multi_cs_cnt: 0,
+            prof_multi_draws: 0,
+            prof_multi_bar: 0,
+            prof_multi_report: String::new(),
             pending_lrz_invalidations: Vec::new(),
             last_error: String::new(),
             plan_pool: Vec::new(),
@@ -2899,6 +2948,93 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
                 *out_dwords.add(0) = 0x7010_0001;
                 *out_dwords.add(1) = vs_va as u32;
                 *out_dwords.add(2) = fs_va as u32;
+                *out_dwords.add(3) = 0x0000_A740;
+                *out_written_dwords = 4;
+            }
+            NM_V2_OK
+        }
+    })
+}
+
+/// Pre-compile immutable VS-only A740 PSO state for HW-VSC BINNING_PASS (`CP_SET_DRAW_STATE` group 0).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
+    dev: *mut NmV2Device,
+    desc: *const NmV2RenderPipelineDesc,
+    mrt_ext: *const NmV2RenderPipelineMrtExt,
+    linkage_ext: *const NmV2RenderPipelineLinkageExt,
+    ext2: *const NmV2RenderPipelineExt2,
+    out_dwords: *mut u32,
+    max_dwords: u32,
+    out_written_dwords: *mut u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null()
+            || desc.is_null()
+            || out_dwords.is_null()
+            || max_dwords == 0
+            || out_written_dwords.is_null()
+        {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        unsafe {
+            *out_written_dwords = 0;
+        }
+        let (pso, ext, link, ext2_opt, _ext2_bos) = match build_render_pipeline_args(
+            desc, mrt_ext, linkage_ext, ext2, 0, 0, 0, 0, 0, 0, 0, 0,
+        ) {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let cur_gen = g.backend.address_space_generation();
+        let vs_desc = match g.registry.get_live(pso.vs_shader) {
+            Ok(r) if r.descriptor.gpu_addr.address_space_generation == cur_gen => r.descriptor,
+            _ => return NM_V2_ERR_PLAN,
+        };
+        let fs_desc = match g.registry.get_live(pso.fs_shader) {
+            Ok(r) if r.descriptor.gpu_addr.address_space_generation == cur_gen => r.descriptor,
+            _ => return NM_V2_ERR_PLAN,
+        };
+        let vs_va = vs_desc.gpu_addr.va;
+        let fs_va = fs_desc.gpu_addr.va;
+        let pso_pl = pso.to_payload(vs_va, fs_va);
+        let mrt_pl = ext.map(|e| e.to_payload());
+        drop(g);
+
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        {
+            let st = unsafe {
+                nm_pm4_a740_compile_pso_draw_state_binning(
+                    &pso_pl,
+                    mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
+                    link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
+                    ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _),
+                    out_dwords,
+                    max_dwords,
+                    out_written_dwords,
+                )
+            };
+            if st == 0 {
+                NM_V2_OK
+            } else {
+                NM_V2_ERR_EMIT
+            }
+        }
+        #[cfg(not(all(target_os = "macos", not(test), not(feature = "host-mock"))))]
+        {
+            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt);
+            if max_dwords < 4 {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            unsafe {
+                *out_dwords.add(0) = 0x7010_0001;
+                *out_dwords.add(1) = vs_va as u32;
+                *out_dwords.add(2) = 0;
                 *out_dwords.add(3) = 0x0000_A740;
                 *out_written_dwords = 4;
             }
@@ -6559,7 +6695,7 @@ pub struct NmV2DrawBundle {
     pub fs_pvt_flags: u16,
     pub sds_va: u64,
     pub sds_dwords: u32,
-    pub _pad_sds: u32,
+    pub bin_sds_dwords: u32,
     pub sds_bo_id: u64,
     pub sds_bo_gen: u32,
     pub sds_bo_kind: u16,
@@ -7374,7 +7510,7 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 } else {
                     None
                 };
-                if p.bind_render_pipeline_sds_slice(
+                if p.bind_render_pipeline_sds_slice_with_bin(
                     pso,
                     ext,
                     link,
@@ -7383,6 +7519,7 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                     bnd.fill_mode,
                     bnd.sds_va,
                     bnd.sds_dwords,
+                    bnd.bin_sds_dwords,
                     sds_bo,
                 )
                 .is_err()
@@ -8061,20 +8198,51 @@ fn batch_commit_impl(
                 let has_work = (prepared.telemetry.gmem_pass_count
                     + prepared.telemetry.sysmem_pass_count)
                     >= 2;
-                let pid_trig_hit = !prof_on
-                    && has_work
-                    && (sub_idx % 10) == 0
-                    && std::path::Path::new(pid_trig).exists();
-                let global_trig_hit = !prof_on
-                    && !pid_trig_hit
-                    && has_work
-                    && (sub_idx % 60) == 0
-                    && std::path::Path::new("/tmp/nm_prof_trigger").exists();
-                let trigger_hit = pid_trig_hit || global_trig_hit;
-                if pid_trig_hit {
-                    prof_trigger_path = Some(pid_trig.clone());
-                } else if global_trig_hit {
-                    prof_trigger_path = Some("/tmp/nm_prof_trigger".to_string());
+                let mut trigger_hit = false;
+                if g.prof_multi_remaining > 0 {
+                    // Active multi-submit full-frame capture: profile EVERY submit (GMEM, SYSMEM, Compute).
+                    trigger_hit = true;
+                    prof_trigger_path = None;
+                } else {
+                    let pid_trig_hit = !prof_on
+                        && (sub_idx % 10) == 0
+                        && std::path::Path::new(pid_trig).exists();
+                    let global_trig_hit = !prof_on
+                        && !pid_trig_hit
+                        && (sub_idx % 60) == 0
+                        && std::path::Path::new("/tmp/nm_prof_trigger").exists();
+                    if pid_trig_hit || global_trig_hit {
+                        let tp = if pid_trig_hit {
+                            pid_trig.clone()
+                        } else {
+                            "/tmp/nm_prof_trigger".to_string()
+                        };
+                        let req_n = std::fs::read_to_string(&tp)
+                            .ok()
+                            .and_then(|s| s.trim().parse::<u32>().ok())
+                            .unwrap_or(1)
+                            .clamp(1, 256);
+                        if req_n > 1 {
+                            let _ = std::fs::remove_file(&tp);
+                            g.prof_multi_remaining = req_n;
+                            g.prof_multi_target = req_n;
+                            g.prof_multi_submits = 0;
+                            g.prof_multi_total_us = 0.0;
+                            g.prof_multi_gmem_us = 0.0;
+                            g.prof_multi_sys_us = 0.0;
+                            g.prof_multi_cs_us = 0.0;
+                            g.prof_multi_gmem_cnt = 0;
+                            g.prof_multi_sys_cnt = 0;
+                            g.prof_multi_cs_cnt = 0;
+                            g.prof_multi_draws = 0;
+                            g.prof_multi_bar = 0;
+                            g.prof_multi_report.clear();
+                            trigger_hit = true;
+                        } else if has_work {
+                            trigger_hit = true;
+                            prof_trigger_path = Some(tp);
+                        }
+                    }
                 }
                 if (prof_on && has_work && sub_idx >= 30 && (sub_idx % 40) == 0) || trigger_hit {
                     prof_from_trigger = trigger_hit;
@@ -9021,14 +9189,61 @@ fn batch_commit_impl(
                         }
                     }
                     if prof_from_trigger {
-                        let tmp_dir = std::env::temp_dir();
-                        let _ = std::fs::write(tmp_dir.join(format!("nm_prof_dump_{}.txt", std::process::id())), &report);
-                        let _ = std::fs::write(tmp_dir.join("nm_prof_dump.txt"), &report);
-                        let dump_path = format!("/tmp/nm_prof_dump_{}.txt", std::process::id());
-                        let _ = std::fs::write(&dump_path, &report);
-                        let _ = std::fs::write("/tmp/nm_prof_dump.txt", &report);
-                        if let Some(ref tp) = prof_trigger_path {
-                            let _ = std::fs::remove_file(tp);
+                        if g2.prof_multi_remaining > 0 {
+                            g2.prof_multi_remaining = g2.prof_multi_remaining.saturating_sub(1);
+                            g2.prof_multi_submits += 1;
+                            g2.prof_multi_total_us += total_us;
+                            g2.prof_multi_gmem_us += sum_rp_gmem;
+                            g2.prof_multi_sys_us += sum_rp_sys;
+                            g2.prof_multi_cs_us += sum_cs;
+                            for e in &entries {
+                                match e.kind {
+                                    1 => g2.prof_multi_gmem_cnt += 1,
+                                    2 => g2.prof_multi_sys_cnt += 1,
+                                    3 => g2.prof_multi_cs_cnt += 1,
+                                    _ => {}
+                                }
+                            }
+                            g2.prof_multi_draws += total_draws;
+                            g2.prof_multi_bar += total_bar;
+                            g2.prof_multi_report.push_str(&report);
+                            if g2.prof_multi_remaining == 0 {
+                                let sum_all = g2.prof_multi_gmem_us + g2.prof_multi_sys_us + g2.prof_multi_cs_us;
+                                let header = format!(
+                                    "[NM-PROF-MULTI pid={} submits={}/{}] total={:.2}ms (gmem={:.2}ms/{} sys={:.2}ms/{} cs={:.2}ms/{} other={:.2}ms) draws={} bar={}\n",
+                                    std::process::id(),
+                                    g2.prof_multi_submits,
+                                    g2.prof_multi_target,
+                                    g2.prof_multi_total_us / 1000.0,
+                                    g2.prof_multi_gmem_us / 1000.0,
+                                    g2.prof_multi_gmem_cnt,
+                                    g2.prof_multi_sys_us / 1000.0,
+                                    g2.prof_multi_sys_cnt,
+                                    g2.prof_multi_cs_us / 1000.0,
+                                    g2.prof_multi_cs_cnt,
+                                    (g2.prof_multi_total_us - sum_all) / 1000.0,
+                                    g2.prof_multi_draws,
+                                    g2.prof_multi_bar
+                                );
+                                let full_report = format!("{}{}", header, g2.prof_multi_report);
+                                let tmp_dir = std::env::temp_dir();
+                                let _ = std::fs::write(tmp_dir.join(format!("nm_prof_dump_{}.txt", std::process::id())), &full_report);
+                                let _ = std::fs::write(tmp_dir.join("nm_prof_dump.txt"), &full_report);
+                                let dump_path = format!("/tmp/nm_prof_dump_{}.txt", std::process::id());
+                                let _ = std::fs::write(&dump_path, &full_report);
+                                let _ = std::fs::write("/tmp/nm_prof_dump.txt", &full_report);
+                                g2.prof_multi_report.clear();
+                            }
+                        } else {
+                            let tmp_dir = std::env::temp_dir();
+                            let _ = std::fs::write(tmp_dir.join(format!("nm_prof_dump_{}.txt", std::process::id())), &report);
+                            let _ = std::fs::write(tmp_dir.join("nm_prof_dump.txt"), &report);
+                            let dump_path = format!("/tmp/nm_prof_dump_{}.txt", std::process::id());
+                            let _ = std::fs::write(&dump_path, &report);
+                            let _ = std::fs::write("/tmp/nm_prof_dump.txt", &report);
+                            if let Some(ref tp) = prof_trigger_path {
+                                let _ = std::fs::remove_file(tp);
+                            }
                         }
                     } else {
                         eprint!("{}", report);
@@ -14289,7 +14504,7 @@ mod tests {
             fs_pvt_id: 0, fs_pvt_gen: 0, fs_pvt_kind: 0, fs_pvt_flags: 0,
             sds_va,
             sds_dwords: sds_written,
-            _pad_sds: 0,
+            bin_sds_dwords: 0,
             sds_bo_id: sds_bo.token_id,
             sds_bo_gen: sds_bo.token_generation,
             sds_bo_kind: sds_bo.token_kind,

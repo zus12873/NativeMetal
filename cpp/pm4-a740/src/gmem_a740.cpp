@@ -2294,7 +2294,8 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     return writer.emit_context_reg_bunch(bin_wo, 2);
 }
 
-NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bool flush_lrz) {
+NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bool flush_lrz,
+                                        const NmA740VscPlan *vsc) {
     if (vsc_bo_va == 0ULL) return NM_EMIT_ERR_INVALID_ARGUMENT;
 
     // 1. Disable draw-state groups so Tile #0 re-binds fresh full VS+FS state (Mesa fd6_gmem.cc:1044).
@@ -2321,6 +2322,51 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bo
     st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
 
+    // 3. Mesa Turnip emit_vsc_overflow_test (tu_cmd_buffer.cc:2645-2675, 2814):
+    //    Record per-pipe draw/prim stream overflow into vsc_bo + state_offset + 0x100/0x104
+    //    so the host driver can detect and report/grow stream pitches cleanly.
+    static const bool sDisableOverflowTest = []() {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_VSC_OVERFLOW_TEST");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    if (!sDisableOverflowTest && vsc != nullptr && vsc->used_pipes > 0u) {
+        const uint32_t draw_pitch = vsc->draw_strm_pitch ? vsc->draw_strm_pitch : NM_A740_VSC_DRAW_STRM_PITCH;
+        const uint32_t prim_pitch = vsc->prim_strm_pitch ? vsc->prim_strm_pitch : NM_A740_VSC_PRIM_STRM_PITCH;
+        const uint32_t state_off = vsc->size_offset ? (vsc->size_offset + 0x1000u) : NM_A740_VSC_STATE_OFFSET;
+        const uint64_t draw_ovf_va = vsc_bo_va + static_cast<uint64_t>(state_off) + 0x100ULL;
+        const uint64_t prim_ovf_va = vsc_bo_va + static_cast<uint64_t>(state_off) + 0x104ULL;
+        const uint32_t cw0 = CP_COND_WRITE5_0_FUNCTION(WRITE_GE) | CP_COND_WRITE5_0_WRITE_MEMORY;
+        for (uint32_t i = 0u; i < vsc->used_pipes; ++i) {
+            const uint32_t draw_pkt[8] = {
+                cw0,
+                REG_A6XX_VSC_PIPE_DATA_DRAW_SIZE(i),
+                0u,
+                draw_pitch - NM_A740_VSC_PAD_BYTES,
+                0xFFFFFFFFu,
+                static_cast<uint32_t>(draw_ovf_va & 0xFFFFFFFFu),
+                static_cast<uint32_t>((draw_ovf_va >> 32u) & 0xFFFFFFFFu),
+                draw_pitch,
+            };
+            st = writer.emit_pkt7(CP_COND_WRITE5, draw_pkt, 8);
+            if (st != NM_EMIT_OK) return st;
+
+            const uint32_t prim_pkt[8] = {
+                cw0,
+                REG_A6XX_VSC_PIPE_DATA_PRIM_SIZE(i),
+                0u,
+                prim_pitch - NM_A740_VSC_PAD_BYTES,
+                0xFFFFFFFFu,
+                static_cast<uint32_t>(prim_ovf_va & 0xFFFFFFFFu),
+                static_cast<uint32_t>((prim_ovf_va >> 32u) & 0xFFFFFFFFu),
+                prim_pitch,
+            };
+            st = writer.emit_pkt7(CP_COND_WRITE5, prim_pkt, 8);
+            if (st != NM_EMIT_OK) return st;
+        }
+        st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
+
     const uint32_t zero = 0u;
     st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &zero, 1);
     if (st != NM_EMIT_OK) return st;
@@ -2329,11 +2375,8 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bo
 
     // Non-concurrent BR binning (CONCURRENT_BIN_DISABLE): do NOT emit BV-only RM7_BIN_VISIBILITY_END
     // or CP_MEM_TO_SCRATCH_MEM (Mesa tu_cmd_buffer.cc:3672 notes RM7_BIN_VISIBILITY_END is BV-only).
-    st = writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = true));
-    if (st != NM_EMIT_OK) return st;
-    // Neutralize A7xx culled-draw early-preamble HW bug (Mesa tu_cmd_buffer.cc:2307-2324)
-    // before entering VSC tile replay.
-    return writer.emit_reg32(A6XX_SP_PS_CNTL_0(.dword = 0u));
+    // With A740+A750 compiler has_early_preamble=false (v35), never clobber SP_PS_CNTL_0 inline here.
+    return writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = true));
 }
 
 NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
@@ -2686,11 +2729,6 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
             };
             st = writer.emit_pkt7(CP_SET_BIN_DATA5_OFFSET, bin_pkt, 4);
         }
-        if (st != NM_EMIT_OK) return st;
-
-        // Neutralize A7xx culled-draw early-preamble HW bug (Mesa tu_cmd_buffer.cc:2307-2324)
-        // at tile start so a culled first draw never fires the previous tile's FS early preamble.
-        st = writer.emit_reg32(A6XX_SP_PS_CNTL_0(.dword = 0u));
         if (st != NM_EMIT_OK) return st;
 
         const uint32_t vis_off = 0u;

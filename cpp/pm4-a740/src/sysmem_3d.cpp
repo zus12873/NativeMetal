@@ -2739,11 +2739,15 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
     return emit_render_pipeline_state_impl(writer, pl, mrt_ext, link_ext, ext2, false, true);
 }
 
-NmEmitStatus emit_render_pipeline_state_binning_vs_only(
+namespace {
+
+NmEmitStatus emit_render_pipeline_state_binning_impl(
     IbWriter &writer, const NmRenderPipelinePayload &pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext,
     const NmRenderPipelineLinkageExtPayload *link_ext,
-    const NmRenderPipelineExt2Payload *ext2) {
+    const NmRenderPipelineExt2Payload *ext2,
+    bool emit_immutable,
+    bool emit_dynamic) {
     // A740 SP_VS_BASE requires 128-byte (icache block) alignment (`tu_shader.cc:1892`).
     if (pl.vs_va == 0 || (pl.vs_va & 0x7Fu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
@@ -2937,23 +2941,58 @@ NmEmitStatus emit_render_pipeline_state_binning_vs_only(
     const auto gras_z_plane = GRAS_SU_DEPTH_PLANE_CNTL(
         A7XX, .z_mode = force_late_z ? A6XX_LATE_Z : A6XX_EARLY_Z);
 
-    // 1. VS-only program config CRB (FS disabled, fs_state=0; zero SP_PS_CNTL_0 / SP_PS_BASE).
-    const std::pair<uint32_t, uint32_t> prog_cfg_crb[] = {
-        {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
-        {sp_upd.reg, static_cast<uint32_t>(sp_upd.value)},
-        {vs_ccfg.reg, static_cast<uint32_t>(vs_ccfg.value)},
-        {hs_ccfg.reg, static_cast<uint32_t>(hs_ccfg.value)},
-        {ds_ccfg.reg, static_cast<uint32_t>(ds_ccfg.value)},
-        {gs_ccfg.reg, static_cast<uint32_t>(gs_ccfg.value)},
-        {ps_ccfg.reg, static_cast<uint32_t>(ps_ccfg.value)},
-        {vs_cfg.reg, static_cast<uint32_t>(vs_cfg.value)},
-        {hs_cfg.reg, static_cast<uint32_t>(hs_cfg.value)},
-        {ds_cfg.reg, static_cast<uint32_t>(ds_cfg.value)},
-        {gs_cfg.reg, static_cast<uint32_t>(gs_cfg.value)},
-        {ps_cfg.reg, static_cast<uint32_t>(ps_cfg.value)},
-    };
-    NmEmitStatus st = writer.emit_context_reg_bunch(prog_cfg_crb, sizeof(prog_cfg_crb) / sizeof(prog_cfg_crb[0]));
-    if (st != NM_EMIT_OK) return st;
+    NmEmitStatus st = NM_EMIT_OK;
+    if (emit_dynamic) {
+        // 1. VS-only program config CRB (FS disabled, fs_state=0; zero SP_PS_CNTL_0 / SP_PS_BASE).
+        // Emitted inline even with binning SDS so CP_LOAD_STATE6_GEOM sees the new VS constlen immediately.
+        const std::pair<uint32_t, uint32_t> prog_cfg_crb[] = {
+            {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
+            {sp_upd.reg, static_cast<uint32_t>(sp_upd.value)},
+            {vs_ccfg.reg, static_cast<uint32_t>(vs_ccfg.value)},
+            {hs_ccfg.reg, static_cast<uint32_t>(hs_ccfg.value)},
+            {ds_ccfg.reg, static_cast<uint32_t>(ds_ccfg.value)},
+            {gs_ccfg.reg, static_cast<uint32_t>(gs_ccfg.value)},
+            {ps_ccfg.reg, static_cast<uint32_t>(ps_ccfg.value)},
+            {vs_cfg.reg, static_cast<uint32_t>(vs_cfg.value)},
+            {hs_cfg.reg, static_cast<uint32_t>(hs_cfg.value)},
+            {ds_cfg.reg, static_cast<uint32_t>(ds_cfg.value)},
+            {gs_cfg.reg, static_cast<uint32_t>(gs_cfg.value)},
+            {ps_cfg.reg, static_cast<uint32_t>(ps_cfg.value)},
+        };
+        st = writer.emit_context_reg_bunch(prog_cfg_crb, sizeof(prog_cfg_crb) / sizeof(prog_cfg_crb[0]));
+        if (st != NM_EMIT_OK) return st;
+
+        // 4. Geometry / primitive / LRZ depth-plane PKT4 registers.
+        const struct fd_reg_pair bin_pkt4[] = {
+            vpc_rast,
+            vpc_ps_rast,
+            pc_rast,
+            vpc_rast_stream,
+            vpc_rast_stream2,
+            vpc_stereo,
+            pc_stereo,
+            vfd_stereo,
+            gras_su,
+            gras_cl,
+            gras_pt_mm,
+            gras_pt_sz,
+            rb_z_plane,
+            gras_z_plane,
+        };
+        for (const auto &r : bin_pkt4) {
+            st = writer.emit_reg32(r);
+            if (st != NM_EMIT_OK) return st;
+        }
+        if (!emit_immutable) {
+            // Reset VFD_CNTL_0 inline for bufferless draws (VFD_CNTL_1..6 live in binning SDS).
+            st = writer.emit_reg32(vfd0);
+            if (st != NM_EMIT_OK) return st;
+        }
+    }
+
+    if (!emit_immutable) {
+        return NM_EMIT_OK;
+    }
 
     // 2. VS shader state CRB (no FS shader state CRB in BINNING_PASS).
     const std::pair<uint32_t, uint32_t> xs_vs_crb[] = {
@@ -3015,29 +3054,23 @@ NmEmitStatus emit_render_pipeline_state_binning_vs_only(
     st = writer.emit_context_reg_bunch(vpc_crb, vpc_crb_n);
     if (st != NM_EMIT_OK) return st;
 
-    // 4. Geometry / primitive / LRZ depth-plane PKT4 registers.
-    const struct fd_reg_pair bin_pkt4[] = {
-        vpc_rast,
-        vpc_ps_rast,
-        pc_rast,
-        vpc_rast_stream,
-        vpc_rast_stream2,
-        vpc_stereo,
-        pc_stereo,
-        vfd_stereo,
-        gras_su,
-        gras_cl,
-        gras_pt_mm,
-        gras_pt_sz,
-        rb_z_plane,
-        gras_z_plane,
+    // 4b. Clear SP_REG_PROG_ID_0..3 (0xa9c8..0xa9cb) to 0xFC so stale FS sysval GPR slots never leak.
+    const auto prog0 = SP_REG_PROG_ID_0(A7XX, .faceregid = 0xFC, .sampleid = 0xFC, .samplemask = 0xFC, .centerrhw = 0xFC);
+    const auto prog1 = SP_REG_PROG_ID_1(A7XX, .ij_persp_pixel = 0xFC, .ij_linear_pixel = 0xFC,
+                                        .ij_persp_centroid = 0xFC, .ij_linear_centroid = 0xFC);
+    const auto prog2 = SP_REG_PROG_ID_2(A7XX, .ij_persp_sample = 0xFC, .ij_linear_sample = 0xFC,
+                                        .xycoordregid = 0xFC, .zwcoordregid = 0xFC);
+    const auto prog3 = SP_REG_PROG_ID_3(A7XX, .linelengthregid = 0xFC, .foveationqualityregid = 0xFC);
+    const uint32_t prog_ids[4] = {
+        static_cast<uint32_t>(prog0.value),
+        static_cast<uint32_t>(prog1.value),
+        static_cast<uint32_t>(prog2.value),
+        static_cast<uint32_t>(prog3.value),
     };
-    for (const auto &r : bin_pkt4) {
-        st = writer.emit_reg32(r);
-        if (st != NM_EMIT_OK) return st;
-    }
+    st = writer.emit_pkt4(prog0.reg, prog_ids, 4);
+    if (st != NM_EMIT_OK) return st;
 
-    // 5. Contiguous PKT4: VFD_CNTL_0..6.
+    // 5. Contiguous PKT4: VFD_CNTL_0..6 (full inline) or VFD_CNTL_1..6 (immutable binning SDS).
     const uint32_t vfd_cntls[7] = {
         static_cast<uint32_t>(vfd0.value),
         static_cast<uint32_t>(vfd1.value),
@@ -3047,7 +3080,36 @@ NmEmitStatus emit_render_pipeline_state_binning_vs_only(
         static_cast<uint32_t>(vfd5.value),
         static_cast<uint32_t>(vfd6.value),
     };
-    return writer.emit_pkt4(vfd0.reg, vfd_cntls, 7);
+    if (emit_dynamic) {
+        return writer.emit_pkt4(vfd0.reg, vfd_cntls, 7);
+    }
+    return writer.emit_pkt4(vfd1.reg, vfd_cntls + 1, 6);
+}
+
+} // namespace
+
+NmEmitStatus emit_render_pipeline_state_binning_vs_only(
+    IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2) {
+    return emit_render_pipeline_state_binning_impl(writer, pl, mrt_ext, link_ext, ext2, true, true);
+}
+
+NmEmitStatus emit_render_pipeline_state_binning_immutable(
+    IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2) {
+    return emit_render_pipeline_state_binning_impl(writer, pl, mrt_ext, link_ext, ext2, true, false);
+}
+
+NmEmitStatus emit_render_pipeline_state_binning_dynamic(
+    IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2) {
+    return emit_render_pipeline_state_binning_impl(writer, pl, mrt_ext, link_ext, ext2, false, true);
 }
 
 namespace {

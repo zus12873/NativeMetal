@@ -435,7 +435,8 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
                                           const NmA740GmemTilePlan &plan,
                                           const NmA740VscPlan &vsc,
                                           uint64_t vsc_bo_va);
-NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bool flush_lrz = false);
+NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bool flush_lrz = false,
+                                        const NmA740VscPlan *vsc = nullptr);
 NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   const NmRenderPassBeginPayload &rp,
                                   const NmA740GmemTilePlan &plan,
@@ -491,6 +492,16 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
 // (SP_PS_CONFIG.enabled=0, SP_PS_CONST_CONFIG.enabled=0, SP_UPDATE_CNTL.fs_state=0) and
 // NEVER emits SP_PS_CNTL_0 or binds combined VS+FS SDS (Mesa tu_cmd_buffer.cc:1180-1195).
 NmEmitStatus emit_render_pipeline_state_binning_vs_only(
+    IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
+    const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
+    const NmRenderPipelineExt2Payload *ext2 = nullptr);
+NmEmitStatus emit_render_pipeline_state_binning_immutable(
+    IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
+    const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
+    const NmRenderPipelineExt2Payload *ext2 = nullptr);
+NmEmitStatus emit_render_pipeline_state_binning_dynamic(
     IbWriter &writer, const NmRenderPipelinePayload &pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
     const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,

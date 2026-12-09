@@ -169,6 +169,7 @@ struct PlannedRenderPipeline {
     fill_mode: u32,
     sds_va: u64,
     sds_dwords: u32,
+    bin_sds_dwords: u32,
     sds_bo: Option<NmResourceToken>,
 }
 
@@ -1132,12 +1133,34 @@ impl CommandPlan {
         sds_dwords: u32,
         sds_bo: Option<NmResourceToken>,
     ) -> Result<(), PlanError> {
+        self.bind_render_pipeline_sds_slice_with_bin(
+            pso, mrt_ext, linkage_ext, ext2, ext2_bos, fill_mode, sds_va, sds_dwords, 0, sds_bo,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_render_pipeline_sds_slice_with_bin(
+        &mut self,
+        pso: RenderPipelineState,
+        mrt_ext: Option<RenderPipelineMrtExt>,
+        linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
+        ext2: Option<NmRenderPipelineExt2Payload>,
+        ext2_bos: &[NmResourceToken],
+        fill_mode: u32,
+        sds_va: u64,
+        sds_dwords: u32,
+        bin_sds_dwords: u32,
+        sds_bo: Option<NmResourceToken>,
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
         if (sds_va != 0 || sds_dwords != 0)
             && (sds_va == 0 || (sds_va & 0xF) != 0 || sds_dwords == 0 || sds_dwords > 0xFFFF)
         {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        if bin_sds_dwords > 0xFFFF || (bin_sds_dwords != 0 && sds_va == 0) {
             return Err(EmitStatus::InvalidArgument.into());
         }
         self.explicit_leases.add(pso.vs_shader, ACCESS_EXEC);
@@ -1163,6 +1186,7 @@ impl CommandPlan {
             fill_mode,
             sds_va,
             sds_dwords,
+            bin_sds_dwords,
             sds_bo,
         });
         self.ops.push(PlannedOp::BindRenderPipeline { pipeline });
@@ -4391,6 +4415,7 @@ impl CommandPlan {
                         fill_mode,
                         sds_va,
                         sds_dwords,
+                        bin_sds_dwords,
                         sds_bo,
                     } = arenas.render_pipelines[pipeline as usize];
                     let ext2_bos = ext2_bos.of(&arenas.tokens);
@@ -4405,7 +4430,11 @@ impl CommandPlan {
                     }
                     let mut sds_reloc: Option<(u32, u64, u64)> = None;
                     if sds_va != 0 {
-                        let sds_bytes = u64::from(sds_dwords) * 4;
+                        let sds_bytes = if bin_sds_dwords > 0 {
+                            u64::from((sds_dwords + 3) & !3) * 4 + u64::from(bin_sds_dwords) * 4
+                        } else {
+                            u64::from(sds_dwords) * 4
+                        };
                         let Some(tok) = sds_bo.filter(|t| t.id != 0) else {
                             return Err(EmitStatus::InvalidArgument.into());
                         };
@@ -4511,7 +4540,7 @@ impl CommandPlan {
                         resource_count: 0,
                         payload_offset: pay_off,
                         payload_bytes: pay_len,
-                        inline_args: [vs_va, fs_va, sds_va, u64::from(sds_dwords), 0],
+                        inline_args: [vs_va, fs_va, sds_va, u64::from(sds_dwords), u64::from(bin_sds_dwords)],
                     });
                     relocs.push(NmRelocEntry {
                         command_index: cmd_idx,

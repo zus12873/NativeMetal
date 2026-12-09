@@ -15302,28 +15302,42 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
             assert(saw_ps_cfg && saw_ps_ccfg && saw_sp_upd);
         }
 
-        // 1c. emit_gmem_binning_pass_end clears SP_PS_CNTL_0 = 0
+        // 1c. emit_gmem_binning_pass_end emits Mesa CP_COND_WRITE5 VSC overflow test when vsc != nullptr
+        //     and does NOT clobber SP_PS_CNTL_0 inline (A740+A750 disable early_preamble at compiler level).
         {
             IbWriter w(lim);
-            assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
-            assert(emit_gmem_binning_pass_end(w, 0x00000001C0000000ULL, false) == NM_EMIT_OK);
+            assert(w.ensure_budget(512u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(emit_gmem_binning_pass_end(w, 0x00000001C0000000ULL, false, &vsc) == NM_EMIT_OK);
             SegmentedBatch sb{};
             assert(w.finish(sb) == NM_EMIT_OK);
-            bool saw_zero = false;
-            visit_reg_writes(sb.words.data(), sb.words.size(), [&](uint32_t reg, uint32_t val, size_t) {
-                if (reg == reg_ps_cntl0) { assert(val == 0u); saw_zero = true; }
+            uint32_t cond_write_cnt = 0u;
+            bool saw_wait_mem_writes = false;
+            for (size_t i = 0; i < sb.words.size();) {
+                const uint32_t h = sb.words[i];
+                const uint32_t ty = h >> 28u;
+                const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
+                if (ty == 7u) {
+                    const uint32_t op = (h >> 16u) & 0x7Fu;
+                    if (op == CP_COND_WRITE5 && cnt == 8u) cond_write_cnt += 1u;
+                    if (op == CP_WAIT_MEM_WRITES && cnt == 0u) saw_wait_mem_writes = true;
+                }
+                i += 1u + cnt;
+            }
+            assert(cond_write_cnt == 2u * vsc.used_pipes && saw_wait_mem_writes);
+            visit_reg_writes(sb.words.data(), sb.words.size(), [&](uint32_t reg, uint32_t, size_t) {
+                assert(reg != reg_ps_cntl0 && "binning_pass_end must not clobber SP_PS_CNTL_0 inline");
             });
-            assert(saw_zero);
         }
 
-        // 1d. emit_gmem_tile_begin emits SP_PS_CNTL_0=0 before VISIBILITY_OVERRIDE(0) when vsc != nullptr
+        // 1d. emit_gmem_tile_begin emits 4-dword CP_SET_BIN_DATA5_OFFSET before VISIBILITY_OVERRIDE(0)
+        //     and never clobbers SP_PS_CNTL_0 inline.
         {
             IbWriter w(lim);
             assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
             assert(emit_gmem_tile_begin(w, rp, plan, 0u, 0u, 0u, 0u, 0u, false, nullptr, &vsc) == NM_EMIT_OK);
             SegmentedBatch sb{};
             assert(w.finish(sb) == NM_EMIT_OK);
-            size_t pos_ps_cntl0 = SIZE_MAX, pos_vis_off = SIZE_MAX, pos_bin5 = SIZE_MAX;
+            size_t pos_vis_off = SIZE_MAX, pos_bin5 = SIZE_MAX;
             for (size_t i = 0; i < sb.words.size();) {
                 const uint32_t h = sb.words[i];
                 const uint32_t ty = h >> 28u;
@@ -15337,11 +15351,49 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
                 }
                 i += 1u + cnt;
             }
-            visit_reg_writes(sb.words.data(), sb.words.size(), [&](uint32_t reg, uint32_t val, size_t off) {
-                if (reg == reg_ps_cntl0) { assert(val == 0u); pos_ps_cntl0 = off; }
+            visit_reg_writes(sb.words.data(), sb.words.size(), [&](uint32_t reg, uint32_t, size_t) {
+                assert(reg != reg_ps_cntl0 && "tile_begin must not clobber SP_PS_CNTL_0 inline");
             });
-            assert(pos_bin5 != SIZE_MAX && pos_ps_cntl0 != SIZE_MAX && pos_vis_off != SIZE_MAX);
-            assert(pos_bin5 < pos_ps_cntl0 && pos_ps_cntl0 < pos_vis_off);
+            assert(pos_bin5 != SIZE_MAX && pos_vis_off != SIZE_MAX);
+            assert(pos_bin5 < pos_vis_off);
+        }
+
+        // 1d2. nm_pm4_a740_compile_pso_draw_state_binning emits VS-only immutable SDS with SP_REG_PROG_ID_0..3
+        //      and ZERO FS state.
+        {
+            NmRenderPipelinePayload pso{};
+            pso.vs_va = 0x0000000160000000ULL;
+            pso.fs_va = 0x0000000160010000ULL;
+            pso.vs_instrlen = 4u;
+            pso.fs_instrlen = 8u;
+            pso.vs_constlen_vec4s = 12u;
+            pso.fs_constlen_vec4s = 16u;
+            pso.vs_full_regs = 6u;
+            pso.fs_full_regs = 10u;
+            pso.vpc_stride = 8u;
+            pso.pos_loc = 0u;
+            pso.psize_loc = 255u;
+            pso.vs_out_count = 2u;
+            pso.vfd_vertex_regid = 0u;
+            pso.vfd_instance_regid = 1u;
+            pso.ps_output_regid = 0u;
+            pso.color_write_mask = 0xFu;
+            pso.sample_count = 1u;
+            pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+            uint32_t bin_sds[256]{};
+            uint32_t bin_cnt = 0u;
+            assert(nm_pm4_a740_compile_pso_draw_state_binning(
+                       &pso, nullptr, nullptr, nullptr, bin_sds, 256u, &bin_cnt) == NM_EMIT_OK);
+            assert(bin_cnt > 0u && bin_cnt < 128u);
+            const uint32_t reg_prog0 = SP_REG_PROG_ID_0(A7XX, .dword = 0u).reg;
+            bool saw_vs_base = false, saw_prog0 = false, saw_vfd1 = false;
+            visit_reg_writes(bin_sds, bin_cnt, [&](uint32_t reg, uint32_t, size_t) {
+                assert(reg != reg_ps_cntl0 && reg != reg_ps_base && reg != reg_ps_cfg && reg != reg_vfd0);
+                if (reg == reg_vs_base) saw_vs_base = true;
+                if (reg == reg_prog0) saw_prog0 = true;
+                if (reg == reg_vfd1) saw_vfd1 = true;
+            });
+            assert(saw_vs_base && saw_prog0 && saw_vfd1);
         }
 
         // 1e. emit_gmem_pass_epilogue restores VISIBILITY_OVERRIDE(1) and RM6_DIRECT_RENDER (USES_GMEM=0)
@@ -15613,7 +15665,7 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
         }
         assert(bin_ib2_off != UINT32_MAX && bin_ib2_cnt > 0u && bin_ib2_off + bin_ib2_cnt <= res.ib2_word_count);
         assert(body_ib2_off != UINT32_MAX && body_ib2_cnt > 0u && body_ib2_off + body_ib2_cnt <= res.ib2_word_count);
-        assert(tile_start_cnt >= 2u && tile_ps_cntl0_zero_cnt == tile_start_cnt);
+        assert(tile_start_cnt >= 2u && tile_ps_cntl0_zero_cnt == 0u);
         assert(ib1_vis_override_last == 1u && "IB1 after GMEM epilogue must leave VISIBILITY_OVERRIDE=1");
         assert(ib1_marker_last == A6XX_CP_SET_MARKER_0_MODE(RM6_DIRECT_RENDER) &&
                "IB1 after GMEM epilogue must leave RM6_DIRECT_RENDER");
@@ -15655,32 +15707,28 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
         assert(bin_draws == 8u);
 
         // Verify tile-replay body IB2:
-        // - Every CP_SET_DRAW_STATE enable (2 distinct PSOs) is IMMEDIATELY preceded by PKT4(SP_PS_CNTL_0 = 0)!
+        // - 2 distinct PSOs bound via CP_SET_DRAW_STATE with ZERO inline SP_PS_CNTL_0 clobbers!
         // - Mid-pass WAIT_FENCE/SIGNAL_FENCE still emits CACHE_INVALIDATE7 inside body IB2!
         const uint32_t *body_w = res.ib2_words + body_ib2_off;
         uint32_t body_sds_en = 0u, body_cache_inv = 0u;
-        bool prev_was_ps_cntl0_zero = false;
         for (uint32_t i = 0u; i < body_ib2_cnt;) {
             const uint32_t h = body_w[i];
             const uint32_t ty = h >> 28u;
             const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
             assert(i + 1u + cnt <= body_ib2_cnt);
-            bool cur_is_ps_cntl0_zero = false;
-            if (ty == 4u && cnt == 1u && ((h >> 8u) & 0x3FFFFu) == reg_ps_cntl0 && body_w[i + 1u] == 0u) {
-                cur_is_ps_cntl0_zero = true;
+            if (ty == 4u && cnt == 1u) {
+                assert(((h >> 8u) & 0x3FFFFu) != reg_ps_cntl0 &&
+                       "VSC tile replay must not clobber live SP_PS_CNTL_0 inline before deferred SDS");
             } else if (ty == 7u) {
                 const uint32_t op = (h >> 16u) & 0x7Fu;
                 if (op == CP_SET_DRAW_STATE && cnt == 3u &&
                     (body_w[i + 1u] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) == 0u) {
-                    assert(prev_was_ps_cntl0_zero &&
-                           "VSC tile replay must emit SP_PS_CNTL_0=0 immediately before CP_SET_DRAW_STATE");
                     body_sds_en += 1u;
                 } else if (op == CP_EVENT_WRITE7 && cnt >= 1u &&
                            (body_w[i + 1u] & 0xFFu) == static_cast<uint32_t>(CACHE_INVALIDATE7)) {
                     body_cache_inv += 1u;
                 }
             }
-            prev_was_ps_cntl0_zero = cur_is_ps_cntl0_zero;
             i += 1u + cnt;
         }
         assert(body_sds_en == 2u);

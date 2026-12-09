@@ -9429,6 +9429,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     uint64_t _sdsVa;
     uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
     uint32_t _sdsDwords;
+    uint32_t _binSdsDwords;              // Dedicated VS-only HW-VSC binning SDS packed right after _sdsDwords
     NMV2TransientBO *_vsPvtMemBO;
     NMV2TransientBO *_fsPvtMemBO;
     NmV2RenderPipelineDesc _descTemplate;
@@ -28510,6 +28511,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
                 bnd.sds_va = _pipeline->_sdsVa;
                 bnd.sds_dwords = _pipeline->_sdsDwords;
+                bnd.bin_sds_dwords = _pipeline->_binSdsDwords;
                 bnd.sds_bo_id = _pipeline->_sdsSlab->_res.token_id;
                 bnd.sds_bo_gen = _pipeline->_sdsSlab->_res.token_generation;
                 bnd.sds_bo_kind = _pipeline->_sdsSlab->_res.token_kind;
@@ -36700,23 +36702,39 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         sDisableSds = (env != nullptr && env[0] == '1');
     });
     if (!sDisableSds) {
-        uint32_t sdsWords[512];
+        uint32_t sdsWords[1024];
         uint32_t sdsWritten = 0u;
         if (nm_v2_compile_pso_draw_state(
                 st->_dev, &pso->_descTemplate,
                 pso->_hasMrtExt ? &pso->_mrtExt : nullptr,
                 pso->_hasLinkageExt ? &pso->_linkageExt : nullptr,
                 pso->_hasExt2 ? &pso->_ext2 : nullptr,
-                sdsWords, (uint32_t)(sizeof(sdsWords) / sizeof(sdsWords[0])),
+                sdsWords, 512u,
                 &sdsWritten) == NM_V2_OK &&
             sdsWritten > 0u) {
+            uint32_t binWritten = 0u;
+            const uint32_t padDwords = (sdsWritten + 3u) & ~3u;
+            if (padDwords < 1024u) {
+                for (uint32_t p = sdsWritten; p < padDwords; ++p) sdsWords[p] = 0u;
+                if (nm_v2_compile_pso_draw_state_binning(
+                        st->_dev, &pso->_descTemplate,
+                        pso->_hasMrtExt ? &pso->_mrtExt : nullptr,
+                        pso->_hasLinkageExt ? &pso->_linkageExt : nullptr,
+                        pso->_hasExt2 ? &pso->_ext2 : nullptr,
+                        sdsWords + padDwords, 1024u - padDwords,
+                        &binWritten) != NM_V2_OK) {
+                    binWritten = 0u;
+                }
+            }
+            const uint32_t totalUploadDwords = (binWritten > 0u) ? (padDwords + binWritten) : sdsWritten;
             NMV2StateSegmentSlab *sdsSlab = nil;
             uint64_t sdsVa = 0ULL;
-            if ([st _uploadPsoDrawStateWords:sdsWords count:sdsWritten outSlab:&sdsSlab outVa:&sdsVa] &&
+            if ([st _uploadPsoDrawStateWords:sdsWords count:totalUploadDwords outSlab:&sdsSlab outVa:&sdsVa] &&
                 sdsSlab && sdsVa != 0ULL) {
                 pso->_sdsSlab = sdsSlab;
                 pso->_sdsVa = sdsVa;
                 pso->_sdsDwords = sdsWritten;
+                pso->_binSdsDwords = binWritten;
                 pso->_sdsEpoch = sdsSlab->_epoch;
             }
         }

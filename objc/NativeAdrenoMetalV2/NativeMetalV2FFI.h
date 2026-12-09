@@ -797,7 +797,7 @@ typedef struct NmV2DrawBundle {
     uint16_t fs_pvt_flags;
     uint64_t sds_va;
     uint32_t sds_dwords;
-    uint32_t _pad_sds;
+    uint32_t bin_sds_dwords;
     uint64_t sds_bo_id;
     uint32_t sds_bo_gen;
     uint16_t sds_bo_kind;
@@ -899,6 +899,14 @@ int32_t nm_v2_compile_pso_draw_state(NmV2Device *dev,
                                      uint32_t *out_dwords,
                                      uint32_t max_dwords,
                                      uint32_t *out_written_dwords);
+int32_t nm_v2_compile_pso_draw_state_binning(NmV2Device *dev,
+                                             const NmV2RenderPipelineDesc *desc,
+                                             const NmV2RenderPipelineMrtExt *mrt_ext,
+                                             const NmV2RenderPipelineLinkageExt *linkage_ext,
+                                             const NmV2RenderPipelineExt2 *ext2,
+                                             uint32_t *out_dwords,
+                                             uint32_t max_dwords,
+                                             uint32_t *out_written_dwords);
 enum {
     NM_V2_COMPUTE_BUNDLE_BINDLESS   = 1u << 0,
     NM_V2_COMPUTE_BUNDLE_CONSTS_UBO = 1u << 1,

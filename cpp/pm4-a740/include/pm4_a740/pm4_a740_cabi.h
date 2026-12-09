@@ -157,6 +157,17 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
     uint32_t out_capacity_words,
     uint32_t *out_word_count);
 
+/* Pre-compile the immutable VS-only subset of a render pipeline for HW-VSC BINNING_PASS
+ * (`CP_SET_DRAW_STATE` group_id=0, paired inline with `emit_render_pipeline_state_binning_dynamic`). */
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count);
+
 /* Diagnostic counters for pre-VSC GMEM framebuffer-fetch guard telemetry (`nm04a` -> `nm04b`). */
 typedef struct NmPm4FbGuardStats {
     uint64_t gmem_kept;
