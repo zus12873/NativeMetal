@@ -286,6 +286,13 @@ public:
     // (preserves NM_DIRTY_UCHE_WRITE so any later CCU/indirect/blit/end-of-CB boundary flushes to DRAM).
     NmEmitStatus emit_a740_uche_coherent_barrier();
 
+    // State-aware CP_MEMCPY pre/post sync:
+    // - pre_sync drains prior GPU/CP writes only when not already idle/clean (0 dwords right after a barrier).
+    // - post_sync emits CP_WAIT_MEM_WRITES + CACHE_INVALIDATE7 + WFI and marks UCHE invalidated / GPU idle
+    //   so a trailing NM_CMD_BARRIER(src=BLIT, inv=true) coalesces to 0 dwords instead of double-wiping L2.
+    NmEmitStatus emit_a740_cp_blit_pre_sync();
+    NmEmitStatus emit_a740_cp_blit_post_sync();
+
     // Emit lightweight SYSMEM RB-color -> TPL1 framebuffer-fetch barrier:
     // CCU_CLEAN_COLOR + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE + CACHE_INVALIDATE7
     // (keeps CCU color/depth lines hot without CCU_INVALIDATE or CACHE_CLEAN).

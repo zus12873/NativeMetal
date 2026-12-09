@@ -623,7 +623,7 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
             case CP_MEM_TO_MEM:
             case CP_MEM_WRITE:
                 reset_barrier_state();
-                dirty_domains_ |= NM_DIRTY_UCHE_WRITE | NM_DIRTY_CP_MEM_WRITE;
+                dirty_domains_ |= NM_DIRTY_CP_MEM_WRITE;
                 break;
             case CP_BLIT:
                 reset_barrier_state();
@@ -764,6 +764,50 @@ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
         if (st != NM_EMIT_OK) return st;
         barrier_cche_invalidated_ = true;
     }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::emit_a740_cp_blit_pre_sync() {
+    if (barrier_wfi_done_ && (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u) {
+        return NM_EMIT_OK;
+    }
+    struct ScopedBarrierEmit {
+        bool &flag;
+        explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
+        ~ScopedBarrierEmit() { flag = false; }
+    } scoped_guard(in_barrier_emit_);
+    if (!barrier_wfi_done_) {
+        NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+        barrier_wfi_done_ = true;
+    }
+    NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::emit_a740_cp_blit_post_sync() {
+    struct ScopedBarrierEmit {
+        bool &flag;
+        explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
+        ~ScopedBarrierEmit() { flag = false; }
+    } scoped_guard(in_barrier_emit_);
+    NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    const auto ev_inv = CP_EVENT_WRITE7_0(
+        .event = CACHE_INVALIDATE7,
+        .write_src = EV_WRITE_USER_32B,
+        .write_dst = EV_DST_RAM,
+    );
+    const uint32_t inv_w0 = static_cast<uint32_t>(ev_inv.value);
+    st = emit_pkt7(CP_EVENT_WRITE7, &inv_w0, 1);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    if (st != NM_EMIT_OK) return st;
+    dirty_domains_ &= ~NM_DIRTY_CP_MEM_WRITE;
+    barrier_uche_invalidated_ = true;
+    barrier_cche_invalidated_ = true;
+    barrier_wfi_done_ = true;
     return NM_EMIT_OK;
 }
 
@@ -972,11 +1016,13 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         dst_stages != 0u &&
         ((dst_stages & ~(NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT)) == 0u);
     const bool dirty_ccu_or_blit =
-        (dirty_domains_ & (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE)) != 0u;
+        (dirty_domains_ &
+         (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE | NM_DIRTY_CP_MEM_WRITE)) != 0u;
     const bool dirty_non_buf = dirty_ccu_or_blit || ((dirty_domains_ & NM_DIRTY_IMAGE_WRITE) != 0u);
     const bool cs_to_cs_buf =
         fast_sync &&
         sp_buffer_stages &&
+        ((dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u) &&
         ((resource_hints & 2u) == 0u) &&
         ((((resource_hints & 1u) == 0u) &&
           (((resource_hints & 4u) != 0u) ||

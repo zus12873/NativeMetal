@@ -16177,6 +16177,153 @@ int main(int argc, char **argv) {
         }
         std::printf("PASS: Track A empty-pass elision, 0-draw LINEAR SYSMEM demote, and BLIT/CS_IND P0-1 profiling\n");
     }
+    {
+        // Track A Phase 2B: Cross-opcode CP_MEMCPY coalescing (CopyBuf CP + B2T CP + trailing BARRIER)
+        // must emit a single CACHE_INVALIDATE7 for the entire burst (no per-call or double L2 wipe),
+        // and NM_DIRTY_CP_MEM_WRITE must still block Compute Fast Path A from skipping UCHE invalidate.
+        auto count_uche_inv = [](const std::vector<uint32_t> &words) -> uint32_t {
+            uint32_t cnt = 0;
+            size_t i = 0;
+            while (i < words.size()) {
+                uint32_t h = words[i];
+                uint32_t type = h >> 28;
+                if (type == 7u) {
+                    uint8_t op = static_cast<uint8_t>((h >> 16) & 0x7Fu);
+                    uint32_t n = h & 0x7FFFu;
+                    if (op == static_cast<uint8_t>(CP_EVENT_WRITE7) && n >= 1u &&
+                        (words[i + 1u] & 0x3Fu) == static_cast<uint32_t>(CACHE_INVALIDATE7)) {
+                        ++cnt;
+                    }
+                    i += 1u + n;
+                } else if (type == 4u) {
+                    i += 1u + (h & 0x7Fu);
+                } else {
+                    ++i;
+                }
+            }
+            return cnt;
+        };
+        auto count_pkt7 = [](const std::vector<uint32_t> &words, uint8_t target_op) -> uint32_t {
+            uint32_t cnt = 0;
+            size_t i = 0;
+            while (i < words.size()) {
+                uint32_t h = words[i];
+                uint32_t type = h >> 28;
+                if (type == 7u) {
+                    uint8_t op = static_cast<uint8_t>((h >> 16) & 0x7Fu);
+                    uint32_t n = h & 0x7FFFu;
+                    if (op == target_op) ++cnt;
+                    i += 1u + n;
+                } else if (type == 4u) {
+                    i += 1u + (h & 0x7Fu);
+                } else {
+                    ++i;
+                }
+            }
+            return cnt;
+        };
+        const bool coalesce_disabled = []() {
+            const char *v = std::getenv("NATIVE_METAL_DISABLE_BLIT_COALESCE");
+            return v && v[0] && v[0] != '0';
+        }();
+        // 1. Mixed burst: CopyBuf(CP) + B2T(CP) + B2T(CP) + CopyBuf(CP) + BARRIER(BLIT->FRAG, inv).
+        {
+            std::vector<NmResourceDescriptor> ress(3);
+            ress[0] = make_res(1, NM_RES_BUFFER, 0x20010000ULL, 65536, 1);
+            ress[1] = make_res(2, NM_RES_BUFFER, 0x20020000ULL, 65536, 1);
+            ress[2] = make_res(3, NM_RES_TEXTURE_2D, 0x20030000ULL, 65536, 1);
+            NmBufferTextureCopyPayload b2t{};
+            b2t.buf_va = ress[0].gpu_addr.va + 4ULL; // unaligned -> CP_MEMCPY
+            b2t.tex_va = ress[2].gpu_addr.va;
+            b2t.tex_size_bytes = 65536;
+            b2t.buf_bytes_per_row = 128;
+            b2t.tex_bytes_per_row = 128;
+            b2t.tex_width = 32;
+            b2t.tex_height = 8;
+            b2t.copy_width = 32;
+            b2t.copy_height = 8;
+            b2t.pixel_format = NM_FMT_RGBA8_UNORM;
+            b2t.tex_layout = NM_LAYOUT_LINEAR;
+            std::vector<uint8_t> payload(sizeof(b2t));
+            std::memcpy(payload.data(), &b2t, sizeof(b2t));
+
+            auto mk_cb = [&]() {
+                NmCommandRecord c{};
+                c.opcode = NM_CMD_BLIT_COPY_BUFFER;
+                c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+                c.resource_start = 0; c.resource_count = 2;
+                c.inline_args[0] = ress[0].gpu_addr.va + 4ULL;
+                c.inline_args[1] = ress[1].gpu_addr.va;
+                c.inline_args[2] = 256ULL;
+                return c;
+            };
+            auto mk_b2t = [&]() {
+                NmCommandRecord c{};
+                c.opcode = NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
+                c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+                c.resource_start = 0; c.resource_count = 3;
+                c.payload_offset = 0;
+                c.payload_bytes = static_cast<uint32_t>(sizeof(b2t));
+                return c;
+            };
+            NmCommandRecord init_bar{};
+            init_bar.opcode = NM_CMD_BARRIER;
+            init_bar.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
+                             NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            NmCommandRecord bar{};
+            bar.opcode = NM_CMD_BARRIER;
+            bar.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
+                        NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            bar.inline_args[0] = NM_STAGE_BLIT;
+            bar.inline_args[1] = NM_STAGE_FRAGMENT;
+
+            std::vector<NmCommandRecord> cmds = {init_bar, mk_cb(), mk_b2t(), mk_b2t(), mk_cb(), bar};
+            auto bytes = build_batch(1, cmds, ress, {}, {}, payload);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            lim.emit_ib1_preamble = false;
+            nm::pm4::SegmentedBatch out;
+            assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), 1, lim, out) == NM_EMIT_OK);
+            assert(count_pkt7(out.words, static_cast<uint8_t>(CP_MEMCPY)) == 4u);
+            if (!coalesce_disabled) {
+                const bool fast_sync_on = []() {
+                    const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+                    return !(e && e[0] != '\0' && e[0] != '0');
+                }();
+                // 1 CACHE_INVALIDATE7 from init_bar + 1 from coalesced CP_MEMCPY burst post_sync
+                // (with FastSync ON, trailing BLIT->FRAG barrier coalesces to 0 dwords; with FastSync OFF, +1).
+                const uint32_t inv_cnt = count_uche_inv(out.words);
+                assert(inv_cnt == (fast_sync_on ? 2u : 3u));
+            }
+        }
+        // 2. CP_MEM_WRITE (FillBuf <512B) + Compute Fast-Path-A barrier MUST still invalidate UCHE.
+        {
+            std::vector<NmResourceDescriptor> ress(1);
+            ress[0] = make_res(1, NM_RES_BUFFER, 0x20040000ULL, 4096, 1);
+            NmCommandRecord fill{};
+            fill.opcode = NM_CMD_BLIT_FILL_BUFFER;
+            fill.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            fill.resource_start = 0; fill.resource_count = 1;
+            fill.inline_args[0] = ress[0].gpu_addr.va;
+            fill.inline_args[1] = 64ULL;
+            fill.inline_args[2] = 0x12345678ULL;
+            NmCommandRecord bar{};
+            bar.opcode = NM_CMD_BARRIER;
+            bar.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
+                        NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            bar.inline_args[0] = NM_STAGE_COMPUTE;
+            bar.inline_args[1] = NM_STAGE_COMPUTE;
+            bar.inline_args[2] = 4ULL; // buffer hint
+            auto bytes = build_batch(1, {fill, bar}, ress, {}, {}, {});
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            lim.emit_ib1_preamble = false;
+            nm::pm4::SegmentedBatch out;
+            assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), 1, lim, out) == NM_EMIT_OK);
+            assert(count_uche_inv(out.words) == 1u);
+        }
+        std::printf("PASS: Track A cross-BLIT CP_MEMCPY coalescing and CP_MEM_WRITE UCHE safety\n");
+    }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }
