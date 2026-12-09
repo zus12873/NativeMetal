@@ -41,6 +41,7 @@ std::atomic<uint64_t> g_fs_d_noncs_src{0};
 std::atomic<uint64_t> g_fs_d_uche_clean{0};
 std::atomic<uint64_t> g_fs_d_uche_clean_zero{0};
 std::atomic<uint64_t> g_fs_d_uche_clean_cs_tex{0};
+std::atomic<uint64_t> g_fs_d_ind_clean{0};
 } // namespace
 
 IbWriter::IbWriter(IbLimits limits) : limits_(limits) {
@@ -955,10 +956,11 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     const bool fast_sync = !fast_sync_disabled();
     const uint64_t b_idx = g_fs_barriers.fetch_add(1u, std::memory_order_relaxed) + 1u;
     if (log_fast_sync_enabled()) {
+        constexpr uint32_t kDiagSpStages = NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT;
         if (src_stages == 0u || dst_stages == 0u) {
             g_fs_d_zero_stg.fetch_add(1u, std::memory_order_relaxed);
-        } else if (src_stages == NM_STAGE_COMPUTE) {
-            if ((dst_stages & ~(NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT)) != 0u) {
+        } else if ((src_stages & ~kDiagSpStages) == 0u) {
+            if ((dst_stages & ~kDiagSpStages) != 0u) {
                 g_fs_d_cs_nonsp.fetch_add(1u, std::memory_order_relaxed);
             } else if ((resource_hints & 2u) != 0u) {
                 g_fs_d_cs_ubwc.fetch_add(1u, std::memory_order_relaxed);
@@ -973,7 +975,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         if (log_fast_sync_enabled()) {
             std::fprintf(stderr,
                          "[NM-V2 pid=%d] FastSync active: barriers=%llu cs_buf_only=%llu wfi_saved=%llu ccu_saved=%llu "
-                         "| zero=%llu cs_tex=%llu cs_ubwc=%llu cs_nonsp=%llu noncs=%llu | uche_clean=%llu(zero=%llu,cs_tex=%llu)\n",
+                         "| zero=%llu cs_tex=%llu cs_ubwc=%llu cs_nonsp=%llu noncs=%llu | uche_clean=%llu(zero=%llu,cs_tex=%llu,ind=%llu)\n",
                          static_cast<int>(::getpid()),
                          static_cast<unsigned long long>(b_idx),
                          static_cast<unsigned long long>(g_fs_cs_buf_only.load(std::memory_order_relaxed)),
@@ -986,7 +988,8 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
                          static_cast<unsigned long long>(g_fs_d_noncs_src.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(g_fs_d_uche_clean.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(g_fs_d_uche_clean_zero.load(std::memory_order_relaxed)),
-                         static_cast<unsigned long long>(g_fs_d_uche_clean_cs_tex.load(std::memory_order_relaxed)));
+                         static_cast<unsigned long long>(g_fs_d_uche_clean_cs_tex.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(g_fs_d_ind_clean.load(std::memory_order_relaxed)));
         } else {
             std::fprintf(stderr,
                          "[NM-V2 pid=%d] FastSync active: barriers=%llu cs_buf_only=%llu wfi_saved=%llu ccu_saved=%llu\n",
@@ -1015,6 +1018,14 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         const char *e = getenv("NATIVE_METAL_DISABLE_SHADER_UCHE_FAST_SYNC");
         return e && e[0] != '\0' && e[0] != '0';
     }();
+    static const bool sDisableUbwcUcheCoherent = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_UBWC_UCHE_COHERENT");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    static const bool sDisableIndirectCleanOnly = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_INDIRECT_CLEAN_ONLY");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
     const uint32_t kSpUcheStages = NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT;
     const bool sp_buffer_stages =
         (sDisableShaderUcheFastSync
@@ -1026,11 +1037,18 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         (dirty_domains_ &
          (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE | NM_DIRTY_CP_MEM_WRITE)) != 0u;
     const bool dirty_non_buf = dirty_ccu_or_blit || ((dirty_domains_ & NM_DIRTY_IMAGE_WRITE) != 0u);
+    // Mesa freedreno_devices.py:788 & tu_cmd_buffer.cc:6315-6325: Adreno 740 has coherent UBWC
+    // flag caches inside L2 UCHE (has_coherent_ubwc_flag_caches = true). When no CCU/Blit/CP
+    // writes are dirty, SP stib -> SP/TP sam/stib on UBWC4 textures stays coherent in L2 UCHE
+    // (WFI + CP_CCHE_INVALIDATE only; A750 keeps its ubwc_coherency_quirk untouched).
+    const bool allow_a740_ubwc_uche = !is_a750() && !sDisableUbwcUcheCoherent;
+    const bool ubwc_ok = ((resource_hints & 2u) == 0u) || allow_a740_ubwc_uche;
     const bool cs_to_cs_buf =
         fast_sync &&
         sp_buffer_stages &&
+        ((resource_hints & 16u) == 0u) &&
         ((dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u) &&
-        ((resource_hints & 2u) == 0u) &&
+        ubwc_ok &&
         ((((resource_hints & 1u) == 0u) &&
           (((resource_hints & 4u) != 0u) ||
            (((resource_hints & 8u) != 0u) && !dirty_non_buf))) ||
@@ -1202,8 +1220,14 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     want_ccu_clean = want_ccu_clean_color || want_ccu_clean_depth || want_ccu_clean_blit;
     did_clean = want_ccu_clean || want_uche_clean;
 
-    const bool want_ccu_inv = want_ccu_inv_color || want_ccu_inv_depth;
+    // Mesa tu_cmd_buffer.cc:6097,6225 & freedreno_gpu_event.h:113: CP_EXEC_CS_INDIRECT reads
+    // indirect_buffer directly from DDR (TU_ACCESS_SYSMEM_READ), requiring CACHE_CLEAN (0x31)
+    // + WFI only — NEVER CACHE_INVALIDATE7 or CCU_INVALIDATE (keeps 2 MiB L2 UCHE hot!).
+    const bool indirect_read_only =
+        fast_sync && !sDisableIndirectCleanOnly && ((resource_hints & 16u) != 0u);
+    const bool want_ccu_inv = !indirect_read_only && (want_ccu_inv_color || want_ccu_inv_depth);
     const bool want_uche_inv =
+        !indirect_read_only &&
         ((invalidate_reads && (!fast_ccu || dst_has_non_ccu)) || (is_a750() && want_uche_clean)) &&
         (did_clean || !barrier_uche_invalidated_);
     if (!did_clean && !want_ccu_inv && !want_uche_inv && barrier_wfi_done_) {
@@ -1252,7 +1276,9 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         }
         if (log_fast_sync_enabled()) {
             g_fs_d_uche_clean.fetch_add(1u, std::memory_order_relaxed);
-            if (src_stages == 0u || dst_stages == 0u) {
+            if (indirect_read_only) {
+                g_fs_d_ind_clean.fetch_add(1u, std::memory_order_relaxed);
+            } else if (src_stages == 0u || dst_stages == 0u) {
                 g_fs_d_uche_clean_zero.fetch_add(1u, std::memory_order_relaxed);
             } else if ((src_stages & ~kShaderStages) == 0u &&
                        (dst_stages & ~kShaderStages) == 0u &&
@@ -1260,9 +1286,9 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
                 g_fs_d_uche_clean_cs_tex.fetch_add(1u, std::memory_order_relaxed);
             }
         }
-        if (is_a750()) {
-            // Adreno 750 ubwc_coherency_quirk (Mesa tu_cmd_buffer.cc:10298):
-            // emit CACHE_CLEAN before CACHE_INVALIDATE7.
+        if (is_a750() || indirect_read_only) {
+            // Mesa freedreno_gpu_event.h:113 (A7XX): FD_CACHE_CLEAN -> CACHE_CLEAN (0x31),
+            // writing dirty UCHE lines back to DDR without invalidating L2 UCHE.
             NmEmitStatus st = emit_ev(CACHE_CLEAN);
             if (st != NM_EMIT_OK) return st;
         } else {
@@ -1309,7 +1335,10 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         }
         if (want_uche_clean) {
             barrier_uche_flushed_ = true;
-            dirty_domains_ &= ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE | NM_DIRTY_CP_MEM_WRITE);
+            dirty_domains_ &= ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE);
+            if (want_uche_inv || !indirect_read_only) {
+                dirty_domains_ &= ~NM_DIRTY_CP_MEM_WRITE;
+            }
         }
         if (want_uche_inv) {
             dirty_domains_ &= ~NM_DIRTY_CP_MEM_WRITE;

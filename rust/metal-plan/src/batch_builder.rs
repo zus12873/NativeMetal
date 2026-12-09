@@ -2,6 +2,37 @@
 //! frozen `CommandBatch` serialization, and completion-driven `BatchLifecycleManager`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::OnceLock;
+
+#[inline]
+fn disable_indirect_clean_only() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var_os("NATIVE_METAL_DISABLE_INDIRECT_CLEAN_ONLY")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false)
+    })
+}
+
+#[inline]
+fn disable_cs_tex_membarrier() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var_os("NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false)
+    })
+}
+
+#[inline]
+fn disable_useresource_sp_stages() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var_os("NATIVE_METAL_DISABLE_USERESOURCE_SP_STAGES")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false)
+    })
+}
 
 std::thread_local! {
     static LAST_REJECT_DETAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -509,6 +540,7 @@ enum PlannedOp {
         invalidate_cache: bool,
         fb_fetch_only: bool,
         cs_buf_only: bool,
+        cs_tex_scope: bool,
     },
     WriteTimestamp {
         dst: NmResourceToken,
@@ -2411,11 +2443,29 @@ impl CommandPlan {
         fb_fetch_only: bool,
         cs_buf_only: bool,
     ) {
+        self.explicit_barrier_scoped_ex(
+            flush_cache,
+            invalidate_cache,
+            fb_fetch_only,
+            cs_buf_only,
+            false,
+        );
+    }
+
+    pub fn explicit_barrier_scoped_ex(
+        &mut self,
+        flush_cache: bool,
+        invalidate_cache: bool,
+        fb_fetch_only: bool,
+        cs_buf_only: bool,
+        cs_tex_scope: bool,
+    ) {
         self.ops.push(PlannedOp::ExplicitBarrier {
             flush_cache,
             invalidate_cache,
             fb_fetch_only,
             cs_buf_only,
+            cs_tex_scope,
         });
     }
 
@@ -5746,17 +5796,27 @@ impl CommandPlan {
                         .checked_add(indirect_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
                     // CP_EXEC_CS_INDIRECT reads indirect_buffer via CP PFP/ME directly from DDR
-                    // (bypassing L2 UCHE), so require ALL_COMMANDS rather than COMPUTE to ensure
-                    // CACHE_CLEAN flushes any prior compute writes out of UCHE!
+                    // (Mesa TU_ACCESS_SYSMEM_READ: tu_cmd_buffer.cc:6097,6225). Tag TOP_OF_PIPE +
+                    // res_hints bit 4 (16u = INDIRECT_READ) so pm4-a740 emits CACHE_CLEAN (0x31)
+                    // + WFI without CACHE_INVALIDATE7 (keeping 2 MiB L2 UCHE hot across CS_IND).
+                    let disable_ind_clean = disable_indirect_clean_only();
+                    let before_ind_bar = commands.len();
                     emit_barrier_if_needed(
                         hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
                         indirect_buffer,
-                        stage_mask::ALL_COMMANDS,
+                        if disable_ind_clean {
+                            stage_mask::ALL_COMMANDS
+                        } else {
+                            stage_mask::TOP_OF_PIPE
+                        },
                         ACCESS_READ,
                     );
+                    if !disable_ind_clean && commands.len() > before_ind_bar {
+                        commands[before_ind_bar].inline_args[2] |= 16u64;
+                    }
                     let mut bindless_va = 0u64;
                     let mut bindless_ridx = None;
                     if let Some(pool) = bindless_pool {
@@ -6674,6 +6734,7 @@ impl CommandPlan {
                     invalidate_cache,
                     fb_fetch_only,
                     cs_buf_only,
+                    cs_tex_scope,
                 } => {
                     pass_read_synced.clear();
                     let mut bflags = base_flags;
@@ -6683,11 +6744,23 @@ impl CommandPlan {
                     if invalidate_cache {
                         bflags |= command_flags::REQUIRES_CACHE_INVALIDATE;
                     }
+                    let disable_cs_tex_mb = disable_cs_tex_membarrier();
                     let inline_args = if cs_buf_only && cur_pass_id == 0 {
                         [
                             u64::from(stage_mask::COMPUTE),
                             u64::from(stage_mask::COMPUTE),
                             4u64,
+                            0,
+                            0,
+                        ]
+                    } else if cs_tex_scope && cur_pass_id == 0 && !disable_cs_tex_mb {
+                        // Compute encoder memoryBarrierWithScope/Resources including textures/heaps:
+                        // tag [COMPUTE, COMPUTE, 1u|2u] so A740 takes L2 UCHE Fast Path A when no
+                        // CCU/Blit/CP writes are dirty, while A750 and dirty-CCU paths still flush.
+                        [
+                            u64::from(stage_mask::COMPUTE),
+                            u64::from(stage_mask::COMPUTE),
+                            1u64 | 2u64,
                             0,
                             0,
                         ]
@@ -6853,13 +6926,23 @@ impl CommandPlan {
                     });
                 }
                 PlannedOp::UseResource { token, access_mask } => {
+                    // Bindless/heap residency declarations outside render passes represent shader
+                    // accesses (COMPUTE|VERTEX|FRAGMENT); CCU/Blit/Indirect/Present ops emit their
+                    // own non-shader stage barriers explicitly. Avoid poisoning hazards with
+                    // ALL_COMMANDS (0xFF) which breaks L2 UCHE FastSync on shader-to-shader work.
+                    let disable_sp_stages = disable_useresource_sp_stages();
+                    let use_stg = if disable_sp_stages {
+                        stage_mask::COMPUTE | stage_mask::ALL_COMMANDS
+                    } else {
+                        stage_mask::COMPUTE | stage_mask::VERTEX | stage_mask::FRAGMENT
+                    };
                     emit_barrier_if_needed(
                         hazards,
                         &mut commands,
                         cur_pass_id,
                         cur_pass_unsplittable,
                         token,
-                        stage_mask::COMPUTE | stage_mask::ALL_COMMANDS,
+                        use_stg,
                         access_mask,
                     );
                 }
@@ -9831,5 +9914,53 @@ mod occlusion_query_tests {
             has_pre_bar,
             "BLIT -> COLOR_OUTPUT barrier with invalidate must fire for Accumulate"
         );
+    }
+
+    #[test]
+    fn cd88bs_use_resource_sp_stages_cs_tex_barrier_and_indirect_clean_only() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let buf = reg_buf(&mut reg, 10, 4096);
+        let ind = reg_buf(&mut reg, 11, 4096);
+        let cs_pso = reg_buf(&mut reg, 12, 4096);
+
+        let mut plan = CommandPlan::new(77, BackendKind::XnuAdreno, 0, 0);
+        // 1. Write buf via UseResource, then read buf via UseResource -> SP stages (NOT ALL_COMMANDS).
+        plan.use_resource(buf, ACCESS_READ | ACCESS_WRITE);
+        plan.use_resource(buf, ACCESS_READ);
+        // 2. Explicit compute texture-scope memory barrier -> [COMPUTE, COMPUTE, 1|2].
+        plan.explicit_barrier_scoped_ex(true, true, false, false, true);
+        // 3. Write ind via UseResource, then DispatchComputeIndirect -> TOP_OF_PIPE + bit 4 (16u).
+        plan.use_resource(ind, ACCESS_WRITE);
+        plan.bind_compute_pipeline(cs_pso, 0, 8, 8, 1, 1);
+        plan.dispatch_compute_indirect(ind, 0, [8, 8, 1], 0, None, Vec::new(), Vec::new())
+            .unwrap();
+
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+
+        let sp_stages = stage_mask::COMPUTE | stage_mask::VERTEX | stage_mask::FRAGMENT;
+        let has_use_sp_bar = cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && c.inline_args[0] as u32 == sp_stages
+                && c.inline_args[1] as u32 == sp_stages
+                && c.inline_args[2] == 4
+        });
+        assert!(has_use_sp_bar, "UseResource RAW must use SP stages without ALL_COMMANDS");
+
+        let has_cs_tex_mb = cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && c.inline_args[0] as u32 == stage_mask::COMPUTE
+                && c.inline_args[1] as u32 == stage_mask::COMPUTE
+                && c.inline_args[2] == (1 | 2)
+        });
+        assert!(has_cs_tex_mb, "cs_tex_scope ExplicitBarrier must emit [COMPUTE, COMPUTE, 1|2]");
+
+        let has_ind_clean = cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && c.inline_args[1] as u32 == stage_mask::TOP_OF_PIPE
+                && (c.inline_args[2] & 16) != 0
+        });
+        assert!(has_ind_clean, "DispatchComputeIndirect must tag TOP_OF_PIPE + INDIRECT_READ (16u)");
     }
 }

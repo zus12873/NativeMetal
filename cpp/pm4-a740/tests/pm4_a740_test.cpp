@@ -17022,6 +17022,151 @@ int main(int argc, char **argv) {
 
         std::printf("PASS: Track D cd88br unaligned/widened B2T A2D, SYSMEM clear clip, and shader-to-shader UCHE FastSync\n");
     }
+    // Track E (cd88bs): A740 pure-UCHE UBWC4 shader coherency, A750 UBWC isolation,
+    // dirty-CCU safety invariant, and Mesa-exact INDIRECT_READ CACHE_CLEAN-only path.
+    {
+        auto env_off = [](const char *name) -> bool {
+            const char *e = std::getenv(name);
+            return e && e[0] != '\0' && e[0] != '0';
+        };
+        const bool fast_sync_disabled = env_off("NATIVE_METAL_DISABLE_FAST_SYNC");
+        const bool ubwc_uche_disabled = env_off("NATIVE_METAL_DISABLE_UBWC_UCHE_COHERENT");
+        const bool ind_clean_disabled = env_off("NATIVE_METAL_DISABLE_INDIRECT_CLEAN_ONLY");
+        auto count_pkt7_bs = [](const std::vector<uint32_t> &words, uint8_t target_op) -> uint32_t {
+            uint32_t n = 0u;
+            for (size_t i = 0; i < words.size(); ) {
+                const uint32_t h = words[i];
+                const uint32_t ty = (h >> 28) & 0xFu;
+                if (ty == 7u) {
+                    const uint8_t op = static_cast<uint8_t>((h >> 16) & 0x7Fu);
+                    const uint32_t cnt = h & 0x7FFFu;
+                    if (op == target_op) ++n;
+                    i += 1u + cnt;
+                } else if (ty == 4u) {
+                    i += 1u + (h & 0x7Fu);
+                } else {
+                    ++i;
+                }
+            }
+            return n;
+        };
+        auto count_ev7_bs = [](const std::vector<uint32_t> &words, enum vgt_event_type target_ev) -> uint32_t {
+            uint32_t n = 0u;
+            for (size_t i = 0; i < words.size(); ) {
+                const uint32_t h = words[i];
+                const uint32_t ty = (h >> 28) & 0xFu;
+                if (ty == 7u) {
+                    const uint8_t op = static_cast<uint8_t>((h >> 16) & 0x7Fu);
+                    const uint32_t cnt = h & 0x7FFFu;
+                    if (op == static_cast<uint8_t>(CP_EVENT_WRITE7) && cnt >= 1u && i + 1u < words.size()) {
+                        if ((words[i + 1u] & 0x3Fu) == static_cast<uint32_t>(target_ev)) ++n;
+                    }
+                    i += 1u + cnt;
+                } else if (ty == 4u) {
+                    i += 1u + (h & 0x7Fu);
+                } else {
+                    ++i;
+                }
+            }
+            return n;
+        };
+        const uint32_t cs_args[4] = {0u, 1u, 1u, 1u};
+
+        // 1. A740 UBWC4 COMPUTE -> COMPUTE (res_hints = 1u | 2u) after pure SP UCHE/image write:
+        //    takes Fast Path A (WFI + CP_CCHE_INVALIDATE, 0 extra CACHE_FLUSH7 / CACHE_INVALIDATE7).
+        {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = false;
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_IMAGE_WRITE);
+            if (!fast_sync_disabled) {
+                assert(w.is_pure_uche_or_image_dirty());
+            }
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_COMPUTE, NM_STAGE_COMPUTE, 1u | 2u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            if (!fast_sync_disabled && !ubwc_uche_disabled) {
+                assert(count_pkt7_bs(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 1u);
+                assert(count_ev7_bs(out.words, CACHE_INVALIDATE7) == 1u);
+                assert(count_ev7_bs(out.words, CACHE_FLUSH7) == 1u);
+            } else if (!fast_sync_disabled) {
+                assert(count_pkt7_bs(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 0u);
+                assert(count_ev7_bs(out.words, CACHE_INVALIDATE7) == 2u);
+            }
+        }
+
+        // 2. Safety invariant: dirty CCU Color on A740 MUST block UBWC4 Fast Path A & emit CCU_CLEAN + CACHE_INVALIDATE7.
+        {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = false;
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR | nm::pm4::IbWriter::NM_DIRTY_IMAGE_WRITE);
+            assert(!w.is_pure_uche_or_image_dirty());
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_COMPUTE, NM_STAGE_COMPUTE, 1u | 2u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            assert(count_ev7_bs(out.words, CACHE_INVALIDATE7) == 2u);
+        }
+
+        // 3. A750 isolation: A750 MUST NOT take UBWC4 Fast Path A (preserves ubwc_coherency_quirk).
+        {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = false;
+            lim.chip_id = NM_ADRENO750_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_IMAGE_WRITE);
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_COMPUTE, NM_STAGE_COMPUTE, 1u | 2u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            assert(count_pkt7_bs(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 0u);
+            assert(count_ev7_bs(out.words, CACHE_INVALIDATE7) == 2u);
+        }
+
+        // 4. Mesa-exact INDIRECT_READ (res_hints |= 16u, dst = NM_STAGE_TOP_OF_PIPE):
+        //    emits CACHE_CLEAN (0x31) + WFI with ZERO extra CACHE_INVALIDATE7 / CP_CCHE_INVALIDATE,
+        //    and preserves NM_DIRTY_CP_MEM_WRITE so later shaders still invalidate UCHE.
+        {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = false;
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CP_MEM_WRITE);
+            assert(w.emit_a740_barrier_ex(true, true, true,
+                                          NM_STAGE_COMPUTE, NM_STAGE_TOP_OF_PIPE, 4u | 16u) == NM_EMIT_OK);
+            if (!fast_sync_disabled && !ind_clean_disabled) {
+                // UCHE dirty bit cleared by CACHE_CLEAN, but CP_MEM_WRITE MUST stay set!
+                assert((w.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_UCHE_WRITE) == 0u);
+                assert((w.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CP_MEM_WRITE) != 0u);
+            }
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            if (!fast_sync_disabled && !ind_clean_disabled) {
+                assert(count_ev7_bs(out.words, CACHE_CLEAN) == 1u);
+                assert(count_ev7_bs(out.words, CACHE_FLUSH7) == 1u); // only from initial barrier
+                assert(count_ev7_bs(out.words, CACHE_INVALIDATE7) == 1u); // ZERO from INDIRECT_READ!
+                assert(count_pkt7_bs(out.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 0u);
+            }
+        }
+
+        std::printf("PASS: Track E cd88bs A740 UBWC4 UCHE coherency, A750 isolation, and INDIRECT_READ CACHE_CLEAN-only\n");
+    }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

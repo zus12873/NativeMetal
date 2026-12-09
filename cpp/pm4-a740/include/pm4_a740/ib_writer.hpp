@@ -270,6 +270,10 @@ public:
     [[nodiscard]] bool ccu_color_multi_mrt_or_layered() const { return ccu_color_multi_mrt_or_layered_; }
     [[nodiscard]] uint32_t dirty_domains() const { return dirty_domains_; }
     [[nodiscard]] bool is_pure_uche_dirty() const { return dirty_domains_ == NM_DIRTY_UCHE_WRITE; }
+    [[nodiscard]] bool is_pure_uche_or_image_dirty() const {
+        return dirty_domains_ != 0u &&
+               (dirty_domains_ & ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE)) == 0u;
+    }
     [[nodiscard]] bool barrier_wfi_done() const { return barrier_wfi_done_; }
 
     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).

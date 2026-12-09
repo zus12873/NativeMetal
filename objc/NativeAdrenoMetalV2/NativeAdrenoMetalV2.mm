@@ -25965,7 +25965,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
     if (_cmdBuf && _cmdBuf->_batch) {
-        const uint32_t flushMode = (scope == MTLBarrierScopeBuffers) ? 3u : 1u;
+        // 3u = standalone buffer-only CS->CS; 4u = compute texture/heap scope (L2 UCHE coherent
+        // on A740 when CCU/Blit/CP are clean; full flush/invalidate on A750 or dirty CCU).
+        const uint32_t flushMode = (scope == MTLBarrierScopeBuffers) ? 3u : 4u;
         const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, flushMode, 1u);
         if (rc != NM_V2_OK) {
             NMV2_LOCK(_cmdBuf) {

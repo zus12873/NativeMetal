@@ -6484,7 +6484,14 @@ pub extern "C" fn nm_v2_batch_barrier(
         };
         let fb_fetch_only = flush_cache == 2;
         let cs_buf_only = flush_cache == 3;
-        p.explicit_barrier_scoped(flush_cache != 0, invalidate_cache != 0, fb_fetch_only, cs_buf_only);
+        let cs_tex_scope = flush_cache == 4;
+        p.explicit_barrier_scoped_ex(
+            flush_cache != 0,
+            invalidate_cache != 0,
+            fb_fetch_only,
+            cs_buf_only,
+            cs_tex_scope,
+        );
         NM_V2_OK
     })
 }

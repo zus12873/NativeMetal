@@ -1053,6 +1053,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         const char *e = getenv("NATIVE_METAL_DISABLE_CS_UCHE_LOOKAHEAD");
         return e && e[0] != '\0' && e[0] != '0';
     }();
+    static const bool sDisableUbwcUcheCoherent = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_UBWC_UCHE_COHERENT");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    const bool a740_ubwc_uche_ok =
+        (limits.chip_id == NM_ADRENO740_CHIP_ID) && !sDisableUbwcUcheCoherent;
     auto cs_cmd_touches_ubwc = [&](uint32_t idx) -> bool {
         const auto rspan = relocs_by_cmd[idx];
         for (const auto &rel : rspan) {
@@ -1080,7 +1086,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     return false;
                 case NM_CMD_BARRIER: {
                     const uint32_t rh = static_cast<uint32_t>(nc.inline_args[2] & 0xFFFFFFFFu);
-                    if ((rh & 2u) != 0u) return false;
+                    if ((rh & 16u) != 0u) return false;
+                    if (!a740_ubwc_uche_ok && (rh & 2u) != 0u) return false;
                     continue;
                 }
                 case NM_CMD_SIGNAL_FENCE:
@@ -1090,7 +1097,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     }
                     return false;
                 case NM_CMD_DISPATCH_COMPUTE:
-                    return !cs_cmd_touches_ubwc(j);
+                    return a740_ubwc_uche_ok || !cs_cmd_touches_ubwc(j);
                 default:
                     return false;
             }
@@ -7669,10 +7676,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint32_t res_hints = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
                 st = writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
                 if (st != NM_EMIT_OK) return st;
+                const bool pure_uche = a740_ubwc_uche_ok
+                    ? writer.is_pure_uche_or_image_dirty()
+                    : writer.is_pure_uche_dirty();
                 if (!sDisableCsUcheLookahead &&
                     !writer.in_pass() &&
-                    (res_hints & 2u) == 0u &&
-                    writer.is_pure_uche_dirty() &&
+                    (res_hints & 16u) == 0u &&
+                    (a740_ubwc_uche_ok || (res_hints & 2u) == 0u) &&
+                    pure_uche &&
                     next_work_is_direct_compute(ci)) {
                     st = writer.emit_a740_uche_coherent_barrier();
                 } else {
@@ -7724,7 +7735,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (st != NM_EMIT_OK) return st;
                 if (!sDisableCsUcheLookahead &&
                     event_va == 0ULL &&
-                    writer.is_pure_uche_dirty() &&
+                    (a740_ubwc_uche_ok ? writer.is_pure_uche_or_image_dirty() : writer.is_pure_uche_dirty()) &&
                     next_work_is_direct_compute(ci)) {
                     st = writer.emit_a740_uche_coherent_barrier();
                     if (st != NM_EMIT_OK) return st;
@@ -7770,7 +7781,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (st != NM_EMIT_OK) return st;
                 if (event_va == 0ULL &&
                     !sDisableCsUcheLookahead &&
-                    writer.is_pure_uche_dirty() &&
+                    (a740_ubwc_uche_ok ? writer.is_pure_uche_or_image_dirty() : writer.is_pure_uche_dirty()) &&
                     next_work_is_direct_compute(ci)) {
                     st = writer.emit_a740_uche_coherent_barrier();
                     if (st != NM_EMIT_OK) return st;
