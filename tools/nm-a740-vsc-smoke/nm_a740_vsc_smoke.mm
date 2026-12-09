@@ -111,6 +111,54 @@ fragment MrtOut vsc_fs_mrt3(VsOut in [[stage_in]],
 fragment float4 vsc_fs_depth_only(VsOut in [[stage_in]]) {
     return float4(in.pos.z, 0.0, 0.0, 1.0);
 }
+
+struct VfdIn {
+    float2 pos [[attribute(0)]];
+    float z [[attribute(1)]];
+    uint tag [[attribute(2)]];
+};
+
+vertex VsOut vsc_vs_vfd(VfdIn v [[stage_in]],
+                        uint iid [[instance_id]],
+                        constant VsParams &vp [[buffer(1)]]) {
+    VsOut o;
+    float2 off = float2(float(iid & 7u) * 0.22 - 0.77, float((iid >> 3u) & 3u) * 0.42 - 0.63);
+    o.pos = float4(v.pos * vp.scaleBias.xy + vp.scaleBias.zw + off, v.z, 1.0);
+    o.uv = v.pos * 0.5 + 0.5;
+    float t = float((v.tag + iid) & 15u) * (1.0 / 15.0);
+    o.col = float4(vp.colorTint.r * (0.4 + 0.6 * t),
+                   vp.colorTint.g * (1.0 - 0.5 * t),
+                   vp.colorTint.b * (0.3 + 0.7 * (1.0 - t)),
+                   vp.colorTint.a);
+    return o;
+}
+
+struct BigUbo {
+    float4 entries[2048];
+};
+
+vertex VsOut vsc_vs_bindless_ubo(uint vid [[vertex_id]],
+                                 const device VsIn *verts [[buffer(0)]],
+                                 constant VsParams &vp [[buffer(1)]],
+                                 constant BigUbo &ubo [[buffer(2)]],
+                                 texture2d<float> vtex [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, filter::nearest, address::clamp_to_edge);
+    VsIn v = verts[vid];
+    uint idx = (v.tag * 17u + vid) & 2047u;
+    float4 u = ubo.entries[idx];
+    float4 t = vtex.sample(s, clamp(v.pos * 0.5 + 0.5, 0.0, 1.0), level(0));
+    VsOut o;
+    o.pos = float4(v.pos * vp.scaleBias.xy + vp.scaleBias.zw + u.xy * 0.02, v.z, 1.0);
+    o.uv = v.pos * 0.5 + 0.5;
+    o.col = clamp(vp.colorTint * 0.5 + t * 0.25 + u * 0.25, 0.0, 1.0);
+    return o;
+}
+
+kernel void vsc_cs_touch(device float4 *buf [[buffer(0)]],
+                         uint gid [[thread_position_in_grid]]) {
+    float4 v = buf[gid & 2047u];
+    buf[gid & 2047u] = float4(v.y * 0.99 + 0.01, v.z * 0.99 + 0.01, v.x * 0.99 + 0.01, 1.0);
+}
 )MSL";
 
 struct VsIn {
@@ -239,10 +287,18 @@ struct SmokeCtx {
     id<MTLRenderPipelineState> psoKill;
     id<MTLRenderPipelineState> psoDepthOnly;
     id<MTLRenderPipelineState> psoMrt3;
+    id<MTLRenderPipelineState> psoVfd;
+    id<MTLRenderPipelineState> psoVsBindlessUbo;
+    id<MTLComputePipelineState> psoCs;
+    id<MTLCommandQueue> queue2;
     id<MTLBuffer> quadVb;
     id<MTLBuffer> denseVb;
-    static constexpr NSUInteger kW = 1024;
-    static constexpr NSUInteger kH = 768;
+    id<MTLBuffer> u32StripIb;
+    id<MTLBuffer> bigUbo;
+    id<MTLBuffer> oqBuf;
+    id<MTLFence> fence;
+    NSUInteger width;
+    NSUInteger height;
 };
 
 id<MTLRenderPipelineState> buildPso(id<MTLDevice> dev, id<MTLLibrary> lib,
@@ -281,8 +337,10 @@ id<MTLRenderPipelineState> buildPso(id<MTLDevice> dev, id<MTLLibrary> lib,
     return pso;
 }
 
-SmokeCtx createCtx() {
+SmokeCtx createCtx(NSUInteger w, NSUInteger h) {
     SmokeCtx c{};
+    c.width = w;
+    c.height = h;
     c.dev = MTLCreateSystemDefaultDevice();
     if (!c.dev) {
         std::fprintf(stderr, "No Metal device\n");
@@ -304,10 +362,10 @@ SmokeCtx createCtx() {
     dsd.depthCompareFunction = MTLCompareFunctionAlways;
     c.dsAlways = [c.dev newDepthStencilStateWithDescriptor:dsd];
 
-    c.color0 = makeColorTex(c.dev, SmokeCtx::kW, SmokeCtx::kH, MTLPixelFormatBGRA8Unorm, MTLStorageModePrivate);
-    c.color1 = makeColorTex(c.dev, SmokeCtx::kW, SmokeCtx::kH, MTLPixelFormatRGBA16Float, MTLStorageModePrivate);
-    c.color2 = makeColorTex(c.dev, SmokeCtx::kW, SmokeCtx::kH, MTLPixelFormatRGBA8Unorm, MTLStorageModePrivate);
-    c.depth = makeDepthTex(c.dev, SmokeCtx::kW, SmokeCtx::kH);
+    c.color0 = makeColorTex(c.dev, c.width, c.height, MTLPixelFormatBGRA8Unorm, MTLStorageModePrivate);
+    c.color1 = makeColorTex(c.dev, c.width, c.height, MTLPixelFormatRGBA16Float, MTLStorageModePrivate);
+    c.color2 = makeColorTex(c.dev, c.width, c.height, MTLPixelFormatRGBA8Unorm, MTLStorageModePrivate);
+    c.depth = makeDepthTex(c.dev, c.width, c.height);
     for (uint32_t i = 0; i < 4; ++i) {
         c.patTex.push_back(makePatternTex(c.dev, i + 1u));
     }
@@ -322,6 +380,39 @@ SmokeCtx createCtx() {
                               MTLPixelFormatInvalid, false, MTLColorWriteMaskNone, MTLPixelFormatDepth32Float);
     c.psoMrt3 = buildPso(c.dev, c.lib, @"vsc_vs", @"vsc_fs_mrt3",
                          MTLPixelFormatBGRA8Unorm, false, MTLColorWriteMaskAll, MTLPixelFormatDepth32Float, true);
+
+    // VFD PSO with MTLVertexDescriptor (fetch_cnt=1, decode_cnt=3)
+    {
+        MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+        vd.attributes[0].format = MTLVertexFormatFloat2;
+        vd.attributes[0].offset = 0;
+        vd.attributes[0].bufferIndex = 0;
+        vd.attributes[1].format = MTLVertexFormatFloat;
+        vd.attributes[1].offset = 8;
+        vd.attributes[1].bufferIndex = 0;
+        vd.attributes[2].format = MTLVertexFormatUInt;
+        vd.attributes[2].offset = 12;
+        vd.attributes[2].bufferIndex = 0;
+        vd.layouts[0].stride = sizeof(VsIn);
+        vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+        MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+        d.vertexFunction = [c.lib newFunctionWithName:@"vsc_vs_vfd"];
+        d.fragmentFunction = [c.lib newFunctionWithName:@"vsc_fs_tex"];
+        d.vertexDescriptor = vd;
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        NSError *verr = nil;
+        c.psoVfd = [c.dev newRenderPipelineStateWithDescriptor:d error:&verr];
+        if (!c.psoVfd) { std::fprintf(stderr, "psoVfd failed\n"); std::exit(2); }
+    }
+    c.psoVsBindlessUbo = buildPso(c.dev, c.lib, @"vsc_vs_bindless_ubo", @"vsc_fs_tex",
+                                  MTLPixelFormatBGRA8Unorm, false, MTLColorWriteMaskAll, MTLPixelFormatDepth32Float);
+    {
+        NSError *cerr = nil;
+        c.psoCs = [c.dev newComputePipelineStateWithFunction:[c.lib newFunctionWithName:@"vsc_cs_touch"] error:&cerr];
+        if (!c.psoCs) { std::fprintf(stderr, "psoCs failed\n"); std::exit(2); }
+        c.queue2 = [c.dev newCommandQueue];
+    }
 
     const MTLColorWriteMask masks[4] = {
         MTLColorWriteMaskAll,
@@ -351,6 +442,25 @@ SmokeCtx createCtx() {
         pushTri(dv, cx, cy, cx + 0.18f, cy + 0.03f, cx + 0.06f, cy + 0.19f, z, i);
     }
     c.denseVb = [c.dev newBufferWithBytes:dv.data() length:dv.size() * sizeof(VsIn) options:MTLResourceStorageModeShared];
+    // UINT32 triangle strip with 0xFFFFFFFF primitive restarts
+    std::vector<uint32_t> u32Idx;
+    for (uint32_t i = 0; i < 16; ++i) {
+        u32Idx.push_back(i * 3u);
+        u32Idx.push_back(i * 3u + 1u);
+        u32Idx.push_back(i * 3u + 2u);
+        u32Idx.push_back(0xFFFFFFFFu);
+    }
+    c.u32StripIb = [c.dev newBufferWithBytes:u32Idx.data() length:u32Idx.size() * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    std::vector<float> uboData(2048 * 4);
+    for (size_t i = 0; i < 2048; ++i) {
+        uboData[i * 4 + 0] = std::sin(static_cast<float>(i) * 0.13f);
+        uboData[i * 4 + 1] = std::cos(static_cast<float>(i) * 0.17f);
+        uboData[i * 4 + 2] = 0.5f;
+        uboData[i * 4 + 3] = 1.0f;
+    }
+    c.bigUbo = [c.dev newBufferWithBytes:uboData.data() length:uboData.size() * sizeof(float) options:MTLResourceStorageModeShared];
+    c.oqBuf = [c.dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    c.fence = [c.dev newFence];
     return c;
 }
 
@@ -588,6 +698,283 @@ uint64_t runT7(SmokeCtx &c, uint32_t iters) {
     return readbackHashBGRA8(c.queue, c.color0);
 }
 
+// T8: VFD vertex attributes + UINT32 indexed + instance_count=32 + triangle strip + prim restart
+uint64_t runT8(SmokeCtx &c) {
+    id<MTLCommandBuffer> cb = [c.queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makeColorDepthPass(c)];
+    [enc setRenderPipelineState:c.psoVfd];
+    [enc setDepthStencilState:c.dsLessWrite];
+    [enc setVertexBuffer:c.denseVb offset:0 atIndex:0];
+    for (uint32_t i = 0; i < 24; ++i) {
+        [enc setFragmentTexture:c.patTex[i & 3u] atIndex:0];
+        VsParams vp{{0.35f, 0.35f, -0.05f + 0.005f * i, 0.05f - 0.005f * i}, {0.9f, 0.7f, 0.6f, 1.0f}};
+        FsParams fp{{0.9f, 0.9f, 0.9f, 1.0f}, {0.01f * i, 0.02f, 0.01f, 0.0f}, i, {0, 0, 0}};
+        [enc setVertexBytes:&vp length:sizeof(vp) atIndex:1];
+        [enc setFragmentBytes:&fp length:sizeof(fp) atIndex:0];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangleStrip
+                        indexCount:16 * 4
+                         indexType:MTLIndexTypeUInt32
+                       indexBuffer:c.u32StripIb
+                 indexBufferOffset:0
+                     instanceCount:32];
+    }
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    return readbackHashBGRA8(c.queue, c.color0);
+}
+
+// T9: Sub-rect scissor clip + transient depth (DontCare store)
+uint64_t runT9(SmokeCtx &c) {
+    id<MTLCommandBuffer> cb = [c.queue commandBuffer];
+    MTLRenderPassDescriptor *rp = makeColorDepthPass(c);
+    rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    [enc setDepthStencilState:c.dsLessWrite];
+    [enc setVertexBuffer:c.denseVb offset:0 atIndex:0];
+    MTLScissorRect sc{c.width / 8, c.height / 8, (c.width * 3) / 4, (c.height * 3) / 4};
+    [enc setScissorRect:sc];
+    for (uint32_t i = 0; i < 32; ++i) {
+        [enc setRenderPipelineState:c.multiPsos[i & 15u]];
+        [enc setFragmentTexture:c.patTex[i & 3u] atIndex:0];
+        VsParams vp{{0.9f, 0.9f, -0.04f + 0.003f * i, 0.04f - 0.003f * i}, {0.8f, 0.9f, 0.7f, 0.8f}};
+        FsParams fp{{0.9f, 0.85f, 0.95f, 0.7f}, {0.02f, 0.01f, 0.03f, 0.0f}, i, {0, 0, 0}};
+        [enc setVertexBytes:&vp length:sizeof(vp) atIndex:1];
+        [enc setFragmentBytes:&fp length:sizeof(fp) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:64 * 3];
+    }
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    return readbackHashBGRA8(c.queue, c.color0);
+}
+
+// T10: VS Bindless texture (slot 0) + 32 KiB VS UBO (CP_LOAD_STATE6_GEOM ST6_UBO)
+uint64_t runT10(SmokeCtx &c) {
+    id<MTLCommandBuffer> cb = [c.queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makeColorDepthPass(c)];
+    [enc setRenderPipelineState:c.psoVsBindlessUbo];
+    [enc setDepthStencilState:c.dsLessWrite];
+    [enc setVertexBuffer:c.denseVb offset:0 atIndex:0];
+    [enc setVertexBuffer:c.bigUbo offset:0 atIndex:2];
+    for (uint32_t i = 0; i < 32; ++i) {
+        [enc setVertexTexture:c.patTex[i & 3u] atIndex:0];
+        [enc setFragmentTexture:c.patTex[(i + 1u) & 3u] atIndex:0];
+        VsParams vp{{0.85f, 0.85f, -0.05f + 0.004f * i, 0.05f - 0.004f * i}, {0.7f, 0.8f, 0.9f, 1.0f}};
+        FsParams fp{{0.9f, 0.9f, 0.9f, 1.0f}, {0.01f * i, 0.02f, 0.01f, 0.0f}, i, {0, 0, 0}};
+        [enc setVertexBytes:&vp length:sizeof(vp) atIndex:1];
+        [enc setFragmentBytes:&fp length:sizeof(fp) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:64 * 3];
+    }
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    return readbackHashBGRA8(c.queue, c.color0);
+}
+
+// T11: Fused render passes + MTLFence inside pass
+uint64_t runT11(SmokeCtx &c) {
+    id<MTLCommandBuffer> cb = [c.queue commandBuffer];
+    {
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makeColorDepthPass(c)];
+        [enc setRenderPipelineState:c.psoSolid];
+        [enc setDepthStencilState:c.dsLessWrite];
+        [enc setVertexBuffer:c.denseVb offset:0 atIndex:0];
+        for (uint32_t i = 0; i < 16; ++i) {
+            VsParams vp{{0.8f, 0.8f, -0.04f + 0.005f * i, 0.04f - 0.005f * i}, {0.9f, 0.5f, 0.4f, 1.0f}};
+            FsParams fp{{0.9f, 0.9f, 0.9f, 1.0f}, {0.02f, 0.01f, 0.03f, 0.0f}, i, {0, 0, 0}};
+            [enc setVertexBytes:&vp length:sizeof(vp) atIndex:1];
+            [enc setFragmentBytes:&fp length:sizeof(fp) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:64 * 3];
+        }
+        [enc updateFence:c.fence afterStages:MTLRenderStageFragment];
+        [enc endEncoding];
+    }
+    {
+        MTLRenderPassDescriptor *rp2 = makeColorDepthPass(c, MTLLoadActionLoad);
+        rp2.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp2];
+        [enc waitForFence:c.fence beforeStages:MTLRenderStageVertex];
+        [enc setRenderPipelineState:c.psoTex];
+        [enc setDepthStencilState:c.dsLessReadOnly];
+        [enc setVertexBuffer:c.denseVb offset:0 atIndex:0];
+        for (uint32_t i = 0; i < 16; ++i) {
+            [enc setFragmentTexture:c.patTex[i & 3u] atIndex:0];
+            VsParams vp{{0.7f, 0.7f, 0.03f - 0.004f * i, -0.03f + 0.004f * i}, {0.4f, 0.8f, 0.9f, 0.7f}};
+            FsParams fp{{0.9f, 0.9f, 0.9f, 0.6f}, {0.01f, 0.02f, 0.01f, 0.0f}, i, {0, 0, 0}};
+            [enc setVertexBytes:&vp length:sizeof(vp) atIndex:1];
+            [enc setFragmentBytes:&fp length:sizeof(fp) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:64 * 3];
+        }
+        [enc endEncoding];
+    }
+    [cb commit];
+    [cb waitUntilCompleted];
+    return readbackHashBGRA8(c.queue, c.color0);
+}
+
+// T12: >32 tiles (4096x2048 MRT3 -> >40 tiles, forces pipe_w/pipe_h > 1 and VSC slot > 0!)
+uint64_t runT12(SmokeCtx &c) {
+    id<MTLTexture> c0 = makeColorTex(c.dev, 4096, 2048, MTLPixelFormatBGRA8Unorm, MTLStorageModePrivate);
+    id<MTLTexture> c1 = makeColorTex(c.dev, 4096, 2048, MTLPixelFormatRGBA16Float, MTLStorageModePrivate);
+    id<MTLTexture> c2 = makeColorTex(c.dev, 4096, 2048, MTLPixelFormatRGBA8Unorm, MTLStorageModePrivate);
+    id<MTLTexture> dp = makeDepthTex(c.dev, 4096, 2048);
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = c0; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[1].texture = c1; rp.colorAttachments[1].loadAction = MTLLoadActionClear; rp.colorAttachments[1].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[2].texture = c2; rp.colorAttachments[2].loadAction = MTLLoadActionClear; rp.colorAttachments[2].storeAction = MTLStoreActionStore;
+    rp.depthAttachment.texture = dp; rp.depthAttachment.loadAction = MTLLoadActionClear; rp.depthAttachment.storeAction = MTLStoreActionStore; rp.depthAttachment.clearDepth = 1.0;
+    id<MTLCommandBuffer> cb = [c.queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    [enc setRenderPipelineState:c.psoMrt3];
+    [enc setDepthStencilState:c.dsLessWrite];
+    [enc setVertexBuffer:c.denseVb offset:0 atIndex:0];
+    for (uint32_t i = 0; i < 24; ++i) {
+        [enc setFragmentTexture:c.patTex[i & 3u] atIndex:0];
+        VsParams vp{{0.95f, 0.95f, -0.04f + 0.004f * i, 0.04f - 0.004f * i}, {0.8f, 0.7f, 0.9f, 1.0f}};
+        FsParams fp{{0.9f, 0.9f, 0.9f, 1.0f}, {0.01f * i, 0.02f, 0.03f, 0.0f}, i, {0, 0, 0}};
+        [enc setVertexBytes:&vp length:sizeof(vp) atIndex:1];
+        [enc setFragmentBytes:&fp length:sizeof(fp) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:64 * 3];
+    }
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    return readbackHashBGRA8(c.queue, c0);
+}
+
+// T13: Occlusion Query inside HW-VSC
+uint64_t runT13(SmokeCtx &c) {
+    std::memset(c.oqBuf.contents, 0, 256);
+    id<MTLCommandBuffer> cb = [c.queue commandBuffer];
+    MTLRenderPassDescriptor *rp = makeColorDepthPass(c);
+    rp.visibilityResultBuffer = c.oqBuf;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    [enc setRenderPipelineState:c.psoSolid];
+    [enc setDepthStencilState:c.dsLessWrite];
+    [enc setVertexBuffer:c.denseVb offset:0 atIndex:0];
+    for (uint32_t i = 0; i < 16; ++i) {
+        [enc setVisibilityResultMode:(i & 1u) ? MTLVisibilityResultModeBoolean : MTLVisibilityResultModeDisabled
+                              offset:(i & 7u) * 8u];
+        VsParams vp{{0.85f, 0.85f, -0.04f + 0.005f * i, 0.04f - 0.005f * i}, {0.7f, 0.9f, 0.6f, 1.0f}};
+        FsParams fp{{0.9f, 0.9f, 0.9f, 1.0f}, {0.01f * i, 0.02f, 0.01f, 0.0f}, i, {0, 0, 0}};
+        [enc setVertexBytes:&vp length:sizeof(vp) atIndex:1];
+        [enc setFragmentBytes:&fp length:sizeof(fp) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:64 * 3];
+    }
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    uint64_t h = readbackHashBGRA8(c.queue, c.color0);
+    const uint64_t *oq = static_cast<const uint64_t *>(c.oqBuf.contents);
+    for (uint32_t i = 0; i < 8; ++i) h ^= (oq[i] ? (1ULL << i) : 0ULL);
+    return h;
+}
+
+// T14: Deliberate VSC stream overflow (400 draws x 2048 tris = 819,200 tris across all 10 tiles!)
+uint64_t runT14(SmokeCtx &c) {
+    std::vector<VsIn> huge;
+    huge.reserve(2048 * 3);
+    for (uint32_t i = 0; i < 2048; ++i) {
+        float x = -0.95f + static_cast<float>(i % 64u) * 0.03f;
+        float y = -0.95f + static_cast<float>(i / 64u) * 0.06f;
+        pushTri(huge, x, y, x + 0.025f, y, x + 0.012f, y + 0.05f, 0.2f + 0.0003f * i, i);
+    }
+    id<MTLBuffer> hugeVb = [c.dev newBufferWithBytes:huge.data() length:huge.size() * sizeof(VsIn) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [c.queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makeColorDepthPass(c)];
+    [enc setRenderPipelineState:c.psoSolid];
+    [enc setDepthStencilState:c.dsLessWrite];
+    [enc setVertexBuffer:hugeVb offset:0 atIndex:0];
+    for (uint32_t i = 0; i < 400; ++i) {
+        VsParams vp{{1.0f, 1.0f, (i & 7u) * 0.001f, ((i >> 3u) & 7u) * 0.001f}, {0.7f, 0.8f, 0.9f, 1.0f}};
+        FsParams fp{{0.9f, 0.9f, 0.9f, 1.0f}, {0.01f, 0.01f, 0.01f, 0.0f}, i, {0, 0, 0}};
+        [enc setVertexBytes:&vp length:sizeof(vp) atIndex:1];
+        [enc setFragmentBytes:&fp length:sizeof(fp) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:2048 * 3];
+    }
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    return readbackHashBGRA8(c.queue, c.color0);
+}
+
+// T15: Interleaved Compute <-> HW-VSC <-> Compute <-> MRT3 HW-VSC <-> Blit in ONE CB x 60 frames + 2nd queue!
+uint64_t runT15(SmokeCtx &c) {
+    id<MTLCommandBuffer> lastCb = nil;
+    for (uint32_t it = 0; it < 60; ++it) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [((it & 1u) ? c.queue2 : c.queue) commandBuffer];
+            // 1. Compute pass before HW-VSC
+            {
+                id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                [ce setComputePipelineState:c.psoCs];
+                [ce setBuffer:c.bigUbo offset:0 atIndex:0];
+                [ce dispatchThreads:MTLSizeMake(2048, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [ce endEncoding];
+            }
+            // 2. HW-VSC pass #1 (10 tiles, VFD + U32 strip + instancing)
+            {
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makeColorDepthPass(c)];
+                [enc setRenderPipelineState:c.psoVfd];
+                [enc setDepthStencilState:c.dsLessWrite];
+                [enc setVertexBuffer:c.denseVb offset:0 atIndex:0];
+                for (uint32_t i = 0; i < 16; ++i) {
+                    [enc setFragmentTexture:c.patTex[(i + it) & 3u] atIndex:0];
+                    VsParams vp{{0.35f, 0.35f, -0.05f + 0.005f * i, 0.05f - 0.005f * i}, {0.9f, 0.7f, 0.6f, 1.0f}};
+                    FsParams fp{{0.9f, 0.9f, 0.9f, 1.0f}, {0.01f * i, 0.02f, 0.01f, 0.0f}, i, {0, 0, 0}};
+                    [enc setVertexBytes:&vp length:sizeof(vp) atIndex:1];
+                    [enc setFragmentBytes:&fp length:sizeof(fp) atIndex:0];
+                    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangleStrip
+                                    indexCount:16 * 4
+                                     indexType:MTLIndexTypeUInt32
+                                   indexBuffer:c.u32StripIb
+                             indexBufferOffset:0
+                                 instanceCount:16];
+                }
+                [enc endEncoding];
+            }
+            // 3. Compute pass between two HW-VSC passes
+            {
+                id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                [ce setComputePipelineState:c.psoCs];
+                [ce setBuffer:c.bigUbo offset:0 atIndex:0];
+                [ce dispatchThreads:MTLSizeMake(2048, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [ce endEncoding];
+            }
+            // 4. HW-VSC pass #2 (22 tiles MRT3!)
+            {
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makeColorDepthPass(c, MTLLoadActionLoad, true)];
+                [enc setRenderPipelineState:c.psoMrt3];
+                [enc setDepthStencilState:c.dsLessReadOnly];
+                [enc setVertexBuffer:c.denseVb offset:0 atIndex:0];
+                for (uint32_t i = 0; i < 16; ++i) {
+                    [enc setFragmentTexture:c.patTex[i & 3u] atIndex:0];
+                    VsParams vp{{0.9f, 0.9f, -0.04f + 0.005f * i, 0.04f - 0.005f * i}, {0.7f, 0.8f, 0.6f, 1.0f}};
+                    FsParams fp{{0.9f, 0.9f, 0.9f, 1.0f}, {0.01f * i, 0.02f, 0.01f, 0.0f}, i, {0, 0, 0}};
+                    [enc setVertexBytes:&vp length:sizeof(vp) atIndex:1];
+                    [enc setFragmentBytes:&fp length:sizeof(fp) atIndex:0];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:64 * 3];
+                }
+                [enc endEncoding];
+            }
+            // 5. Compute pass after HW-VSC
+            {
+                id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                [ce setComputePipelineState:c.psoCs];
+                [ce setBuffer:c.bigUbo offset:0 atIndex:0];
+                [ce dispatchThreads:MTLSizeMake(1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [ce endEncoding];
+            }
+            [cb commit];
+            lastCb = cb;
+            if ((it & 3u) == 3u) [cb waitUntilCompleted];
+        }
+    }
+    if (lastCb) [lastCb waitUntilCompleted];
+    return readbackHashBGRA8(c.queue, c.color0);
+}
+
 } // namespace
 
 int main(int argc, const char **argv) {
@@ -595,16 +982,23 @@ int main(int argc, const char **argv) {
         initClock();
         std::string which = "all";
         uint32_t soakIters = 120u;
+        NSUInteger width = 2048u;
+        NSUInteger height = 1536u;
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--test") == 0 && i + 1 < argc) {
                 which = argv[++i];
             } else if (std::strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
                 soakIters = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
                 if (soakIters < 1u) soakIters = 1u;
+            } else if (std::strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+                width = static_cast<NSUInteger>(std::strtoul(argv[++i], nullptr, 10));
+            } else if (std::strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+                height = static_cast<NSUInteger>(std::strtoul(argv[++i], nullptr, 10));
             }
         }
-        SmokeCtx ctx = createCtx();
-        std::printf("DEVICE=%s\n", ctx.dev.name.UTF8String);
+        SmokeCtx ctx = createCtx(width, height);
+        std::printf("DEVICE=%s SIZE=%lux%lu\n", ctx.dev.name.UTF8String,
+                    static_cast<unsigned long>(ctx.width), static_cast<unsigned long>(ctx.height));
         auto runOne = [&](const char *name, uint64_t (*fn)(SmokeCtx &)) {
             if (which != "all" && which != name) return;
             const uint64_t t0 = mach_absolute_time();
@@ -626,6 +1020,18 @@ int main(int argc, const char **argv) {
             std::printf("T7 hash=0x%016llx iters=%u ms=%.2f\n",
                         static_cast<unsigned long long>(h), soakIters, ms);
             std::fflush(stdout);
+        }
+        runOne("T8", runT8);
+        runOne("T9", runT9);
+        runOne("T10", runT10);
+        runOne("T11", runT11);
+        runOne("T12", runT12);
+        runOne("T13", runT13);
+        if (which == "T14") {
+            runOne("T14", runT14);
+        }
+        if (which == "T15") {
+            runOne("T15", runT15);
         }
         std::printf("ALL_DONE\n");
     }
