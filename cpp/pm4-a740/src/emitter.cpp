@@ -86,6 +86,18 @@ bool hw_vsc_disabled(uint32_t chip_id) {
     return chip_id != NM_ADRENO750_CHIP_ID;
 }
 
+std::atomic<int> g_a740_gmem_clear_ubwc_override{-1};
+
+bool a740_gmem_clear_ubwc_enabled() {
+    const int ov = g_a740_gmem_clear_ubwc_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char *env = std::getenv("NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC");
+        return env && env[0] != '\0' && env[0] != '0';
+    }();
+    return enabled;
+}
+
 bool vsc_gmem_tiled_1x_enabled() {
     static const bool enabled = []() {
         const char *env = std::getenv("NATIVE_METAL_VSC_GMEM_TILED_1X");
@@ -2466,12 +2478,36 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 //    writes, single compressed UBWC store — verified -2.6 GB/s & -0.2 ms!).
                                 //    Keep LINEAR unpadded surfaces (e.g. WindowServer 3000x2120 stride=12000 < 12032)
                                 //    in SYSMEM so they never hit slow per-tile A2D store_cp_blit.
+                                bool has_stored_linear_color = false;
+                                for (uint32_t k = 0; k < rp.color_count; ++k) {
+                                    const auto &att = rp.colors[k];
+                                    if (att.pixel_format == NM_FMT_NONE) continue;
+                                    if (att.layout == NM_LAYOUT_LINEAR &&
+                                        att.store_action == NM_STORE_ACTION_STORE &&
+                                        att.va != 0ULL) {
+                                        has_stored_linear_color = true;
+                                        break;
+                                    }
+                                }
                                 const bool a750_gmem_clear_ubwc =
                                     is_a750_chip && !sDisableA750VscGmem &&
                                     has_tiled_or_ubwc && any_clear && !any_load &&
                                     !has_indirect_draw && early_draw_count <= 2048u;
+                                // Wave 1 P2-1: Opt-in A740 Clear+Store UBWC4/TILED6_3 GMEM path
+                                // (default OFF via NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC=0 so Wave 0
+                                // baseline stays bit-identical and Wave 1 A/B runs with zero rebuild).
+                                // Restricted to <=4 tiles or <=8 draws with no stored LINEAR color targets
+                                // so non-VSC A740 avoids N*tiles replay blowup and slow LINEAR store_cp_blit.
+                                const bool a740_gmem_clear_ubwc =
+                                    (limits.chip_id == NM_ADRENO740_CHIP_ID) &&
+                                    a740_gmem_clear_ubwc_enabled() &&
+                                    has_tiled_or_ubwc && !has_stored_linear_color &&
+                                    any_clear && !any_load && !has_indirect_draw &&
+                                    ((plan.total_tiles <= 4u && early_draw_count <= 2048u) ||
+                                     (early_draw_count <= 8u));
                                 const bool keep_a750_vsc_transient =
                                     a750_gmem_clear_ubwc ||
+                                    a740_gmem_clear_ubwc ||
                                     (!hw_vsc_disabled(limits.chip_id) &&
                                      vsc_gmem_tiled_1x_enabled() &&
                                      limits.vsc_bo_va != 0ULL &&
@@ -3704,7 +3740,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                              (gmem_active_tiles == 2u && pass_draw_count >= 8u));
                         const bool vsc_pipes_ok = vsc_bo_ready && gmem_budget.use_ib2 &&
                             !body_batch.words.empty() && !is_fb_fetch_pass &&
-                            vsc_tile_draw_fit && plan_gmem_vsc_pipes(plan, vsc_plan);
+                            vsc_tile_draw_fit && plan_gmem_vsc_pipes(plan, vsc_plan, limits.vsc_bo_bytes);
                         const bool vsc_eligible_base = vsc_pipes_ok;
                         if (log_vsc_enabled()) {
                             const uint64_t dg = g_vsc_diag_total_gmem.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -3747,6 +3783,48 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             const char *e = getenv("NATIVE_METAL_GMEM_MAX_TILES_NO_VSC");
                             return (e && e[0] != '\0') ? static_cast<uint32_t>(strtoul(e, nullptr, 10)) : 0u;
                         }();
+                        bool post_a740_gmem_clear_ubwc = false;
+                        if (limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                            a740_gmem_clear_ubwc_enabled() &&
+                            !sPreferGmemTiled1x &&
+                            (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+                            !is_fb_fetch_pass && !pass_has_indirect_draw) {
+                            bool p_has_tiled_or_ubwc = false;
+                            bool p_has_stored_linear_color = false;
+                            bool p_any_load = false;
+                            bool p_any_clear = false;
+                            for (uint32_t k = 0; k < rp.color_count; ++k) {
+                                const auto &att = rp.colors[k];
+                                if (att.pixel_format == NM_FMT_NONE) continue;
+                                if (att.layout == NM_LAYOUT_TILED_6_3 || att.layout == NM_LAYOUT_UBWC_4) {
+                                    p_has_tiled_or_ubwc = true;
+                                } else if (att.layout == NM_LAYOUT_LINEAR &&
+                                           att.store_action == NM_STORE_ACTION_STORE &&
+                                           att.va != 0ULL) {
+                                    p_has_stored_linear_color = true;
+                                }
+                                if (att.load_action == NM_LOAD_ACTION_LOAD) p_any_load = true;
+                                if (att.load_action == NM_LOAD_ACTION_CLEAR) p_any_clear = true;
+                            }
+                            if (rp.has_depth_stencil) {
+                                const auto &ds = rp.depth_stencil;
+                                if (ds.layout == NM_LAYOUT_TILED_6_3 || ds.layout == NM_LAYOUT_UBWC_4) {
+                                    p_has_tiled_or_ubwc = true;
+                                }
+                                if (ds.load_action == NM_LOAD_ACTION_LOAD) p_any_load = true;
+                                if (ds.load_action == NM_LOAD_ACTION_CLEAR) p_any_clear = true;
+                                if (ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) {
+                                    const uint32_t sl = (ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & 0x3u;
+                                    if (sl == NM_LOAD_ACTION_LOAD) p_any_load = true;
+                                    if (sl == NM_LOAD_ACTION_CLEAR) p_any_clear = true;
+                                }
+                            }
+                            post_a740_gmem_clear_ubwc =
+                                p_has_tiled_or_ubwc && !p_has_stored_linear_color &&
+                                p_any_clear && !p_any_load &&
+                                ((gmem_active_tiles <= 4u && pass_draw_count <= 2048u) ||
+                                 (pass_draw_count <= 8u));
+                        }
                         bool all_persistent_tiled63_1x = false;
                         bool vsc_promoted_tiled63 = false;
                         if (!sPreferGmemTiled1x &&
@@ -3799,7 +3877,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             all_persistent_tiled63_1x = any_att && ok && (gmem_active_tiles > 1u);
                             if (all_persistent_tiled63_1x &&
                                 ((vsc_eligible_base && vsc_gmem_tiled_1x_enabled() && pass_draw_count >= 4u) ||
-                                 (limits.chip_id == NM_ADRENO750_CHIP_ID && post_any_clear && !post_any_load))) {
+                                 (limits.chip_id == NM_ADRENO750_CHIP_ID && post_any_clear && !post_any_load) ||
+                                 post_a740_gmem_clear_ubwc)) {
                                 all_persistent_tiled63_1x = false;
                                 vsc_promoted_tiled63 = true;
                             }
@@ -3852,6 +3931,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             (pass_draw_count >= 32u);
                         const bool a740_high_tile_color_demote =
                             limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                            !post_a740_gmem_clear_ubwc &&
                             !sPreferGmemTiled1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !is_fb_fetch_pass &&
@@ -3861,17 +3941,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             !post_has_transient_color &&
                             !post_has_memoryless_ds;
                         const bool base_high_tile_demote =
-                            all_persistent_tiled63_1x ||
-                            (!sPreferGmemTiled1x && !vsc_eligible_base &&
-                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
-                             !is_fb_fetch_pass && (gmem_active_tiles > 4u) &&
-                             post_any_persistent_color && !post_has_transient_att &&
-                             (pass_draw_count >= 4u)) ||
-                            (!vsc_eligible_base && post_heavy_3d_transient_ds) ||
-                            (!vsc_eligible_base &&
-                             (sGmemMaxTilesNoVsc > 0u) &&
-                             (gmem_active_tiles > sGmemMaxTilesNoVsc) &&
-                             (pass_draw_count >= 16u));
+                            !post_a740_gmem_clear_ubwc &&
+                            (all_persistent_tiled63_1x ||
+                             (!sPreferGmemTiled1x && !vsc_eligible_base &&
+                              (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+                              !is_fb_fetch_pass && (gmem_active_tiles > 4u) &&
+                              post_any_persistent_color && !post_has_transient_att &&
+                              (pass_draw_count >= 4u)) ||
+                             (!vsc_eligible_base && post_heavy_3d_transient_ds) ||
+                             (!vsc_eligible_base &&
+                              (sGmemMaxTilesNoVsc > 0u) &&
+                              (gmem_active_tiles > sGmemMaxTilesNoVsc) &&
+                              (pass_draw_count >= 16u)));
                         const bool high_tile_pre_vsc_demote =
                             base_high_tile_demote || a740_high_tile_color_demote;
                         bool use_hw_vsc = vsc_eligible_base && !high_tile_pre_vsc_demote &&
@@ -7611,6 +7692,10 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
     nm::pm4::g_pm4_sysmem_emitted.store(0ULL, std::memory_order_relaxed);
     nm::pm4::g_pm4_a740_high_tile_demoted.store(0ULL, std::memory_order_relaxed);
     nm::pm4::g_pm4_msaa_gmem_emitted.store(0ULL, std::memory_order_relaxed);
+}
+
+void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state) {
+    nm::pm4::g_a740_gmem_clear_ubwc_override.store(state, std::memory_order_relaxed);
 }
 
 int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,

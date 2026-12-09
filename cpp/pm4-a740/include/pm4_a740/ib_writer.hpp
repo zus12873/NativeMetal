@@ -427,7 +427,9 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                                      bool skip_ccu_setup = false,
                                      const NmRenderPassAttachmentDesc *sep_stencil = nullptr);
 // Adreno 740/750 Hardware VSC Tile Visibility Binning (Mesa tu_cmd_buffer.cc + fd6_gmem.cc):
-bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan, NmA740VscPlan &out_vsc);
+bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan,
+                         NmA740VscPlan &out_vsc,
+                         uint32_t vsc_bo_bytes = NM_A740_VSC_MIN_BO_BYTES);
 NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
                                           const NmRenderPassBeginPayload &rp,
                                           const NmA740GmemTilePlan &plan,

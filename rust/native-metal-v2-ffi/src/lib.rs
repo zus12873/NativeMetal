@@ -444,9 +444,13 @@ struct DeviceInner {
     /// Active commits that captured `lrz_scratch_bo` VA in Phase 1 before Phase 3 fence push.
     lrz_commit_pins: u32,
     pending_lrz_bo_frees: Vec<NmResourceToken>,
-    /// Lazily allocated persistent 8 MiB zeroed BO for Adreno 740/750 Hardware VSC Binning:
+    /// Lazily allocated persistent zeroed BO (default 8 MiB, configurable 8..64 MiB via
+    /// `NATIVE_METAL_VSC_BO_MB`) for Adreno 740/750 Hardware VSC Binning:
     /// `(as_generation, token, gpu_va, size_bytes)`.
     vsc_bo: Option<(u64, NmResourceToken, u64, u32)>,
+    /// Active commits that captured `vsc_bo` VA in Phase 1 before Phase 3 fence push.
+    vsc_commit_pins: u32,
+    pending_vsc_bo_frees: Vec<NmResourceToken>,
     /// Lazily allocated 16 KiB BO for NATIVE_METAL_PROFILE_PASSES=1 hardware CP timestamps:
     /// `(as_generation, token, gpu_va, cpu_ptr_usize)`.
     profile_ts_bo: Option<(u64, NmResourceToken, u64, usize)>,
@@ -558,12 +562,28 @@ impl DeviceInner {
     }
 }
 
+#[allow(dead_code)]
+fn parse_vsc_bo_bytes(env_val: Option<&str>) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const DEFAULT_MB: u64 = 8;
+    const MAX_MB: u64 = 64;
+    let mb = env_val
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v >= DEFAULT_MB)
+        .map(|v| (v.min(MAX_MB) / 8) * 8)
+        .unwrap_or(DEFAULT_MB);
+    mb * MIB
+}
+
 impl Drop for DeviceInner {
     fn drop(&mut self) {
         if let Some((_, tok, _, _)) = self.lrz_scratch_bo.take() {
             let _ = self.backend.free_bo(tok);
         }
         if let Some((_, tok, _, _)) = self.vsc_bo.take() {
+            let _ = self.backend.free_bo(tok);
+        }
+        for tok in core::mem::take(&mut self.pending_vsc_bo_frees) {
             let _ = self.backend.free_bo(tok);
         }
         if let Some((_, tok, _, _)) = self.profile_ts_bo.take() {
@@ -642,9 +662,31 @@ impl DeviceInner {
         }
     }
 
+    fn queue_vsc_bo_free(&mut self, tok: NmResourceToken) {
+        if !self.pending_vsc_bo_frees.contains(&tok) {
+            self.pending_vsc_bo_frees.push(tok);
+        }
+    }
+
+    fn drain_pending_vsc_bo_frees(&mut self) {
+        if self.pending_vsc_bo_frees.is_empty()
+            || self.vsc_commit_pins > 0
+            || !self.submitted_fences.is_empty()
+        {
+            return;
+        }
+        let pending = core::mem::take(&mut self.pending_vsc_bo_frees);
+        for tok in pending {
+            if self.backend.free_bo(tok).is_err() {
+                self.pending_vsc_bo_frees.push(tok);
+            }
+        }
+    }
+
     fn finish_retired_tokens(&mut self, retired_tokens: Vec<NmResourceToken>) {
         self.retry_pending_bo_frees();
         self.drain_pending_lrz_bo_frees();
+        self.drain_pending_vsc_bo_frees();
         for tok in retired_tokens {
             if self.is_view_token(tok.id) {
                 self.view_to_root.remove(&tok.id);
@@ -958,6 +1000,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             lrz_commit_pins: 0,
             pending_lrz_bo_frees: Vec::new(),
             vsc_bo: None,
+            vsc_commit_pins: 0,
+            pending_vsc_bo_frees: Vec::new(),
             profile_ts_bo: None,
             pending_lrz_invalidations: Vec::new(),
             last_error: String::new(),
@@ -1260,6 +1304,7 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
         g.backend.retry_quarantined_raw_bos();
         g.retry_pending_bo_frees();
         g.drain_pending_lrz_bo_frees();
+        g.drain_pending_vsc_bo_frees();
         g.drain_retired_fence_bo_frees(false);
         if g.submitted_fences.is_empty() && g.lrz_commit_pins == 0 {
             if let Some((_, tok, _, _)) = g.lrz_scratch_bo.take() {
@@ -1267,6 +1312,13 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
                     g.queue_failed_bo_free(tok);
                 }
                 g.lrz_last_used = None;
+            }
+        }
+        if g.submitted_fences.is_empty() && g.vsc_commit_pins == 0 {
+            if let Some((_, tok, _, _)) = g.vsc_bo.take() {
+                if g.backend.free_bo(tok).is_err() {
+                    g.queue_vsc_bo_free(tok);
+                }
             }
         }
         g.plan_pool = Vec::new();
@@ -1335,7 +1387,11 @@ pub extern "C" fn nm_v2_device_sweep_idle_pools(
         g.backend.retry_quarantined_raw_bos();
         g.retry_pending_bo_frees();
         g.drain_pending_lrz_bo_frees();
-        if !g.pending_bo_free_retries.is_empty() || !g.pending_lrz_bo_frees.is_empty() {
+        g.drain_pending_vsc_bo_frees();
+        if !g.pending_bo_free_retries.is_empty()
+            || !g.pending_lrz_bo_frees.is_empty()
+            || !g.pending_vsc_bo_frees.is_empty()
+        {
             fold_ms(500);
         }
         if g.lrz_scratch_bo.is_some() {
@@ -7931,18 +7987,27 @@ fn batch_commit_impl(
                     };
                     if need_vsc_alloc {
                         if let Some((_, old_tok, _, _)) = g.vsc_bo.take() {
-                            let _ = g.backend.free_bo(old_tok);
+                            if g.vsc_commit_pins > 0
+                                || !g.submitted_fences.is_empty()
+                                || g.backend.free_bo(old_tok).is_err()
+                            {
+                                g.queue_vsc_bo_free(old_tok);
+                            }
                         }
-                        const VSC_BO_BYTES: u64 = 8 * 1024 * 1024;
+                        static VSC_BO_BYTES_CFG: std::sync::OnceLock<u64> =
+                            std::sync::OnceLock::new();
+                        let vsc_bo_bytes_cfg = *VSC_BO_BYTES_CFG.get_or_init(|| {
+                            parse_vsc_bo_bytes(std::env::var("NATIVE_METAL_VSC_BO_MB").ok().as_deref())
+                        });
                         let req = ResourceAllocRequest {
                             kind: ResourceKind::Buffer as u16,
-                            size_bytes: VSC_BO_BYTES,
+                            size_bytes: vsc_bo_bytes_cfg,
                             align_bytes: 4096,
                             layout: ImageLayout::Linear as u16,
                             pixel_format: 0,
-                            width: VSC_BO_BYTES as u32,
+                            width: vsc_bo_bytes_cfg as u32,
                             height: 1,
-                            stride_bytes: VSC_BO_BYTES as u32,
+                            stride_bytes: vsc_bo_bytes_cfg as u32,
                             visibility: NmVisibilityContract {
                                 coherency_mode: CoherencyMode::OwnedCoherent as u32,
                                 cpu_access_mask: 3,
@@ -7953,7 +8018,7 @@ fn batch_commit_impl(
                         };
                         if let Ok(desc) = g.backend.allocate_or_import(&req) {
                             if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
-                                let zero_n = len.min(VSC_BO_BYTES as usize);
+                                let zero_n = len.min(vsc_bo_bytes_cfg as usize);
                                 if !ptr.is_null() && zero_n > 0 {
                                     unsafe {
                                         core::ptr::write_bytes(ptr, 0, zero_n);
@@ -7962,8 +8027,18 @@ fn batch_commit_impl(
                             }
                             let _ = g.backend.make_gpu_visible(desc.token);
                             vsc_va = desc.gpu_addr.va;
-                            vsc_bytes = VSC_BO_BYTES as u32;
+                            vsc_bytes = vsc_bo_bytes_cfg as u32;
                             g.vsc_bo = Some((as_gen, desc.token, vsc_va, vsc_bytes));
+                        }
+                    } else if g.vsc_bo.is_some() && vsc_va == 0 {
+                        // as_gen bumped on non-RP batch -> safely retire stale VSC BO.
+                        if let Some((_, old_tok, _, _)) = g.vsc_bo.take() {
+                            if g.vsc_commit_pins > 0
+                                || !g.submitted_fences.is_empty()
+                                || g.backend.free_bo(old_tok).is_err()
+                            {
+                                g.queue_vsc_bo_free(old_tok);
+                            }
                         }
                     }
                 }
@@ -8052,6 +8127,9 @@ fn batch_commit_impl(
             if lrz_va != 0 {
                 g.lrz_commit_pins = g.lrz_commit_pins.saturating_add(1);
             }
+            if vsc_va != 0 {
+                g.vsc_commit_pins = g.vsc_commit_pins.saturating_add(1);
+            }
             let wire_buf = g.checkout_wire_buf();
             (as_gen, prepared, wire_buf, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_trigger_path)
         };
@@ -8069,11 +8147,29 @@ fn batch_commit_impl(
                 }
             }
         }
+        struct VscCommitPin<'a> {
+            inner: &'a std::sync::Mutex<DeviceInner>,
+            active: bool,
+        }
+        impl Drop for VscCommitPin<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.vsc_commit_pins = g.vsc_commit_pins.saturating_sub(1);
+                        g.drain_pending_vsc_bo_frees();
+                    }
+                }
+            }
+        }
         // Declared BEFORE Phase 3's lock guard `g` so `g` drops (unlocking Mutex after inserting
-        // the fence into `submitted_fences`) strictly BEFORE `LrzCommitPin::drop` decrements pins!
+        // the fence into `submitted_fences`) strictly BEFORE commit-pin drops decrement pins!
         let _lrz_commit_pin = LrzCommitPin {
             inner: &d.inner,
             active: lrz_scratch_va != 0,
+        };
+        let _vsc_commit_pin = VscCommitPin {
+            inner: &d.inner,
+            active: vsc_bo_va != 0,
         };
         #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
         let _ = (
@@ -15149,6 +15245,97 @@ mod tests {
             g.drain_pending_lrz_bo_frees();
             assert!(g.pending_lrz_bo_frees.is_empty(), "old LRZ BO must free once pin drops");
             assert!(g.backend.bo_descriptor(old_lrz_tok).is_none());
+        }
+
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn test_vsc_bo_commit_pin_deferred_free_and_size_override() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(parse_vsc_bo_bytes(None), 8 * MIB);
+        assert_eq!(parse_vsc_bo_bytes(Some("")), 8 * MIB);
+        assert_eq!(parse_vsc_bo_bytes(Some("0")), 8 * MIB);
+        assert_eq!(parse_vsc_bo_bytes(Some("4")), 8 * MIB);
+        assert_eq!(parse_vsc_bo_bytes(Some("8")), 8 * MIB);
+        assert_eq!(parse_vsc_bo_bytes(Some("12")), 8 * MIB);
+        assert_eq!(parse_vsc_bo_bytes(Some("16")), 16 * MIB);
+        assert_eq!(parse_vsc_bo_bytes(Some("32")), 32 * MIB);
+        assert_eq!(parse_vsc_bo_bytes(Some("64")), 64 * MIB);
+        assert_eq!(parse_vsc_bo_bytes(Some("128")), 64 * MIB);
+        assert_eq!(parse_vsc_bo_bytes(Some("invalid")), 8 * MIB);
+
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+
+        let mut info = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut info),
+            NM_V2_OK
+        );
+        let tok = NmResourceToken {
+            id: info.token_id,
+            generation: info.token_generation,
+            kind: info.token_kind,
+            flags: info.token_flags,
+        };
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.vsc_bo = Some((1, tok, info.gpu_va, 8 * 1024 * 1024));
+            g.vsc_commit_pins = 1;
+        }
+
+        // 1. Pinned vsc_bo MUST NOT be freed by purge_pools while a Phase-2 commit holds a pin.
+        assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert!(g.vsc_bo.is_some(), "pinned VSC BO must survive purge_pools");
+            assert!(g.backend.bo_descriptor(tok).is_some());
+        }
+
+        // 2. Simulate as_gen bump replacing vsc_bo while vsc_commit_pins == 1: old BO must stay
+        //    deferred & mapped until vsc_commit_pins drops to 0, and sweep reports retry_ms >= 100.
+        let mut info2 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut info2),
+            NM_V2_OK
+        );
+        let old_vsc_tok = NmResourceToken {
+            id: info2.token_id,
+            generation: info2.token_generation,
+            kind: info2.token_kind,
+            flags: info2.token_flags,
+        };
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.queue_vsc_bo_free(old_vsc_tok);
+            g.retry_pending_bo_frees();
+            g.drain_pending_vsc_bo_frees();
+            assert_eq!(g.pending_vsc_bo_frees.len(), 1);
+            assert!(g.backend.bo_descriptor(old_vsc_tok).is_some());
+        }
+        let mut retry_ms = 0u64;
+        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut retry_ms), NM_V2_OK);
+        assert!(retry_ms >= 100, "pending_vsc_bo_frees must request sweep retry while pinned");
+
+        // 3. Releasing pin drains pending_vsc_bo_frees and lets purge_pools release g.vsc_bo.
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.vsc_commit_pins = 0;
+            g.drain_pending_vsc_bo_frees();
+            assert!(g.pending_vsc_bo_frees.is_empty());
+            assert!(g.backend.bo_descriptor(old_vsc_tok).is_none());
+        }
+        assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert!(g.vsc_bo.is_none(), "unpinned VSC BO must release on purge_pools");
         }
 
         nm_v2_device_destroy(dev);

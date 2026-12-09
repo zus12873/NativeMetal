@@ -178,6 +178,8 @@ typedef struct NmPm4PassEmitStats {
 void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
 uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void);
 void nm_pm4_a740_reset_pass_emit_stats(void);
+/* Host-test override for opt-in NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC (-1=env, 0=off, 1=on). */
+void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state);
 
 /* Optional per-pass hardware CP_ALWAYS_ON_COUNTER profiler (zero overhead when unarmed). */
 typedef struct NmPm4PassProfileEntry {

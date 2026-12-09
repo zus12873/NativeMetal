@@ -2091,9 +2091,25 @@ static bool gmem_resolve_rects(const NmRenderPassBeginPayload &rp,
     return true;
 }
 
-bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan, NmA740VscPlan &out_vsc) {
+bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan,
+                         NmA740VscPlan &out_vsc,
+                         uint32_t vsc_bo_bytes) {
     out_vsc = {};
-    if (plan.tile_count_x == 0u || plan.tile_count_y == 0u || plan.total_tiles < 2u) {
+    if (plan.tile_count_x == 0u || plan.tile_count_y == 0u || plan.total_tiles < 2u ||
+        vsc_bo_bytes < NM_A740_VSC_MIN_BO_BYTES) {
+        return false;
+    }
+    // Scale per-pipe VSC stream pitches proportionally when NATIVE_METAL_VSC_BO_MB > 8 MiB
+    // (default 8 MiB or NM_A740_VSC_MIN_BO_BYTES gives scale=1 -> bit-exact 128 KiB / 64 KiB layout).
+    uint32_t scale = vsc_bo_bytes / (8u * 1024u * 1024u);
+    if (scale < 1u) scale = 1u;
+    if (scale > 8u) scale = 8u;
+    const uint32_t prim_pitch = NM_A740_VSC_PRIM_STRM_PITCH * scale;
+    const uint32_t draw_pitch = NM_A740_VSC_DRAW_STRM_PITCH * scale;
+    const uint32_t prim_offset = 0u;
+    const uint32_t draw_offset = NM_A740_VSC_MAX_PIPES * prim_pitch;
+    const uint32_t size_offset = draw_offset + NM_A740_VSC_MAX_PIPES * draw_pitch;
+    if (size_offset + 0x2000u > vsc_bo_bytes) {
         return false;
     }
     uint32_t pipe_w = 1u;
@@ -2138,6 +2154,11 @@ bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan, NmA740VscPlan &out_vsc)
     out_vsc.pipe_count_x = pipe_cnt_x;
     out_vsc.pipe_count_y = pipe_cnt_y;
     out_vsc.used_pipes = used_pipes;
+    out_vsc.prim_strm_pitch = prim_pitch;
+    out_vsc.draw_strm_pitch = draw_pitch;
+    out_vsc.prim_offset = prim_offset;
+    out_vsc.draw_offset = draw_offset;
+    out_vsc.size_offset = size_offset;
     return true;
 }
 
@@ -2149,9 +2170,17 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     if (vsc_bo_va == 0ULL || vsc.used_pipes == 0u || rp.render_width == 0u || rp.render_height == 0u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    const uint64_t prim_base = vsc_bo_va + NM_A740_VSC_PRIM_OFFSET;
-    const uint64_t draw_base = vsc_bo_va + NM_A740_VSC_DRAW_OFFSET;
-    const uint64_t size_base = vsc_bo_va + NM_A740_VSC_SIZE_OFFSET;
+    const uint32_t prim_pitch = vsc.prim_strm_pitch ? vsc.prim_strm_pitch : NM_A740_VSC_PRIM_STRM_PITCH;
+    const uint32_t draw_pitch = vsc.draw_strm_pitch ? vsc.draw_strm_pitch : NM_A740_VSC_DRAW_STRM_PITCH;
+    const uint32_t prim_off = vsc.prim_strm_pitch ? vsc.prim_offset : NM_A740_VSC_PRIM_OFFSET;
+    const uint32_t draw_off = vsc.draw_strm_pitch ? vsc.draw_offset : NM_A740_VSC_DRAW_OFFSET;
+    const uint32_t size_off = vsc.size_offset ? vsc.size_offset : NM_A740_VSC_SIZE_OFFSET;
+    if (prim_pitch <= NM_A740_VSC_PAD_BYTES || draw_pitch <= NM_A740_VSC_PAD_BYTES) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint64_t prim_base = vsc_bo_va + prim_off;
+    const uint64_t draw_base = vsc_bo_va + draw_off;
+    const uint64_t size_base = vsc_bo_va + size_off;
 
     // 1. Program A7XX VSC pseudo-registers (Mesa tu_cmd_buffer.cc:295-303).
     const uint32_t pseudo_pkt[9] = {
@@ -2231,13 +2260,13 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_pkt4(REG_A6XX_VSC_PIPE_CONFIG_REG(0), vsc.pipe_config, NM_A740_VSC_MAX_PIPES);
     if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_PRIM_STRIDE(.dword = NM_A740_VSC_PRIM_STRM_PITCH));
+    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_PRIM_STRIDE(.dword = prim_pitch));
     if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_PRIM_LENGTH(.dword = NM_A740_VSC_PRIM_STRM_PITCH - NM_A740_VSC_PAD_BYTES));
+    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_PRIM_LENGTH(.dword = prim_pitch - NM_A740_VSC_PAD_BYTES));
     if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_DRAW_STRIDE(.dword = NM_A740_VSC_DRAW_STRM_PITCH));
+    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_DRAW_STRIDE(.dword = draw_pitch));
     if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_DRAW_LENGTH(.dword = NM_A740_VSC_DRAW_STRM_PITCH - NM_A740_VSC_PAD_BYTES));
+    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_DRAW_LENGTH(.dword = draw_pitch - NM_A740_VSC_PAD_BYTES));
     if (st != NM_EMIT_OK) return st;
     // REG_A7XX_VSC_UNKNOWN_0D08 (0x0d08): Mesa tu_cmd_buffer.cc:2835 clears to 0 on A7XX.
     const uint32_t vsc_0d08_zero = 0u;
@@ -2617,7 +2646,10 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
         st = writer.emit_pkt7(CP_SET_MODE, &mode0_vsc, 1);
         if (st != NM_EMIT_OK) return st;
 
+        const uint32_t draw_pitch = vsc->draw_strm_pitch ? vsc->draw_strm_pitch : NM_A740_VSC_DRAW_STRM_PITCH;
+        const uint32_t prim_pitch = vsc->prim_strm_pitch ? vsc->prim_strm_pitch : NM_A740_VSC_PRIM_STRM_PITCH;
         // Adreno 750 (a7xx_gen3, has_abs_bin_mask=true) uses 5-dword CP_SET_BIN_DATA5_OFFSET with ABS_MASK.
+        // Adreno 740 (a7xx_gen2, has_abs_bin_mask=false) uses 4-dword CP_SET_BIN_DATA5_OFFSET (Mesa tu_cmd_buffer.cc:1664).
         if (writer.is_a750()) {
             const uint32_t bin_pkt[5] = {
                 vsc->pipe_sizes[pipe] |
@@ -2625,9 +2657,9 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                     CP_SET_BIN_DATA5_0_VSC_MASK(1u) |
                     CP_SET_BIN_DATA5_0_ABS_MASK(ABS_MASK),
                 slot_mask,
-                pipe * NM_A740_VSC_DRAW_STRM_PITCH,
+                pipe * draw_pitch,
                 pipe * 4u,
-                pipe * NM_A740_VSC_PRIM_STRM_PITCH,
+                pipe * prim_pitch,
             };
             st = writer.emit_pkt7(CP_SET_BIN_DATA5_OFFSET, bin_pkt, 5);
         } else {
@@ -2635,9 +2667,9 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                 vsc->pipe_sizes[pipe] |
                     CP_SET_BIN_DATA5_0_VSC_N(slot) |
                     CP_SET_BIN_DATA5_0_VSC_MASK(1u),
-                pipe * NM_A740_VSC_DRAW_STRM_PITCH,
+                pipe * draw_pitch,
                 pipe * 4u,
-                pipe * NM_A740_VSC_PRIM_STRM_PITCH,
+                pipe * prim_pitch,
             };
             st = writer.emit_pkt7(CP_SET_BIN_DATA5_OFFSET, bin_pkt, 4);
         }
