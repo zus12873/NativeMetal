@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
 use backend_xnu_adreno::IbSubmitSegment;
@@ -502,17 +502,11 @@ struct DeviceInner {
     pending_lrz_invalidations: Vec<(u64, u64)>,
     /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
     last_error: String,
-    /// Frozen plans kept for the next `nm_v2_batch_create`, so recording a command buffer
-    /// reuses a warm op list and arenas instead of growing new ones.
-    plan_pool: Vec<CommandPlan>,
+    /// Shared leaf-locked batch buffer pools (same `Arc` as `NmV2Device::batch_pools`; lock order
+    /// strictly `inner -> batch_pools`, NEVER reversed).
+    batch_pools: Arc<Mutex<BatchPools>>,
     /// R14-1A: Reusable scratch state for Phase 1 `prepare_inprocess_in_place_with_scratch`.
     prepare_scratch: metal_plan::PrepareScratch,
-    /// R14-1A: Pooled wire `Vec<u8>` buffers (capped <= 2 MiB, <= 4 entries) for Phase 2 serialize.
-    wire_buf_pool: Vec<Vec<u8>>,
-    /// R14-1A: Pooled Phase 1/2 `PreparedVecs` (capped <= 4 entries) eliminating per-commit Vec allocs.
-    prepared_vecs_pool: Vec<metal_plan::PreparedVecs>,
-    /// R15-3: Recycled `ResourceLeaseSet`s from retired batches (capped <= 8 entries, cap <= 1024).
-    lease_set_pool: Vec<metal_plan::ResourceLeaseSet>,
     /// R15-3 / R16-4: Reusable Phase 3 submit scratch buffers (eliminates per-commit Vec/HashMap allocs).
     clean_roots_scratch: Vec<(NmResourceToken, Option<(u32, u64)>)>,
     scoped_imports_scratch: Vec<ScopedImportAccess>,
@@ -525,18 +519,36 @@ struct DeviceInner {
     last_frozen_as_gen: u64,
 }
 
-/// Plans kept by `DeviceInner::plan_pool` (one per command buffer that can be encoding at once).
+/// Plans kept by `BatchPools::plan_pool` (one per command buffer that can be encoding at once).
 const MAX_POOLED_PLANS: usize = 8;
 const MAX_POOLED_WIRE_BUFS: usize = 4;
 const MAX_POOLED_WIRE_BUF_CAP: usize = 2 * 1024 * 1024;
+/// High-water bound for non-blocking `pending_destroys` queue before a synchronous drain.
+const PENDING_DESTROYS_HIGH_WATER: usize = 256;
 const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
     | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
     | native_metal_schema::batch_flags::ALLOW_UBWC;
 
-impl DeviceInner {
+/// Dedicated leaf-locked command-batch pools decoupled from `DeviceInner` so `nm_v2_batch_create`
+/// never contends with `d.inner` (submit / alloc / destroy), and `plan.reset_for_reuse()` runs
+/// completely outside `d.inner`. Lock order: strictly `inner -> batch_pools` (never reversed).
+#[derive(Default)]
+struct BatchPools {
+    plan_pool: Vec<CommandPlan>,
+    wire_buf_pool: Vec<Vec<u8>>,
+    prepared_vecs_pool: Vec<metal_plan::PreparedVecs>,
+    lease_set_pool: Vec<metal_plan::ResourceLeaseSet>,
+}
+
+impl NmV2Device {
     /// A plan for a new command buffer: a pooled one when available, else a fresh one.
-    fn checkout_plan(&mut self, batch_id: u64) -> CommandPlan {
-        let mut plan = match self.plan_pool.pop() {
+    /// Acquires ONLY the leaf `batch_pools` mutex — zero `d.inner` contention!
+    fn checkout_plan(&self, batch_id: u64) -> CommandPlan {
+        let (pooled_plan, pooled_leases) = match self.batch_pools.lock() {
+            Ok(mut bp) => (bp.plan_pool.pop(), bp.lease_set_pool.pop()),
+            Err(_) => (None, None),
+        };
+        let mut plan = match pooled_plan {
             Some(mut p) => {
                 p.reset_for_reuse(batch_id, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
                 p
@@ -550,45 +562,65 @@ impl DeviceInner {
             DESKTOP_MAX_BO_REFS_PER_IB,
             DESKTOP_MAX_RELOCS_PER_IB,
         );
-        if let Some(leases) = self.lease_set_pool.pop() {
+        if let Some(leases) = pooled_leases {
             plan.set_explicit_leases(leases);
         } else {
             plan.reserve_explicit_leases(512, 64);
         }
-        plan.set_chip_id(self.backend.device_info().chip_id);
+        plan.set_chip_id(self.chip_id);
         plan
     }
 
-    /// Returns a frozen (or abandoned) plan to the pool.
-    fn checkin_plan(&mut self, mut plan: CommandPlan) {
-        if self.plan_pool.len() < MAX_POOLED_PLANS {
-            plan.reset_for_reuse(0, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
-            self.plan_pool.push(plan);
+    /// Returns a frozen (or abandoned) plan to the pool (reset runs outside `d.inner`).
+    fn checkin_plan(&self, mut plan: CommandPlan) {
+        let should_keep = match self.batch_pools.lock() {
+            Ok(bp) => bp.plan_pool.len() < MAX_POOLED_PLANS,
+            Err(_) => false,
+        };
+        if !should_keep {
+            return;
+        }
+        plan.reset_for_reuse(0, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
+        if let Ok(mut bp) = self.batch_pools.lock() {
+            if bp.plan_pool.len() < MAX_POOLED_PLANS {
+                bp.plan_pool.push(plan);
+            }
         }
     }
 
-    fn checkout_wire_buf(&mut self) -> Vec<u8> {
-        self.wire_buf_pool.pop().unwrap_or_default()
+    fn checkout_wire_buf(&self) -> Vec<u8> {
+        match self.batch_pools.lock() {
+            Ok(mut bp) => bp.wire_buf_pool.pop().unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
     }
 
-    fn checkin_wire_buf(&mut self, mut buf: Vec<u8>) {
-        if self.wire_buf_pool.len() < MAX_POOLED_WIRE_BUFS
-            && buf.capacity() > 0
-            && buf.capacity() <= MAX_POOLED_WIRE_BUF_CAP
-        {
+    fn checkin_wire_buf(&self, mut buf: Vec<u8>) {
+        if buf.capacity() > 0 && buf.capacity() <= MAX_POOLED_WIRE_BUF_CAP {
             buf.clear();
-            self.wire_buf_pool.push(buf);
+            if let Ok(mut bp) = self.batch_pools.lock() {
+                if bp.wire_buf_pool.len() < MAX_POOLED_WIRE_BUFS {
+                    bp.wire_buf_pool.push(buf);
+                }
+            }
         }
     }
 
-    fn checkout_prepared_vecs(&mut self) -> metal_plan::PreparedVecs {
-        self.prepared_vecs_pool.pop().unwrap_or_default()
+    fn checkout_prepared_vecs(&self) -> metal_plan::PreparedVecs {
+        match self.batch_pools.lock() {
+            Ok(mut bp) => bp.prepared_vecs_pool.pop().unwrap_or_default(),
+            Err(_) => metal_plan::PreparedVecs::default(),
+        }
     }
 
-    fn checkin_prepared_vecs(&mut self, mut vecs: metal_plan::PreparedVecs) {
-        if self.prepared_vecs_pool.len() < MAX_POOLED_WIRE_BUFS && vecs.fits_pool_budget() {
+    fn checkin_prepared_vecs(&self, mut vecs: metal_plan::PreparedVecs) {
+        if vecs.fits_pool_budget() {
             vecs.clear_for_pool();
-            self.prepared_vecs_pool.push(vecs);
+            if let Ok(mut bp) = self.batch_pools.lock() {
+                if bp.prepared_vecs_pool.len() < MAX_POOLED_WIRE_BUFS {
+                    bp.prepared_vecs_pool.push(vecs);
+                }
+            }
         }
     }
 }
@@ -821,15 +853,25 @@ impl DeviceInner {
             );
         }
         let mut all_retired = Vec::new();
+        let mut recycled_leases = Vec::new();
         for (_, f) in max_per_gen {
             let _ = self.backend.retire(f);
             let mut retired = self.lifecycle.on_gpu_completion_recycling(
                 &mut self.registry,
                 f,
-                &mut self.lease_set_pool,
+                &mut recycled_leases,
                 MAX_POOLED_PLANS,
             );
             all_retired.append(&mut retired);
+        }
+        if !recycled_leases.is_empty() {
+            if let Ok(mut bp) = self.batch_pools.lock() {
+                for leases in recycled_leases {
+                    if bp.lease_set_pool.len() < MAX_POOLED_PLANS {
+                        bp.lease_set_pool.push(leases);
+                    }
+                }
+            }
         }
         self.last_completed_fence = self.last_completed_fence.max(fence_value);
         self.finish_retired_tokens(all_retired);
@@ -880,6 +922,13 @@ pub struct NmV2Device {
     /// Leaf lock (always acquired AFTER `inner` if nested, never before) for lock-free-to-`inner`
     /// `nm_v2_resource_mark_cpu_written[_range]` queuing, drained at commit / CPU-read / destroy.
     pending_cpu_writes: Mutex<Vec<(NmResourceToken, Option<(u64, u64)>)>>,
+    /// Leaf lock (always acquired AFTER `inner` if nested, never before) for non-blocking
+    /// fire-and-forget `nm_v2_resource_destroy` queuing when `inner` is contended.
+    pending_destroys: Mutex<Vec<NmResourceToken>>,
+    pending_destroys_nonempty: AtomicBool,
+    /// Shared leaf-locked batch pools (`plan_pool`, `wire_buf_pool`, `prepared_vecs_pool`,
+    /// `lease_set_pool`), decoupled from `inner`.
+    batch_pools: Arc<Mutex<BatchPools>>,
     /// Cross-pass persistent Hardware LRZ slot tracker (acquired ONLY unlocked in Phase 2).
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     lrz_tracker: Mutex<NmPm4LrzTracker>,
@@ -887,6 +936,27 @@ pub struct NmV2Device {
 }
 
 impl NmV2Device {
+    fn drain_pending_destroys(&self, g: &mut DeviceInner) {
+        if !self.pending_destroys_nonempty.load(Ordering::Acquire) {
+            return;
+        }
+        let toks = {
+            let Ok(mut pd) = self.pending_destroys.lock() else {
+                return;
+            };
+            self.pending_destroys_nonempty
+                .store(false, Ordering::Release);
+            if pd.is_empty() {
+                return;
+            }
+            core::mem::take(&mut *pd)
+        };
+        self.drain_pending_cpu_writes(g);
+        g.poll_status_page_retire();
+        for tok in toks {
+            let _ = resource_destroy_locked(self, g, tok, false, false);
+        }
+    }
     fn drain_pending_cpu_writes(&self, g: &mut DeviceInner) {
         let toks = {
             let Ok(mut pw) = self.pending_cpu_writes.lock() else {
@@ -1004,6 +1074,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     let status_page_ptr = backend.status_page_raw_ptr();
     let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
+    let batch_pools = Arc::new(Mutex::new(BatchPools::default()));
     let dev = Box::new(NmV2Device {
         device_id,
         chip_id,
@@ -1016,6 +1087,9 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         status_page_ptr,
         pending_cpu_writes: Mutex::new(Vec::with_capacity(64)),
+        pending_destroys: Mutex::new(Vec::with_capacity(64)),
+        pending_destroys_nonempty: AtomicBool::new(false),
+        batch_pools: Arc::clone(&batch_pools),
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
         inner: Mutex::new(DeviceInner {
@@ -1066,11 +1140,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             prof_multi_report: String::new(),
             pending_lrz_invalidations: Vec::new(),
             last_error: String::new(),
-            plan_pool: Vec::new(),
+            batch_pools,
             prepare_scratch: metal_plan::PrepareScratch::default(),
-            wire_buf_pool: Vec::new(),
-            prepared_vecs_pool: Vec::new(),
-            lease_set_pool: Vec::new(),
             clean_roots_scratch: Vec::with_capacity(32),
             scoped_imports_scratch: Vec::with_capacity(64),
             scoped_idx_scratch: metal_plan::FxHashMap::default(),
@@ -1134,6 +1205,13 @@ pub extern "C" fn nm_v2_device_create(
 pub extern "C" fn nm_v2_device_destroy(dev: *mut NmV2Device) {
     let _ = guard_ffi(|| {
         if !dev.is_null() {
+            {
+                let d = unsafe { &*dev };
+                if let Ok(mut g) = d.inner.lock() {
+                    d.drain_pending_destroys(&mut g);
+                    d.drain_pending_cpu_writes(&mut g);
+                }
+            }
             unsafe {
                 drop(Box::from_raw(dev));
             }
@@ -1218,9 +1296,10 @@ pub extern "C" fn nm_v2_device_memory_stats(
             return NM_V2_ERR_INVALID_ARG;
         }
         let d = unsafe { &*dev };
-        let Ok(g) = d.inner.lock() else {
+        let Ok(mut g) = d.inner.lock() else {
             return NM_V2_ERR_FAULT;
         };
+        d.drain_pending_destroys(&mut g);
         let acc = g.registry.accounting();
         unsafe {
             *out_stats = NmV2MemoryStats {
@@ -1247,9 +1326,10 @@ pub extern "C" fn nm_v2_device_get_telemetry(
             return NM_V2_ERR_INVALID_ARG;
         }
         let d = unsafe { &*dev };
-        let Ok(g) = d.inner.lock() else {
+        let Ok(mut g) = d.inner.lock() else {
             return NM_V2_ERR_FAULT;
         };
+        d.drain_pending_destroys(&mut g);
         let acc = g.registry.accounting();
         let t = g.telemetry;
         unsafe {
@@ -1356,6 +1436,7 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
         let Ok(mut g) = d.inner.lock() else {
             return NM_V2_ERR_FAULT;
         };
+        d.drain_pending_destroys(&mut g);
         g.poll_status_page_retire();
         g.backend.purge_ib_pool();
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
@@ -1382,7 +1463,9 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
                 }
             }
         }
-        g.plan_pool = Vec::new();
+        if let Ok(mut bp) = d.batch_pools.lock() {
+            bp.plan_pool = Vec::new();
+        }
         NM_V2_OK
     })
 }
@@ -1421,6 +1504,7 @@ pub extern "C" fn nm_v2_device_sweep_idle_pools(
                 Err(std::sync::TryLockError::Poisoned(_)) => return NM_V2_ERR_FAULT,
             }
         };
+        d.drain_pending_destroys(&mut g);
         g.poll_status_page_retire();
         g.drain_retired_fence_bo_frees(false);
         let ttl = if max_idle_ms == 0 {
@@ -1666,8 +1750,9 @@ fn resource_alloc_impl(
                     );
                     return NM_V2_ERR_BACKEND;
                 }
-                // 0-trap reclaim: retire GPU-completed fences, free PendingDestroy BOs, purge IB
-                // pool, and retry quarantined frees before giving up or blocking on in-flight work.
+                // 0-trap reclaim: drain deferred destroys, retire GPU-completed fences, free PendingDestroy
+                // BOs, purge IB pool, and retry quarantined frees before giving up or blocking.
+                d.drain_pending_destroys(&mut g);
                 g.poll_status_page_retire();
                 g.backend.purge_ib_pool();
                 g.backend.retry_quarantined_raw_bos();
@@ -1780,6 +1865,7 @@ fn resource_alloc_impl(
     let reg_res = match g.registry.register_resource(desc, None, None) {
         Ok(tok) => Ok(tok),
         Err(metal_plan::ResourceError::QuotaExceeded(_)) => {
+            d.drain_pending_destroys(&mut g);
             g.poll_status_page_retire();
             g.retry_pending_bo_frees();
             g.registry.register_resource(desc, None, None)
@@ -2565,29 +2651,22 @@ pub extern "C" fn nm_v2_resource_set_sample_count(
     })
 }
 
-fn resource_destroy_impl(
-    dev: *mut NmV2Device,
-    token_id: u64,
-    token_generation: u32,
-    token_kind: u16,
-    token_flags: u16,
+fn resource_destroy_locked(
+    d: &NmV2Device,
+    g: &mut DeviceInner,
+    tok: NmResourceToken,
     track_ex_status: bool,
+    poll_retire: bool,
 ) -> (i32, u32) {
-    if dev.is_null() || token_id == 0 {
-        return (NM_V2_ERR_INVALID_ARG, NM_V2_DESTROY_FAILED);
-    }
-    let d = unsafe { &*dev };
-    let Ok(mut g) = d.inner.lock() else {
-        return (NM_V2_ERR_FAULT, NM_V2_DESTROY_FAILED);
-    };
-    d.drain_pending_cpu_writes(&mut g);
-    let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+    let token_id = tok.id;
     let key = ex_root_key(tok);
     let is_view = g.is_view_token(token_id);
 
     // Proactively retire GPU-completed fences via 0-trap status page so destroyed BOs are
     // unwired/freed immediately rather than accumulating as PendingDestroy zombies.
-    g.poll_status_page_retire();
+    if poll_retire {
+        g.poll_status_page_retire();
+    }
 
     // 1. If a previous kernel BO_FREE failed for this exact token, retry `free_bo()` directly.
     if let Some(pos) = g.pending_bo_free_retries.iter().position(|t| *t == tok) {
@@ -2620,6 +2699,7 @@ fn resource_destroy_impl(
         return (NM_V2_OK, NM_V2_DESTROY_FREED);
     }
 
+    let _ = d;
     match g.registry.request_destroy(tok) {
         Ok(true) => {
             // Zero active GPU leases -> immediately safe to retire!
@@ -2637,7 +2717,9 @@ fn resource_destroy_impl(
                 (NM_V2_OK, NM_V2_DESTROY_FREED)
             } else {
                 if !track_ex_status {
-                    g.poll_status_page_retire();
+                    if poll_retire {
+                        g.poll_status_page_retire();
+                    }
                     let retire_fence = g.last_submitted_fence;
                     if retire_fence > g.last_completed_fence {
                         g.pending_fence_bo_frees.push_back((retire_fence, tok));
@@ -2661,8 +2743,8 @@ fn resource_destroy_impl(
                     }
                     g.tiled_sample_counts.remove(&token_id);
                     g.root_cpu_write_gen.remove(&token_id);
-            g.root_cleaned_cpu_gen.remove(&token_id);
-            g.root_dirty_byte_range.remove(&token_id);
+                    g.root_cleaned_cpu_gen.remove(&token_id);
+                    g.root_dirty_byte_range.remove(&token_id);
                     g.cache.remove(tok);
                     (NM_V2_OK, NM_V2_DESTROY_FREED)
                 }
@@ -2688,8 +2770,8 @@ fn resource_destroy_impl(
                     }
                     g.tiled_sample_counts.remove(&token_id);
                     g.root_cpu_write_gen.remove(&token_id);
-            g.root_cleaned_cpu_gen.remove(&token_id);
-            g.root_dirty_byte_range.remove(&token_id);
+                    g.root_cleaned_cpu_gen.remove(&token_id);
+                    g.root_dirty_byte_range.remove(&token_id);
                     g.cache.remove(tok);
                     return (NM_V2_OK, NM_V2_DESTROY_FREED);
                 }
@@ -2704,6 +2786,27 @@ fn resource_destroy_impl(
     }
 }
 
+fn resource_destroy_impl(
+    dev: *mut NmV2Device,
+    token_id: u64,
+    token_generation: u32,
+    token_kind: u16,
+    token_flags: u16,
+    track_ex_status: bool,
+) -> (i32, u32) {
+    if dev.is_null() || token_id == 0 {
+        return (NM_V2_ERR_INVALID_ARG, NM_V2_DESTROY_FAILED);
+    }
+    let d = unsafe { &*dev };
+    let Ok(mut g) = d.inner.lock() else {
+        return (NM_V2_ERR_FAULT, NM_V2_DESTROY_FAILED);
+    };
+    d.drain_pending_destroys(&mut g);
+    d.drain_pending_cpu_writes(&mut g);
+    let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+    resource_destroy_locked(d, &mut g, tok, track_ex_status, true)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_resource_destroy(
     dev: *mut NmV2Device,
@@ -2713,15 +2816,40 @@ pub extern "C" fn nm_v2_resource_destroy(
     token_flags: u16,
 ) -> i32 {
     guard_ffi(|| {
-        let (rc, _) = resource_destroy_impl(
-            dev,
-            token_id,
-            token_generation,
-            token_kind,
-            token_flags,
-            false,
-        );
-        rc
+        if dev.is_null() || token_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+        // Fast path: execute synchronously when `d.inner` is uncontended (preserving exact return
+        // codes for single-threaded callers & tests). When contended (e.g. completion/worker
+        // threads racing with submit Phase 1/3), enqueue into the leaf `pending_destroys` queue
+        // without blocking or waking `d.inner`, drained in one batch at the next commit/sweep.
+        match d.inner.try_lock() {
+            Ok(mut g) => {
+                d.drain_pending_destroys(&mut g);
+                d.drain_pending_cpu_writes(&mut g);
+                let (rc, _) = resource_destroy_locked(d, &mut g, tok, false, true);
+                rc
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let need_drain = {
+                    let Ok(mut pd) = d.pending_destroys.lock() else {
+                        return NM_V2_ERR_FAULT;
+                    };
+                    pd.push(tok);
+                    d.pending_destroys_nonempty.store(true, Ordering::Release);
+                    pd.len() >= PENDING_DESTROYS_HIGH_WATER
+                };
+                if need_drain {
+                    if let Ok(mut g) = d.inner.lock() {
+                        d.drain_pending_destroys(&mut g);
+                    }
+                }
+                NM_V2_OK
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => NM_V2_ERR_FAULT,
+        }
     })
 }
 
@@ -2785,6 +2913,7 @@ pub extern "C" fn nm_v2_resource_try_retire_for_reuse(
         let Ok(mut g) = d.inner.lock() else {
             return NM_V2_ERR_FAULT;
         };
+        d.drain_pending_destroys(&mut g);
         g.poll_status_page_retire();
         if g.is_view_token(token_id) {
             return NM_V2_OK;
@@ -2838,6 +2967,7 @@ pub extern "C" fn nm_v2_resources_try_retire_for_reuse_batch(
         let Ok(mut g) = d.inner.lock() else {
             return NM_V2_ERR_FAULT;
         };
+        d.drain_pending_destroys(&mut g);
         g.poll_status_page_retire();
         let cur_gen = g.backend.address_space_generation();
         let n = count as usize;
@@ -3250,12 +3380,8 @@ pub extern "C" fn nm_v2_batch_create(
         }
         let d = unsafe { &*dev };
         let bid = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
-        let plan = {
-            let Ok(mut g) = d.inner.lock() else {
-                return NM_V2_ERR_FAULT;
-            };
-            g.checkout_plan(bid)
-        };
+        // Zero `d.inner` lock contention: check out pooled plan/leases from the leaf `batch_pools`.
+        let plan = d.checkout_plan(bid);
         let batch = Box::new(NmV2CommandBatch {
             owner_device_id: d.device_id,
             plan: Mutex::new(plan),
@@ -7951,7 +8077,7 @@ fn batch_commit_impl(
             return NM_V2_ERR_INVALID_ARG;
         }
         let next_id = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
-        let mut replacement = CommandPlan::new(
+        let mut replacement = CommandPlan::new_empty_shell(
             next_id,
             BackendKind::XnuAdreno,
             0,
@@ -7972,18 +8098,25 @@ fn batch_commit_impl(
             core::mem::replace(&mut *p, replacement)
         };
 
-        // Phase 1 (locked): drain queued CPU writes, resolve registry/hazards/cache ownership
-        // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
-        // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
+        // Checkout pooled buffers from leaf `batch_pools` OUTSIDE `d.inner` to minimize lock hold.
+        let prepared_vecs = d.checkout_prepared_vecs();
+        let wire_buf = d.checkout_wire_buf();
+
+        // Phase 1 (locked): drain queued CPU writes / deferred destroys, resolve registry/hazards/
+        // cache ownership (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!),
+        // drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
         let oq_scratch = taken_plan.oq_scratch();
-        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_trigger_path) = {
+        let phase1_res = {
             let Ok(mut g) = d.inner.lock() else {
+                d.checkin_plan(taken_plan);
+                d.checkin_wire_buf(wire_buf);
+                d.checkin_prepared_vecs(prepared_vecs);
                 return NM_V2_ERR_FAULT;
             };
+            d.drain_pending_destroys(&mut g);
             d.drain_pending_cpu_writes(&mut g);
             g.last_error.clear();
             let as_gen = g.backend.address_space_generation();
-            let prepared_vecs = g.checkout_prepared_vecs();
             let prepared_res = {
                 let DeviceInner {
                     ref registry,
@@ -8008,29 +8141,29 @@ fn batch_commit_impl(
                 prepare_scratch.managed_root_ids.clear();
                 res
             };
-            // The prepared batch owns everything it needs; keep the plan's buffers for the next batch.
-            g.checkin_plan(taken_plan);
             let prepared = match prepared_res {
-                Ok(p) => p,
+                Ok(p) => Ok(p),
                 Err(e) => {
                     g.last_error = match metal_plan::take_last_reject_detail() {
                         Some(detail) => format!("prepare_inprocess failed: {:?} ({})", e, detail),
                         None => format!("prepare_inprocess failed: {:?}", e),
                     };
-                    return NM_V2_ERR_PLAN;
+                    Err(NM_V2_ERR_PLAN)
                 }
             };
-
-            let mut lrz_va = 0u64;
-            let mut lrz_bytes = 0u32;
-            let mut lrz_reset = false;
-            let mut vsc_va = 0u64;
-            let mut vsc_bytes = 0u32;
-            let lrz_invals = if g.pending_lrz_invalidations.is_empty() {
-                Vec::new()
-            } else {
-                core::mem::take(&mut g.pending_lrz_invalidations)
-            };
+            match prepared {
+                Err(rc) => Err(rc),
+                Ok(prepared) => {
+                    let mut lrz_va = 0u64;
+                    let mut lrz_bytes = 0u32;
+                    let mut lrz_reset = false;
+                    let mut vsc_va = 0u64;
+                    let mut vsc_bytes = 0u32;
+                    let lrz_invals = if g.pending_lrz_invalidations.is_empty() {
+                        Vec::new()
+                    } else {
+                        core::mem::take(&mut g.pending_lrz_invalidations)
+                    };
             #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
             {
                 static LRZ_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -8314,19 +8447,37 @@ fn batch_commit_impl(
             if vsc_va != 0 {
                 g.vsc_commit_pins = g.vsc_commit_pins.saturating_add(1);
             }
-            let wire_buf = g.checkout_wire_buf();
-            (as_gen, prepared, wire_buf, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_trigger_path)
+            Ok((as_gen, prepared, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_trigger_path))
+                }
+            }
+        };
+        // Return the warm plan outside `d.inner` so `reset_for_reuse()` never stalls other threads.
+        d.checkin_plan(taken_plan);
+        let (as_gen, prepared, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_trigger_path) = match phase1_res {
+            Ok(v) => v,
+            Err(rc) => {
+                d.checkin_wire_buf(wire_buf);
+                return rc;
+            }
         };
         struct LrzCommitPin<'a> {
             inner: &'a std::sync::Mutex<DeviceInner>,
             active: bool,
         }
+        impl LrzCommitPin<'_> {
+            fn disarm_locked(&mut self, g: &mut DeviceInner) {
+                if self.active {
+                    self.active = false;
+                    g.lrz_commit_pins = g.lrz_commit_pins.saturating_sub(1);
+                    g.drain_pending_lrz_bo_frees();
+                }
+            }
+        }
         impl Drop for LrzCommitPin<'_> {
             fn drop(&mut self) {
                 if self.active {
                     if let Ok(mut g) = self.inner.lock() {
-                        g.lrz_commit_pins = g.lrz_commit_pins.saturating_sub(1);
-                        g.drain_pending_lrz_bo_frees();
+                        self.disarm_locked(&mut g);
                     }
                 }
             }
@@ -8335,23 +8486,32 @@ fn batch_commit_impl(
             inner: &'a std::sync::Mutex<DeviceInner>,
             active: bool,
         }
+        impl VscCommitPin<'_> {
+            fn disarm_locked(&mut self, g: &mut DeviceInner) {
+                if self.active {
+                    self.active = false;
+                    g.vsc_commit_pins = g.vsc_commit_pins.saturating_sub(1);
+                    g.drain_pending_vsc_bo_frees();
+                }
+            }
+        }
         impl Drop for VscCommitPin<'_> {
             fn drop(&mut self) {
                 if self.active {
                     if let Ok(mut g) = self.inner.lock() {
-                        g.vsc_commit_pins = g.vsc_commit_pins.saturating_sub(1);
-                        g.drain_pending_vsc_bo_frees();
+                        self.disarm_locked(&mut g);
                     }
                 }
             }
         }
-        // Declared BEFORE Phase 3's lock guard `g` so `g` drops (unlocking Mutex after inserting
-        // the fence into `submitted_fences`) strictly BEFORE commit-pin drops decrement pins!
-        let _lrz_commit_pin = LrzCommitPin {
+        // Disarmed inside Phase 3 under the already-held `d.inner` lock right after inserting the
+        // fence into `submitted_fences` (cutting `d.inner` lock/unlock pairs from 4 -> 2 per submit);
+        // `Drop` handles early-error unwinds before Phase 3 completes.
+        let mut lrz_commit_pin = LrzCommitPin {
             inner: &d.inner,
             active: lrz_scratch_va != 0,
         };
-        let _vsc_commit_pin = VscCommitPin {
+        let mut vsc_commit_pin = VscCommitPin {
             inner: &d.inner,
             active: vsc_bo_va != 0,
         };
@@ -8539,6 +8699,7 @@ fn batch_commit_impl(
         let Ok(mut g) = d.inner.lock() else {
             return NM_V2_ERR_FAULT;
         };
+        d.drain_pending_destroys(&mut g);
         d.drain_pending_cpu_writes(&mut g);
 
         // Mirror view cache transitions onto their owning root BO token and evaluate verified
@@ -9069,6 +9230,8 @@ fn batch_commit_impl(
         }
         g.submitted_fences.insert(fence.value, fence);
         g.last_submitted_fence = g.last_submitted_fence.max(fence.value);
+        lrz_commit_pin.disarm_locked(&mut g);
+        vsc_commit_pin.disarm_locked(&mut g);
         unsafe {
             *out_fence_value = fence.value;
         }
@@ -9096,16 +9259,16 @@ fn batch_commit_impl(
             .telemetry
             .cache_clean_bytes
             .saturating_add(frozen.telemetry.cache_clean_bytes);
-        g.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
-        g.checkin_prepared_vecs(recycled_vecs);
         g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
         g.telemetry.last_submit_ns = g.start_time.elapsed().as_nanos() as u64;
         let prof_submit_id = g.telemetry.submit_count;
+        drop(g);
+        d.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
+        d.checkin_prepared_vecs(recycled_vecs);
         let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path);
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         if let Some((entries, total_slots, b_start, b_end)) = prof_captured {
             if let Some(ptok) = prof_ts_tok {
-                drop(g);
                 let _ = nm_v2_wait_fence(dev, fence.value, 5_000_000_000);
                 if let Ok(mut g2) = d.inner.lock() {
                     let _ = g2.backend.make_cpu_visible(ptok);
@@ -14785,7 +14948,7 @@ mod tests {
         assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs), NM_V2_OK);
         assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vb), NM_V2_OK);
         assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::DescriptorPool as u16, 8192, 4096, 0, 8192, 1, 8192, 0, &mut pool), NM_V2_OK);
-        let pool_len = |dev: *mut NmV2Device| unsafe { &*dev }.inner.lock().unwrap().plan_pool.len();
+        let pool_len = |dev: *mut NmV2Device| unsafe { &*dev }.batch_pools.lock().unwrap().plan_pool.len();
 
         let encode = |batch: *mut NmV2CommandBatch| {
             let mut rp = NmV2RenderPassDesc::default();
@@ -15761,9 +15924,9 @@ mod tests {
         // Verify wire_buf_pool AND prepared_vecs_pool now hold 1 warm entry after commit A!
         {
             let d = unsafe { &*dev };
-            let g = d.inner.lock().unwrap();
-            assert_eq!(g.wire_buf_pool.len(), 1, "commit must return wire buffer to pool");
-            assert_eq!(g.prepared_vecs_pool.len(), 1, "commit must return prepared_vecs to pool");
+            let bp = d.batch_pools.lock().unwrap();
+            assert_eq!(bp.wire_buf_pool.len(), 1, "commit must return wire buffer to pool");
+            assert_eq!(bp.prepared_vecs_pool.len(), 1, "commit must return prepared_vecs to pool");
         }
 
         // Batch B: single `nm_v2_batch_draw_indexed_multi` call (plus bad-item rejection check)
@@ -15980,8 +16143,8 @@ mod tests {
         // Verify lease_set_pool recycled at least one ResourceLeaseSet across retirements.
         {
             let d = unsafe { &*dev };
-            let g = d.inner.lock().unwrap();
-            assert!(!g.lease_set_pool.is_empty(), "R15-3 lease_set_pool must recycle retired leases");
+            let bp = d.batch_pools.lock().unwrap();
+            assert!(!bp.lease_set_pool.is_empty(), "R15-3 lease_set_pool must recycle retired leases");
         }
 
         // MUST-FIX #2a: Injected Phase 2 failure (or mid-Phase 3 clean failure) MUST NOT mark
@@ -16003,12 +16166,12 @@ mod tests {
             let mut g = d.inner.lock().unwrap();
             d.drain_pending_cpu_writes(&mut g);
             let as_gen = g.backend.address_space_generation();
-            let mut aborted_plan = g.checkout_plan(999_001);
+            let mut aborted_plan = d.checkout_plan(999_001);
             aborted_plan.use_resource(
                 token_from_raw(res_view.token_id, res_view.token_generation, res_view.token_kind, res_view.token_flags),
                 metal_plan::ACCESS_READ,
             );
-            let vecs = g.checkout_prepared_vecs();
+            let vecs = d.checkout_prepared_vecs();
             let DeviceInner {
                 ref registry,
                 ref mut cache,
@@ -16053,12 +16216,12 @@ mod tests {
             let mut g = d.inner.lock().unwrap();
             d.drain_pending_cpu_writes(&mut g);
             let as_gen = g.backend.address_space_generation();
-            let mut cb1_plan = g.checkout_plan(999_002);
+            let mut cb1_plan = d.checkout_plan(999_002);
             cb1_plan.use_resource(
                 token_from_raw(res_view.token_id, res_view.token_generation, res_view.token_kind, res_view.token_flags),
                 metal_plan::ACCESS_READ,
             );
-            let vecs = g.checkout_prepared_vecs();
+            let vecs = d.checkout_prepared_vecs();
             let DeviceInner {
                 ref registry,
                 ref mut cache,
@@ -16838,6 +17001,174 @@ mod tests {
         );
         assert_eq!(
             nm_v2_resource_destroy(dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags),
+            NM_V2_OK
+        );
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn test_cd88bp_lock_split_batch_pools_pending_destroys_and_pin_disarm() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let dev_addr = dev as usize;
+
+        // 1. Allocate 8 buffers + 4 sub-views for non-blocking contended destroy verification.
+        let mut bufs = [NmV2ResourceInfo::default(); 8];
+        for b in &mut bufs {
+            assert_eq!(
+                nm_v2_resource_alloc(
+                    dev,
+                    ResourceKind::Buffer as u16,
+                    4096,
+                    4096,
+                    0,
+                    4096,
+                    1,
+                    4096,
+                    0,
+                    b,
+                ),
+                NM_V2_OK
+            );
+        }
+        let mut views = [NmV2ResourceInfo::default(); 4];
+        for (i, v) in views.iter_mut().enumerate() {
+            assert_eq!(
+                nm_v2_resource_create_view(
+                    dev,
+                    bufs[i].token_id,
+                    bufs[i].token_generation,
+                    bufs[i].token_kind,
+                    bufs[i].token_flags,
+                    ResourceKind::Buffer as u16,
+                    0,
+                    2048,
+                    0,
+                    2048,
+                    1,
+                    2048,
+                    v,
+                ),
+                NM_V2_OK
+            );
+        }
+        let mut stats_before = NmV2MemoryStats::default();
+        assert_eq!(nm_v2_device_memory_stats(dev, &mut stats_before), NM_V2_OK);
+        assert_eq!(stats_before.active_resources, 12);
+
+        // 2. Hold `d.inner` on the main thread while a worker thread runs `nm_v2_batch_create`
+        //    (must NOT touch `d.inner`!) AND `nm_v2_resource_destroy` on all 12 tokens (must NOT
+        //    block on `d.inner`, instead enqueuing into `pending_destroys`!).
+        let buf_toks: Vec<(u64, u32, u16, u16)> = bufs
+            .iter()
+            .map(|r| (r.token_id, r.token_generation, r.token_kind, r.token_flags))
+            .collect();
+        let view_toks: Vec<(u64, u32, u16, u16)> = views
+            .iter()
+            .map(|r| (r.token_id, r.token_generation, r.token_kind, r.token_flags))
+            .collect();
+        {
+            let d = unsafe { &*dev };
+            let _held = d.inner.lock().unwrap();
+            let handle = std::thread::spawn(move || {
+                let pdev = dev_addr as *mut NmV2Device;
+                let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
+                assert_eq!(nm_v2_batch_create(pdev, &mut b), NM_V2_OK);
+                assert!(!b.is_null());
+                nm_v2_batch_destroy(b);
+                for (id, tgen, kind, flags) in view_toks {
+                    assert_eq!(nm_v2_resource_destroy(pdev, id, tgen, kind, flags), NM_V2_OK);
+                }
+                for (id, tgen, kind, flags) in buf_toks {
+                    assert_eq!(nm_v2_resource_destroy(pdev, id, tgen, kind, flags), NM_V2_OK);
+                }
+            });
+            handle.join().expect("worker must complete while d.inner is held");
+            assert!(d.pending_destroys_nonempty.load(Ordering::Acquire));
+            assert_eq!(d.pending_destroys.lock().unwrap().len(), 12);
+        }
+
+        // 3. `nm_v2_device_memory_stats` drains `pending_destroys` atomically in one batch.
+        let mut stats_after = NmV2MemoryStats::default();
+        assert_eq!(nm_v2_device_memory_stats(dev, &mut stats_after), NM_V2_OK);
+        assert_eq!(stats_after.active_resources, 0);
+        {
+            let d = unsafe { &*dev };
+            assert!(!d.pending_destroys_nonempty.load(Ordering::Acquire));
+            assert!(d.pending_destroys.lock().unwrap().is_empty());
+        }
+
+        // 4. Commit a batch with a queued pending destroy, verify Phase 1/3 drains it,
+        //    `new_empty_shell` leaves zero heap capacity in `b.plan`, `lease_set_pool` recycles
+        //    into `d.batch_pools`, and commit pins return to 0!
+        let mut live_buf = NmV2ResourceInfo::default();
+        let mut drop_buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut live_buf),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut drop_buf),
+            NM_V2_OK
+        );
+        let drop_tok = (
+            drop_buf.token_id,
+            drop_buf.token_generation,
+            drop_buf.token_kind,
+            drop_buf.token_flags,
+        );
+        {
+            let d = unsafe { &*dev };
+            let _held = d.inner.lock().unwrap();
+            let handle = std::thread::spawn(move || {
+                let pdev = dev_addr as *mut NmV2Device;
+                assert_eq!(
+                    nm_v2_resource_destroy(pdev, drop_tok.0, drop_tok.1, drop_tok.2, drop_tok.3),
+                    NM_V2_OK
+                );
+            });
+            handle.join().unwrap();
+        }
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_fill_buffer(
+                batch,
+                live_buf.token_id,
+                live_buf.token_generation,
+                live_buf.token_kind,
+                live_buf.token_flags,
+                0,
+                64,
+                0x11223344,
+            ),
+            NM_V2_OK
+        );
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        // Verify replacement shell in `batch` allocated zero ops heap capacity.
+        {
+            let b = unsafe { &*batch };
+            let p = b.plan.lock().unwrap();
+            assert_eq!(p.ops_capacity(), 0);
+        }
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch);
+
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.lrz_commit_pins, 0);
+            assert_eq!(g.vsc_commit_pins, 0);
+            assert!(!d.pending_destroys_nonempty.load(Ordering::Acquire));
+            let bp = d.batch_pools.lock().unwrap();
+            assert!(!bp.plan_pool.is_empty());
+            assert!(!bp.wire_buf_pool.is_empty());
+            assert!(!bp.prepared_vecs_pool.is_empty());
+            assert!(!bp.lease_set_pool.is_empty());
+        }
+        assert_eq!(
+            nm_v2_resource_destroy(dev, live_buf.token_id, live_buf.token_generation, live_buf.token_kind, live_buf.token_flags),
             NM_V2_OK
         );
         nm_v2_device_destroy(dev);

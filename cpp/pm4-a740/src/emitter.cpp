@@ -87,6 +87,7 @@ bool hw_vsc_disabled(uint32_t chip_id) {
 }
 
 std::atomic<int> g_a740_gmem_clear_ubwc_override{-1};
+std::atomic<int> g_a740_3d_sysmem_1x_override{-1};
 
 bool a740_gmem_clear_ubwc_enabled() {
     const int ov = g_a740_gmem_clear_ubwc_override.load(std::memory_order_relaxed);
@@ -96,6 +97,16 @@ bool a740_gmem_clear_ubwc_enabled() {
         return env && env[0] != '\0' && env[0] != '0';
     }();
     return enabled;
+}
+
+bool a740_3d_sysmem_1x_enabled() {
+    const int ov = g_a740_3d_sysmem_1x_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool disabled = []() {
+        const char *env = std::getenv("NATIVE_METAL_DISABLE_A740_3D_SYSMEM_1X");
+        return env && env[0] != '\0' && env[0] != '0';
+    }();
+    return !disabled;
 }
 
 bool vsc_gmem_tiled_1x_enabled() {
@@ -1830,6 +1841,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (rs != NM_EMIT_OK) return rs;
                     pstate.gfx_bindless_dirty = false;
                 }
+                if (pstate.last_ds_valid && pstate.last_ds.depth_write_enable != 0u) {
+                    pstate.lrz.depth_written_in_pass = true;
+                }
                 if ((pstate.lrz.active && pstate.lrz.dirty) || pstate.lrz.zmode_dirty) {
                     rs = emit_sysmem_lrz_update_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
                     if (rs != NM_EMIT_OK) return rs;
@@ -1877,6 +1891,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (rs != NM_EMIT_OK) return rs;
                     pstate.gfx_bindless_dirty = false;
                 }
+                if (pstate.last_ds_valid && pstate.last_ds.depth_write_enable != 0u) {
+                    pstate.lrz.depth_written_in_pass = true;
+                }
                 if ((pstate.lrz.active && pstate.lrz.dirty) || pstate.lrz.zmode_dirty) {
                     rs = emit_sysmem_lrz_update_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
                     if (rs != NM_EMIT_OK) return rs;
@@ -1919,6 +1936,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     rs = emit_graphics_bindless_update(dst_writer);
                     if (rs != NM_EMIT_OK) return rs;
                     pstate.gfx_bindless_dirty = false;
+                }
+                if (pstate.last_ds_valid && pstate.last_ds.depth_write_enable != 0u) {
+                    pstate.lrz.depth_written_in_pass = true;
                 }
                 if ((pstate.lrz.active && pstate.lrz.dirty) || pstate.lrz.zmode_dirty) {
                     rs = emit_sysmem_lrz_update_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
@@ -1967,6 +1987,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     rs = emit_graphics_bindless_update(dst_writer);
                     if (rs != NM_EMIT_OK) return rs;
                     pstate.gfx_bindless_dirty = false;
+                }
+                if (pstate.last_ds_valid && pstate.last_ds.depth_write_enable != 0u) {
+                    pstate.lrz.depth_written_in_pass = true;
                 }
                 if ((pstate.lrz.active && pstate.lrz.dirty) || pstate.lrz.zmode_dirty) {
                     rs = emit_sysmem_lrz_update_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
@@ -2629,6 +2652,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             const bool is_a750_chip = (limits.chip_id == NM_ADRENO750_CHIP_ID);
                             bool has_fb_fetch = (scan_pass_fb_fetch_mask(ci, gmem_end_ci) != 0u);
                             bool has_scissor_cmd = false;
+                            bool early_has_pipe_bind = false;
                             uint32_t early_draw_count = 0u;
                             for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
                                 const uint32_t op = commands[j].opcode;
@@ -2638,6 +2662,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                                 if (op == NM_CMD_SET_VIEWPORT_SCISSOR) {
                                     has_scissor_cmd = true;
+                                }
+                                if (op == NM_CMD_BIND_RENDER_PIPELINE) {
+                                    early_has_pipe_bind = true;
                                 }
                                 if (op == NM_CMD_DRAW_PRIMITIVES ||
                                     op == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
@@ -2837,6 +2864,27 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     limits.chip_id == NM_ADRENO740_CHIP_ID && !sDisableZeroDrawSysmem &&
                                     early_draw_count == 0u && plan.total_tiles > 1u &&
                                     has_stored_linear_color;
+                                // Pre-VSC A740 1..4-tile 3D/HDR/MRT/0-draw SYSMEM routing:
+                                // Empirically verified on A740 (Cyberpunk 2077 512x384 / 1024x768):
+                                // - Routes 1-tile depth pre-pass & G-buffer passes to SYSMEM so cross-pass
+                                //   SYS+LRZ persists across Depth Pre-Pass -> G-Buffer -> Lighting;
+                                // - Avoids GMEM DDR<->GMEM UBWC decompression/recompression + CCU switch on
+                                //   1-tile HDR float lighting & 0-draw clear passes (fits in 3 MiB CCU);
+                                // - Strictly keeps 2D/Desktop single-RT BGRA8/RGBA8 passes (mrt==1, no DS,
+                                //   non-HDR, draws>=1) in GMEM. Opt out via NATIVE_METAL_DISABLE_A740_3D_SYSMEM_1X=1.
+                                const bool a740_3d_sysmem_1x =
+                                    (limits.chip_id == NM_ADRENO740_CHIP_ID) &&
+                                    a740_3d_sysmem_1x_enabled() &&
+                                    (limits.lrz_tracker != nullptr) &&
+                                    (plan.total_tiles <= 4u) &&
+                                    !has_transient_color && !has_memoryless_ds &&
+                                    (!has_transient_att || has_hdr_float_color) &&
+                                    ((rp.has_depth_stencil && rp.depth_stencil.va != 0ULL) ||
+                                     has_hdr_float_color ||
+                                     (rp.color_count >= 2u && has_tiled_or_ubwc) ||
+                                     (early_draw_count == 0u && !early_has_pipe_bind &&
+                                      (rp.color_count >= 2u || rp.has_depth_stencil ||
+                                       has_tiled_or_ubwc || has_stored_linear_color)));
                                 if ((is_a750_chip || sPreferSysmem1xA740) &&
                                     !keep_a750_vsc_transient &&
                                     (has_tiled_or_ubwc || plan.total_tiles > 1u)) {
@@ -2845,7 +2893,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                            (all_persistent_tiled63 || multi_tile_heavy ||
                                             heavy_3d_transient_ds || a740_hdr_or_heavy_depth ||
                                             a740_high_tile_color_early ||
-                                            a740_zero_draw_linear_multi_tile)) {
+                                            a740_zero_draw_linear_multi_tile ||
+                                            a740_3d_sysmem_1x)) {
                                     if (a740_high_tile_color_early &&
                                         !(all_persistent_tiled63 || multi_tile_heavy ||
                                           heavy_3d_transient_ds || a740_hdr_or_heavy_depth)) {
@@ -5064,6 +5113,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         cur_pass_state.lrz.color_written_with_z_test = false;
                                         cur_pass_state.lrz.tracker_slot = found;
                                         cur_pass_state.lrz.keep_for_next_pass = (ds.store_action == NM_STORE_ACTION_STORE);
+                                        cur_pass_state.lrz.read_only_keep_eligible =
+                                            (ds.store_action == NM_STORE_ACTION_DONT_CARE);
+                                        cur_pass_state.lrz.depth_written_in_pass = false;
                                         slot.last_use_seq = ++limits.lrz_tracker->seq;
                                     } else {
                                         slot.valid = 0u;
@@ -5165,6 +5217,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 if (cur_pass_state.lrz.active) {
                     const int32_t slot_idx = cur_pass_state.lrz.tracker_slot;
+                    if (!cur_pass_state.lrz.keep_for_next_pass &&
+                        cur_pass_state.lrz.read_only_keep_eligible &&
+                        !cur_pass_state.lrz.depth_written_in_pass &&
+                        cur_pass_state.lrz.valid) {
+                        cur_pass_state.lrz.keep_for_next_pass = true;
+                    }
                     const bool keep_next = cur_pass_state.lrz.keep_for_next_pass;
                     st = emit_sysmem_lrz_end(writer, cur_pass_state.lrz);
                     if (st != NM_EMIT_OK) return st;
@@ -8155,6 +8213,10 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
 
 void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state) {
     nm::pm4::g_a740_gmem_clear_ubwc_override.store(state, std::memory_order_relaxed);
+}
+
+void nm_pm4_a740_set_a740_3d_sysmem_1x_override(int state) {
+    nm::pm4::g_a740_3d_sysmem_1x_override.store(state, std::memory_order_relaxed);
 }
 
 int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,

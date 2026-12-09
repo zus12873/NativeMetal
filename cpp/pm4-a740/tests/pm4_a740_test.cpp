@@ -16324,6 +16324,308 @@ int main(int argc, char **argv) {
         }
         std::printf("PASS: Track A cross-BLIT CP_MEMCPY coalescing and CP_MEM_WRITE UCHE safety\n");
     }
+    // Track B (cd88bp): A740 1..4-tile 3D/HDR/MRT/0-draw SYSMEM routing (`a740_3d_sysmem_1x`),
+    // desktop 2D single-RT BGRA8 GMEM preservation, opt-out override, and read-only depth
+    // LOAD+DONT_CARE cross-pass LRZ slot persistence.
+    {
+        using namespace nm::pm4;
+        const uint64_t as_gen = 990u;
+        const uint32_t W = 512u, H = 384u;
+        NmA740Ubwc4Layout c_ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &c_ubwc) == NM_EMIT_OK);
+        NmA740Ubwc4Layout hdr_ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_RG11B10_FLOAT, 1u, 1u, 1u, &hdr_ubwc) == NM_EMIT_OK);
+        NmA740Tiled63Layout d_t63{};
+        assert(nm_a740_compute_tiled63_layout(W, H, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1u, 1u, &d_t63) == NM_EMIT_OK);
+
+        auto make_tracker = []() {
+            NmPm4LrzTracker lrz{};
+            lrz.slot_bytes = 512u * 1024u;
+            for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
+                lrz.slots[si].lrz_buf_va =
+                    0x00000001D0000000ULL + static_cast<uint64_t>(si) * 512ULL * 1024ULL;
+            }
+            return lrz;
+        };
+
+        auto emit_rp = [&](const NmRenderPassBeginPayload &rp, uint32_t draw_cnt, bool bind_pso,
+                           bool emit_vp, bool z_test, bool z_write, NmPm4LrzTracker *lrz,
+                           int ov, NmPm4PassEmitStats &out_st) -> std::vector<uint32_t> {
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_SHADER_BINARY, 0x00000001D1000000ULL, 4096u, as_gen),
+                make_res(2, NM_RES_SHADER_BINARY, 0x00000001D1010000ULL, 4096u, as_gen),
+                make_res(3, NM_RES_TEXTURE_2D, 0x00000001D2000000ULL, c_ubwc.total_bo_bytes, as_gen,
+                         NM_FMT_BGRA8_UNORM, W, H, c_ubwc.pixel_pitch, NM_LAYOUT_UBWC_4),
+                make_res(4, NM_RES_TEXTURE_2D, 0x00000001D3000000ULL, d_t63.total_bo_bytes, as_gen,
+                         NM_FMT_DEPTH32_FLOAT_STENCIL8, W, H, d_t63.pixel_pitch, NM_LAYOUT_TILED_6_3),
+            };
+            std::vector<uint8_t> pay;
+            auto push_pod = [&](const auto &v) -> std::pair<uint32_t, uint32_t> {
+                while ((pay.size() & 7u) != 0u) pay.push_back(0u);
+                const uint32_t off = static_cast<uint32_t>(pay.size());
+                pay.resize(off + sizeof(v));
+                std::memcpy(pay.data() + off, &v, sizeof(v));
+                return {off, static_cast<uint32_t>(sizeof(v))};
+            };
+            auto [rp_off, rp_sz] = push_pod(rp);
+            NmRenderPipelinePayload pso{};
+            pso.vs_va = ress[0].gpu_addr.va;
+            pso.fs_va = ress[1].gpu_addr.va;
+            pso.vs_instrlen = 1u;
+            pso.fs_instrlen = 1u;
+            pso.vs_constlen_vec4s = 4u;
+            pso.fs_constlen_vec4s = 4u;
+            pso.vs_full_regs = 4u;
+            pso.fs_full_regs = 4u;
+            pso.vpc_stride = 4u;
+            pso.pos_loc = 0u;
+            pso.psize_loc = 255u;
+            pso.vs_out_count = 1u;
+            pso.vfd_vertex_regid = 0xFCu;
+            pso.vfd_instance_regid = 0xFCu;
+            pso.ps_ij_persp_pixel_regid = 0xFCu;
+            pso.ps_output_regid = 0u;
+            pso.color_write_mask = (rp.color_count > 0u) ? 0xFu : 0u;
+            pso.sample_count = 1u;
+            pso.mrt0_format = (rp.color_count > 0u) ? rp.colors[0].pixel_format : NM_FMT_NONE;
+            auto [pso_off, pso_sz] = push_pod(pso);
+            NmViewportScissorPayload vp{};
+            vp.width = static_cast<float>(W);
+            vp.height = static_cast<float>(H);
+            vp.zfar = 1.0f;
+            vp.scissor_w = W;
+            vp.scissor_h = H;
+            vp.viewport_count = 1u;
+            auto [vp_off, vp_sz] = push_pod(vp);
+            NmDepthStencilPayload ds{};
+            ds.depth_test_enable = z_test ? 1u : 0u;
+            ds.depth_write_enable = z_write ? 1u : 0u;
+            ds.depth_compare_func = NM_COMPARE_LESS;
+            ds.stencil_read_write_mask = 0xFFFFFFFFu;
+            auto [ds_off, ds_sz] = push_pod(ds);
+
+            std::vector<NmCommandRecord> cmds;
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bp.pass_id = 1u;
+            bp.resource_start = 2u;
+            bp.resource_count = 2u;
+            bp.payload_offset = rp_off;
+            bp.payload_bytes = rp_sz;
+            bp.inline_args[0] = 1u;
+            bp.inline_args[1] = 1u;
+            cmds.push_back(bp);
+            if (bind_pso) {
+                NmCommandRecord b{};
+                b.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+                b.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                b.pass_id = 1u;
+                b.resource_start = 0u;
+                b.resource_count = 2u;
+                b.payload_offset = pso_off;
+                b.payload_bytes = pso_sz;
+                cmds.push_back(b);
+            }
+            if (emit_vp) {
+                NmCommandRecord v{};
+                v.opcode = NM_CMD_SET_VIEWPORT_SCISSOR;
+                v.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                v.pass_id = 1u;
+                v.payload_offset = vp_off;
+                v.payload_bytes = vp_sz;
+                cmds.push_back(v);
+            }
+            if (z_test || z_write) {
+                NmCommandRecord dsc{};
+                dsc.opcode = NM_CMD_SET_DEPTH_STENCIL_STATE;
+                dsc.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                dsc.pass_id = 1u;
+                dsc.payload_offset = ds_off;
+                dsc.payload_bytes = ds_sz;
+                cmds.push_back(dsc);
+            }
+            for (uint32_t d = 0u; d < draw_cnt; ++d) {
+                NmCommandRecord dr{};
+                dr.opcode = NM_CMD_DRAW_PRIMITIVES;
+                dr.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+                dr.pass_id = 1u;
+                dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+                dr.inline_args[1] = (3ULL << 32u);
+                dr.inline_args[2] = 1ULL;
+                cmds.push_back(dr);
+            }
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.pass_id = 1u;
+            ep.inline_args[0] = 1u;
+            cmds.push_back(ep);
+
+            auto blob = build_batch(as_gen, cmds, ress, {}, {}, pay);
+            NmPm4EmitConfig cfg{};
+            cfg.max_dwords_per_ib = 65536u;
+            cfg.max_bo_refs_per_ib = 256u;
+            cfg.max_relocs_per_ib = 1024u;
+            cfg.max_segments = 128u;
+            cfg.chip_id = NM_ADRENO740_CHIP_ID;
+            cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+            cfg.lrz_scratch_va = 0x00000001D0000000ULL;
+            cfg.lrz_scratch_bytes = 2u * 1024u * 1024u;
+            cfg.lrz_tracker = lrz;
+            nm_pm4_a740_set_a740_3d_sysmem_1x_override(ov);
+            nm_pm4_a740_reset_pass_emit_stats();
+            NmPm4SegmentedResult res{};
+            assert(nm_pm4_a740_emit_batch(blob.data(), blob.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+            nm_pm4_a740_get_pass_emit_stats(&out_st);
+            std::vector<uint32_t> words(res.words, res.words + res.word_count);
+            nm_pm4_a740_result_free(&res);
+            nm_pm4_a740_set_a740_3d_sysmem_1x_override(-1);
+            return words;
+        };
+
+        auto has_lrz_enable = [](const std::vector<uint32_t> &words) -> bool {
+            const auto writes = extract_reg_writes(words.data(), static_cast<uint32_t>(words.size()));
+            for (const auto &[reg, val] : writes) {
+                if (reg == REG_A6XX_RB_LRZ_CNTL && (val & 1u) != 0u) return true;
+            }
+            return false;
+        };
+
+        const bool env_disabled = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_A740_3D_SYSMEM_1X");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+
+        // 1. 1-tile 512x384 depth pre-pass (CLEAR+STORE, with viewport/scissor) -> SYSMEM + SYS+LRZ!
+        auto lrz = make_tracker();
+        NmRenderPassBeginPayload rp_zpre{};
+        rp_zpre.render_mode = NM_RENDER_MODE_GMEM;
+        rp_zpre.render_width = W;
+        rp_zpre.render_height = H;
+        rp_zpre.sample_count = 1u;
+        rp_zpre.color_count = 0u;
+        rp_zpre.has_depth_stencil = 1u;
+        rp_zpre.depth_stencil.va = 0x00000001D3000000ULL;
+        rp_zpre.depth_stencil.size_bytes = d_t63.total_bo_bytes;
+        rp_zpre.depth_stencil.width = W;
+        rp_zpre.depth_stencil.height = H;
+        rp_zpre.depth_stencil.stride_bytes = d_t63.pixel_pitch;
+        rp_zpre.depth_stencil.array_pitch_bytes = d_t63.layer_size;
+        rp_zpre.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8;
+        rp_zpre.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+        rp_zpre.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp_zpre.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+        rp_zpre.depth_stencil.clear_value[0] = 0x3F800000u;
+
+        // Verify env-var default matches NATIVE_METAL_DISABLE_A740_3D_SYSMEM_1X!
+        {
+            auto lrz_env = make_tracker();
+            NmPm4PassEmitStats st_env{};
+            (void)emit_rp(rp_zpre, 2u, true, true, true, true, &lrz_env, -1, st_env);
+            if (env_disabled) {
+                assert(st_env.gmem_emitted == 1u && st_env.sysmem_emitted == 0u);
+            } else {
+                assert(st_env.sysmem_emitted == 1u && st_env.gmem_emitted == 0u);
+                assert(lrz_env.slots[0].valid == 1u);
+            }
+        }
+
+        // Verify explicit opt-out (override=0) restores 1-tile GMEM!
+        {
+            auto lrz_off = make_tracker();
+            NmPm4PassEmitStats st_off{};
+            (void)emit_rp(rp_zpre, 2u, true, true, true, true, &lrz_off, 0, st_off);
+            assert(st_off.gmem_emitted == 1u && st_off.sysmem_emitted == 0u);
+        }
+
+        // Now exercise full cross-pass SYS+LRZ chain with override=1:
+        // Pass 1: depth pre-pass (CLEAR+STORE, z_write=1) -> populates slot 0.
+        NmPm4PassEmitStats st{};
+        auto w1 = emit_rp(rp_zpre, 2u, true, true, true, true, &lrz, 1, st);
+        assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+        assert(has_lrz_enable(w1));
+        assert(lrz.slots[0].valid == 1u && lrz.slots[0].prev_dir == 1u);
+
+        // Pass 2: 512x384 HDR lighting (RG11B10F UBWC + depth LOAD+DONT_CARE, z_write=0) ->
+        // routes to SYSMEM, hits cross-pass SYS+LRZ, and PRESERVES slot 0 (read-only depth)!
+        NmRenderPassBeginPayload rp_ro = rp_zpre;
+        rp_ro.color_count = 1u;
+        rp_ro.colors[0].va = 0x00000001D2000000ULL;
+        rp_ro.colors[0].size_bytes = hdr_ubwc.total_bo_bytes;
+        rp_ro.colors[0].width = W;
+        rp_ro.colors[0].height = H;
+        rp_ro.colors[0].stride_bytes = hdr_ubwc.pixel_pitch;
+        rp_ro.colors[0].pixel_format = NM_FMT_RG11B10_FLOAT;
+        rp_ro.colors[0].layout = NM_LAYOUT_UBWC_4;
+        rp_ro.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+        rp_ro.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp_ro.depth_stencil.load_action = NM_LOAD_ACTION_LOAD;
+        rp_ro.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        auto w2 = emit_rp(rp_ro, 4u, true, true, true, false, &lrz, 1, st);
+        assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+        assert(has_lrz_enable(w2));
+        assert(lrz.slots[0].valid == 1u);
+
+        // Pass 3: follow-up LOAD+STORE pass STILL inherits valid cross-pass SYS+LRZ!
+        NmRenderPassBeginPayload rp_follow = rp_ro;
+        rp_follow.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+        auto w3 = emit_rp(rp_follow, 2u, true, true, true, false, &lrz, 1, st);
+        assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+        assert(has_lrz_enable(w3));
+        assert(lrz.slots[0].valid == 1u);
+
+        // Pass 4: LOAD+DONT_CARE pass WITH z_write=1 MUST invalidate slot 0 (soundness)!
+        (void)emit_rp(rp_ro, 2u, true, true, true, true, &lrz, 1, st);
+        assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+        assert(lrz.slots[0].valid == 0u);
+
+        // 2. 1-tile 512x384 0-draw MRT=3 LINEAR clear-only (f53/LINS, no PSO) -> SYSMEM (0 GMEM)!
+        {
+            NmRenderPassBeginPayload rp_clr{};
+            rp_clr.render_mode = NM_RENDER_MODE_GMEM;
+            rp_clr.render_width = W;
+            rp_clr.render_height = H;
+            rp_clr.sample_count = 1u;
+            rp_clr.color_count = 3u;
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                rp_clr.colors[k].va = 0x00000001D4000000ULL + static_cast<uint64_t>(k) * 0x200000ULL;
+                rp_clr.colors[k].size_bytes = static_cast<uint64_t>(W) * H * 4ULL;
+                rp_clr.colors[k].width = W;
+                rp_clr.colors[k].height = H;
+                rp_clr.colors[k].stride_bytes = W * 4u;
+                rp_clr.colors[k].pixel_format = NM_FMT_RGBA8_UNORM;
+                rp_clr.colors[k].layout = NM_LAYOUT_LINEAR;
+                rp_clr.colors[k].load_action = NM_LOAD_ACTION_CLEAR;
+                rp_clr.colors[k].store_action = NM_STORE_ACTION_STORE;
+            }
+            (void)emit_rp(rp_clr, 0u, false, false, false, false, &lrz, 1, st);
+            assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+        }
+
+        // 3. 1-tile 2D Desktop single-RT BGRA8 (mrt=1, no DS, non-HDR, draws>=1) -> STAYS GMEM!
+        {
+            NmRenderPassBeginPayload rp_2d{};
+            rp_2d.render_mode = NM_RENDER_MODE_GMEM;
+            rp_2d.render_width = W;
+            rp_2d.render_height = H;
+            rp_2d.sample_count = 1u;
+            rp_2d.color_count = 1u;
+            rp_2d.colors[0].va = 0x00000001D2000000ULL;
+            rp_2d.colors[0].size_bytes = c_ubwc.total_bo_bytes;
+            rp_2d.colors[0].width = W;
+            rp_2d.colors[0].height = H;
+            rp_2d.colors[0].stride_bytes = c_ubwc.pixel_pitch;
+            rp_2d.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+            rp_2d.colors[0].layout = NM_LAYOUT_UBWC_4;
+            rp_2d.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+            rp_2d.colors[0].store_action = NM_STORE_ACTION_STORE;
+            (void)emit_rp(rp_2d, 2u, true, true, false, false, &lrz, 1, st);
+            assert(st.gmem_emitted == 1u && st.sysmem_emitted == 0u);
+        }
+
+        std::printf("PASS: Track B a740_3d_sysmem_1x, desktop 2D GMEM preservation, and read-only depth LRZ\n");
+    }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

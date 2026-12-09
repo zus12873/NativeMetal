@@ -557,6 +557,10 @@ struct NmSysmemLrzState {
     // Cross-pass persistence metadata (-1 when intra-pass-only):
     int32_t tracker_slot = -1;
     bool keep_for_next_pass = false;
+    // LOAD+DONT_CARE read-only depth passes leave the depth & LRZ buffers unmodified in DDR
+    // whenever zero draws enable depth writes; keep the slot valid across those passes too.
+    bool read_only_keep_eligible = false;
+    bool depth_written_in_pass = false;
 };
 
 NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
