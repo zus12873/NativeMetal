@@ -106,7 +106,7 @@ const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
 const NM_PM4_EMIT_FLAG_NO_RELOC_TABLES: u32 = 1 << 1;
 
 #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
-const NM_PM4_LRZ_MAX_SLOTS: usize = 4;
+const NM_PM4_LRZ_MAX_SLOTS: usize = 12;
 
 #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
 #[repr(C)]
@@ -505,6 +505,9 @@ struct DeviceInner {
     /// Shared leaf-locked batch buffer pools (same `Arc` as `NmV2Device::batch_pools`; lock order
     /// strictly `inner -> batch_pools`, NEVER reversed).
     batch_pools: Arc<Mutex<BatchPools>>,
+    /// Shared highest retired fence atomic (same `Arc` as `NmV2Device::retired_fence`) updated on
+    /// every `retire_completed_fences_up_to` so `nm_v2_wait_fence` hits its 0-lock fast path.
+    retired_fence: Arc<AtomicU64>,
     /// R14-1A: Reusable scratch state for Phase 1 `prepare_inprocess_in_place_with_scratch`.
     prepare_scratch: metal_plan::PrepareScratch,
     /// R15-3 / R16-4: Reusable Phase 3 submit scratch buffers (eliminates per-commit Vec/HashMap allocs).
@@ -874,6 +877,8 @@ impl DeviceInner {
             }
         }
         self.last_completed_fence = self.last_completed_fence.max(fence_value);
+        self.retired_fence
+            .fetch_max(self.last_completed_fence, Ordering::Release);
         self.finish_retired_tokens(all_retired);
         self.drain_retired_fence_bo_frees(false);
     }
@@ -899,6 +904,7 @@ impl DeviceInner {
     fn sync_registry_generation(&mut self) {
         let bg = self.backend.address_space_generation();
         if bg > self.registry.address_space_generation() {
+            self.retired_fence.store(0, Ordering::Release);
             let retired = self.lifecycle.on_device_reset(&mut self.registry, bg);
             self.finish_retired_tokens(retired);
             self.drain_retired_fence_bo_frees(true);
@@ -911,7 +917,10 @@ pub struct NmV2Device {
     chip_id: u32,
     next_batch_id: AtomicU64,
     /// Highest fence value already retired in `DeviceInner` (0-lock fast-path return for `nm_v2_wait_fence`).
-    retired_fence: AtomicU64,
+    retired_fence: Arc<AtomicU64>,
+    /// Unlocked submit counter for throttling `/tmp/nm_prof_trigger_*` existence checks outside `d.inner`.
+    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    prof_poll_seq: AtomicU64,
     /// Immutable kernel wait-fence handle `(connect, selector)` for unlocked `WAIT_FENCE` syscalls.
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     wait_fence_handle: Option<(u32, u32)>,
@@ -1075,11 +1084,14 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     let status_page_ptr = backend.status_page_raw_ptr();
     let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
     let batch_pools = Arc::new(Mutex::new(BatchPools::default()));
+    let retired_fence = Arc::new(AtomicU64::new(0));
     let dev = Box::new(NmV2Device {
         device_id,
         chip_id,
         next_batch_id: AtomicU64::new(1),
-        retired_fence: AtomicU64::new(0),
+        retired_fence: Arc::clone(&retired_fence),
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        prof_poll_seq: AtomicU64::new(0),
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         wait_fence_handle,
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
@@ -1141,6 +1153,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             pending_lrz_invalidations: Vec::new(),
             last_error: String::new(),
             batch_pools,
+            retired_fence,
             prepare_scratch: metal_plan::PrepareScratch::default(),
             clean_roots_scratch: Vec::with_capacity(32),
             scoped_imports_scratch: Vec::with_capacity(64),
@@ -8102,6 +8115,36 @@ fn batch_commit_impl(
         let prepared_vecs = d.checkout_prepared_vecs();
         let wire_buf = d.checkout_wire_buf();
 
+        // Poll `/tmp/nm_prof_trigger_*` OUTSIDE `d.inner` every 256 submits so kernel `stat()`
+        // never runs under the global device mutex.
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        let pre_trigger_path: Option<String> = {
+            static PROF_ENABLED_PRE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let prof_on_pre = *PROF_ENABLED_PRE.get_or_init(|| {
+                matches!(std::env::var("NATIVE_METAL_PROFILE_PASSES").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+            });
+            if prof_on_pre {
+                None
+            } else {
+                let pseq = d.prof_poll_seq.fetch_add(1, Ordering::Relaxed);
+                if (pseq & 255) == 0 {
+                    static PID_TRIGGER_PATH_PRE: std::sync::OnceLock<String> =
+                        std::sync::OnceLock::new();
+                    let pid_trig = PID_TRIGGER_PATH_PRE
+                        .get_or_init(|| format!("/tmp/nm_prof_trigger_{}", std::process::id()));
+                    if std::path::Path::new(pid_trig).exists() {
+                        Some(pid_trig.clone())
+                    } else if std::path::Path::new("/tmp/nm_prof_trigger").exists() {
+                        Some("/tmp/nm_prof_trigger".to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+
         // Phase 1 (locked): drain queued CPU writes / deferred destroys, resolve registry/hazards/
         // cache ownership (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!),
         // drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
@@ -8195,7 +8238,9 @@ fn batch_commit_impl(
                             }
                             g.lrz_last_used = None;
                         }
-                        const LRZ_SCRATCH_BYTES: u64 = 2 * 1024 * 1024;
+                        // 12 x 512 KiB LRZ slots = 6 MiB (lazily allocated only for 3D depth apps;
+                        // prevents 5+ per-frame shadow maps from evicting the main G-buffer LRZ slot).
+                        const LRZ_SCRATCH_BYTES: u64 = 6 * 1024 * 1024;
                         let req = ResourceAllocRequest {
                             kind: ResourceKind::Buffer as u16,
                             size_bytes: LRZ_SCRATCH_BYTES,
@@ -8336,9 +8381,6 @@ fn batch_commit_impl(
                 let prof_on = *PROF_ENABLED.get_or_init(|| {
                     matches!(std::env::var("NATIVE_METAL_PROFILE_PASSES").as_deref(), Ok(v) if !v.is_empty() && v != "0")
                 });
-                static PID_TRIGGER_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-                let pid_trig = PID_TRIGGER_PATH
-                    .get_or_init(|| format!("/tmp/nm_prof_trigger_{}", std::process::id()));
                 let sub_idx = g.telemetry.submit_count;
                 let has_work = (prepared.telemetry.gmem_pass_count
                     + prepared.telemetry.sysmem_pass_count)
@@ -8348,49 +8390,35 @@ fn batch_commit_impl(
                     // Active multi-submit full-frame capture: profile EVERY submit (GMEM, SYSMEM, Compute).
                     trigger_hit = true;
                     prof_trigger_path = None;
-                } else {
-                    let pid_trig_hit = !prof_on
-                        && (sub_idx % 10) == 0
-                        && std::path::Path::new(pid_trig).exists();
-                    let global_trig_hit = !prof_on
-                        && !pid_trig_hit
-                        && (sub_idx % 60) == 0
-                        && std::path::Path::new("/tmp/nm_prof_trigger").exists();
-                    if pid_trig_hit || global_trig_hit {
-                        let tp = if pid_trig_hit {
-                            pid_trig.clone()
-                        } else {
-                            "/tmp/nm_prof_trigger".to_string()
-                        };
-                        let req_n = std::fs::read_to_string(&tp)
-                            .ok()
-                            .and_then(|s| s.trim().parse::<u32>().ok())
-                            .unwrap_or(1)
-                            .clamp(1, 256);
-                        if req_n > 1 {
-                            let _ = std::fs::remove_file(&tp);
-                            g.prof_multi_remaining = req_n;
-                            g.prof_multi_target = req_n;
-                            g.prof_multi_submits = 0;
-                            g.prof_multi_total_us = 0.0;
-                            g.prof_multi_gmem_us = 0.0;
-                            g.prof_multi_sys_us = 0.0;
-                            g.prof_multi_cs_us = 0.0;
-                            g.prof_multi_cs_ind_us = 0.0;
-                            g.prof_multi_blit_us = 0.0;
-                            g.prof_multi_gmem_cnt = 0;
-                            g.prof_multi_sys_cnt = 0;
-                            g.prof_multi_cs_cnt = 0;
-                            g.prof_multi_cs_ind_cnt = 0;
-                            g.prof_multi_blit_cnt = 0;
-                            g.prof_multi_draws = 0;
-                            g.prof_multi_bar = 0;
-                            g.prof_multi_report.clear();
-                            trigger_hit = true;
-                        } else if has_work {
-                            trigger_hit = true;
-                            prof_trigger_path = Some(tp);
-                        }
+                } else if let Some(tp) = pre_trigger_path {
+                    let req_n = std::fs::read_to_string(&tp)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or(1)
+                        .clamp(1, 256);
+                    if req_n > 1 {
+                        let _ = std::fs::remove_file(&tp);
+                        g.prof_multi_remaining = req_n;
+                        g.prof_multi_target = req_n;
+                        g.prof_multi_submits = 0;
+                        g.prof_multi_total_us = 0.0;
+                        g.prof_multi_gmem_us = 0.0;
+                        g.prof_multi_sys_us = 0.0;
+                        g.prof_multi_cs_us = 0.0;
+                        g.prof_multi_cs_ind_us = 0.0;
+                        g.prof_multi_blit_us = 0.0;
+                        g.prof_multi_gmem_cnt = 0;
+                        g.prof_multi_sys_cnt = 0;
+                        g.prof_multi_cs_cnt = 0;
+                        g.prof_multi_cs_ind_cnt = 0;
+                        g.prof_multi_blit_cnt = 0;
+                        g.prof_multi_draws = 0;
+                        g.prof_multi_bar = 0;
+                        g.prof_multi_report.clear();
+                        trigger_hit = true;
+                    } else if has_work {
+                        trigger_hit = true;
+                        prof_trigger_path = Some(tp);
                     }
                 }
                 if (prof_on && has_work && sub_idx >= 30 && (sub_idx % 40) == 0) || trigger_hit {
@@ -9604,6 +9632,9 @@ pub extern "C" fn nm_v2_wait_fence(
                         }
                     }
                 }
+                if d.retired_fence.load(Ordering::Acquire) >= fence_value {
+                    return NM_V2_OK;
+                }
                 let Ok(mut g) = d.inner.lock() else {
                     return NM_V2_ERR_FAULT;
                 };
@@ -9641,6 +9672,9 @@ pub extern "C" fn nm_v2_wait_fence(
             let start = std::time::Instant::now();
             let deadline = std::time::Duration::from_nanos(timeout_ns);
             loop {
+                if d.retired_fence.load(Ordering::Acquire) >= fence_value {
+                    return NM_V2_OK;
+                }
                 let Ok(mut g) = d.inner.lock() else {
                     return NM_V2_ERR_FAULT;
                 };
@@ -9699,6 +9733,9 @@ pub extern "C" fn nm_v2_wait_fence(
 
         #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
         {
+            if d.retired_fence.load(Ordering::Acquire) >= fence_value {
+                return NM_V2_OK;
+            }
             let Ok(mut g) = d.inner.lock() else {
                 return NM_V2_ERR_FAULT;
             };
@@ -17153,6 +17190,17 @@ mod tests {
             assert_eq!(p.ops_capacity(), 0);
         }
         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
+        // Verify `retired_fence` atomic fast-path was updated on retire so repeat waits skip `d.inner`!
+        {
+            let d = unsafe { &*dev };
+            assert!(d.retired_fence.load(Ordering::Acquire) >= fence);
+            let _held = d.inner.lock().unwrap();
+            let handle = std::thread::spawn(move || {
+                let pdev = dev_addr as *mut NmV2Device;
+                assert_eq!(nm_v2_wait_fence(pdev, fence, 1_000_000_000), NM_V2_OK);
+            });
+            handle.join().expect("wait_fence on already-retired fence must not block on d.inner");
+        }
         nm_v2_batch_destroy(batch);
 
         {

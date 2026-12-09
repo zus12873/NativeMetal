@@ -20,7 +20,7 @@ extern "C" {
  * while preserving all internal emitter validation, BO tracking, and hazard/fusion checks. */
 #define NM_PM4_EMIT_FLAG_NO_RELOC_TABLES (1u << 1)
 
-#define NM_PM4_LRZ_MAX_SLOTS 4u
+#define NM_PM4_LRZ_MAX_SLOTS 12u
 #define NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS (1u << 0)
 
 typedef struct NmPm4LrzSlot {

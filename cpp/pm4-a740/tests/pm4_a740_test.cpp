@@ -14744,7 +14744,7 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             cfg.chip_id = chip_id;
             cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
             cfg.lrz_scratch_va = 0x00000001B0000000ULL;
-            cfg.lrz_scratch_bytes = 2u * 1024u * 1024u;
+            cfg.lrz_scratch_bytes = NM_PM4_LRZ_MAX_SLOTS * 512u * 1024u;
             cfg.lrz_tracker = &lrz;
             cfg.vsc_bo_va = 0x00000001C0000000ULL;
             cfg.vsc_bo_bytes = NM_A740_VSC_MIN_BO_BYTES;
@@ -16471,7 +16471,7 @@ int main(int argc, char **argv) {
             cfg.chip_id = NM_ADRENO740_CHIP_ID;
             cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
             cfg.lrz_scratch_va = 0x00000001D0000000ULL;
-            cfg.lrz_scratch_bytes = 2u * 1024u * 1024u;
+            cfg.lrz_scratch_bytes = NM_PM4_LRZ_MAX_SLOTS * 512u * 1024u;
             cfg.lrz_tracker = lrz;
             nm_pm4_a740_set_a740_3d_sysmem_1x_override(ov);
             nm_pm4_a740_reset_pass_emit_stats();
@@ -16624,7 +16624,46 @@ int main(int argc, char **argv) {
             assert(st.gmem_emitted == 1u && st.sysmem_emitted == 0u);
         }
 
-        std::printf("PASS: Track B a740_3d_sysmem_1x, desktop 2D GMEM preservation, and read-only depth LRZ\n");
+        // 4. cd88bq: 12-slot LRZ survives 6 interleaved shadow maps AND D32F (`f252`) depth view
+        //    over D32F_S8 (`f260`) at the same VA hits cross-pass SYS+LRZ!
+        {
+            auto lrz12 = make_tracker();
+            NmPm4PassEmitStats st12{};
+            // Main 512x384 D32F_S8 depth pre-pass -> slot 0.
+            auto wm0 = emit_rp(rp_zpre, 2u, true, true, true, true, &lrz12, 1, st12);
+            assert(st12.sysmem_emitted == 1u && has_lrz_enable(wm0));
+            assert(lrz12.slots[0].valid == 1u && lrz12.slots[0].depth_va == rp_zpre.depth_stencil.va);
+
+            // 6 distinct shadow maps (would evict slot 0 when MAX_SLOTS == 4!).
+            for (uint32_t sm = 0u; sm < 6u; ++sm) {
+                NmRenderPassBeginPayload rp_sm = rp_zpre;
+                rp_sm.depth_stencil.va = 0x00000001E0000000ULL + static_cast<uint64_t>(sm) * 0x400000ULL;
+                rp_sm.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+                (void)emit_rp(rp_sm, 2u, true, true, true, true, &lrz12, 1, st12);
+                assert(st12.sysmem_emitted == 1u);
+            }
+            // Slot 0 (main 512x384 depth buffer) MUST still be valid!
+            assert(lrz12.slots[0].valid == 1u && lrz12.slots[0].depth_va == rp_zpre.depth_stencil.va);
+
+            // Follow-up 512x384 lighting pass binding a D32F (`f252`) view of the same D32F_S8 VA
+            // with LOAD+DONT_CARE and z_write=0 MUST hit slot 0 (`SYS+LRZ`) and keep slot 0 valid!
+            NmRenderPassBeginPayload rp_d32_view = rp_ro;
+            rp_d32_view.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+            const bool alias_disabled = []() {
+                const char *e = std::getenv("NATIVE_METAL_DISABLE_LRZ_FMT_ALIAS");
+                return e && e[0] != '\0' && e[0] != '0';
+            }();
+            auto wv = emit_rp(rp_d32_view, 4u, true, true, true, false, &lrz12, 1, st12);
+            assert(st12.sysmem_emitted == 1u);
+            if (!alias_disabled) {
+                assert(has_lrz_enable(wv));
+                assert(lrz12.slots[0].valid == 1u);
+            } else {
+                assert(!has_lrz_enable(wv));
+            }
+        }
+
+        std::printf("PASS: Track B a740_3d_sysmem_1x, desktop 2D GMEM preservation, 12-slot LRZ, D32F/D32S8 alias, and read-only depth LRZ\n");
     }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;

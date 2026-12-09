@@ -109,6 +109,21 @@ bool a740_3d_sysmem_1x_enabled() {
     return !disabled;
 }
 
+// D32F (`f252`) views over D32F_S8 (`f260`) share the identical TILE6_3 DEPTH6_32 depth plane
+// at `ds.va` and identical GRAS_LRZ_* hardware state (stencil lives in a separate plane).
+// Opt out via NATIVE_METAL_DISABLE_LRZ_FMT_ALIAS=1.
+bool lrz_depth_formats_compatible(uint32_t fmt_a, uint32_t fmt_b) {
+    if (fmt_a == fmt_b) return true;
+    static const bool sDisableAlias = []() {
+        const char *env = std::getenv("NATIVE_METAL_DISABLE_LRZ_FMT_ALIAS");
+        return env && env[0] != '\0' && env[0] != '0';
+    }();
+    if (sDisableAlias) return false;
+    const bool a_d32 = (fmt_a == NM_FMT_DEPTH32_FLOAT || fmt_a == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+    const bool b_d32 = (fmt_b == NM_FMT_DEPTH32_FLOAT || fmt_b == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+    return a_d32 && b_d32;
+}
+
 bool vsc_gmem_tiled_1x_enabled() {
     static const bool enabled = []() {
         const char *env = std::getenv("NATIVE_METAL_VSC_GMEM_TILED_1X");
@@ -3000,7 +3015,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     const auto &s = limits.lrz_tracker->slots[si];
                                     if (s.valid && s.depth_va == ds.va &&
                                         s.width == rp.render_width && s.height == rp.render_height &&
-                                        s.pixel_format == ds.pixel_format) {
+                                        lrz_depth_formats_compatible(s.pixel_format, ds.pixel_format)) {
                                         gmem_lrz_eligible = true;
                                         gmem_lrz_is_reuse = true;
                                         gmem_lrz_reuse_slot = static_cast<int32_t>(si);
@@ -5093,7 +5108,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     const auto &s = limits.lrz_tracker->slots[si];
                                     if (s.valid && s.depth_va == ds.va &&
                                         s.width == rp.render_width && s.height == rp.render_height &&
-                                        s.pixel_format == ds.pixel_format) {
+                                        lrz_depth_formats_compatible(s.pixel_format, ds.pixel_format)) {
                                         found = static_cast<int32_t>(si);
                                         break;
                                     }
