@@ -1026,6 +1026,10 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         const char *e = getenv("NATIVE_METAL_DISABLE_INDIRECT_CLEAN_ONLY");
         return e && e[0] != '\0' && e[0] != '0';
     }();
+    static const bool sDisableHazardSpFastSync = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
     const uint32_t kSpUcheStages = NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT;
     const bool sp_buffer_stages =
         (sDisableShaderUcheFastSync
@@ -1038,11 +1042,19 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
          (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE | NM_DIRTY_CP_MEM_WRITE)) != 0u;
     const bool dirty_non_buf = dirty_ccu_or_blit || ((dirty_domains_ & NM_DIRTY_IMAGE_WRITE) != 0u);
     // Mesa freedreno_devices.py:788 & tu_cmd_buffer.cc:6315-6325: Adreno 740 has coherent UBWC
-    // flag caches inside L2 UCHE (has_coherent_ubwc_flag_caches = true). When no CCU/Blit/CP
-    // writes are dirty, SP stib -> SP/TP sam/stib on UBWC4 textures stays coherent in L2 UCHE
-    // (WFI + CP_CCHE_INVALIDATE only; A750 keeps its ubwc_coherency_quirk untouched).
+    // flag caches inside L2 UCHE (has_coherent_ubwc_flag_caches = true).
+    // Bit 5 (32u) marks untracked explicit memoryBarrierWithScope calls (which must check
+    // !dirty_ccu_or_blit conservatively). Hazard-tracked SP->SP barriers ((resource_hints & 32u) == 0)
+    // already prove via HazardTracker that the specific resource was written by a shader stage
+    // (NOT CCU/Blit), so an unrelated dirty RT in CCU must NOT deadlock Fast Path A into
+    // redundant CACHE_FLUSH7+CACHE_INVALIDATE7 wipes (while preserving NM_DIRTY_CCU_* for the RT!).
+    const bool is_explicit_untracked = (resource_hints & 32u) != 0u;
     const bool allow_a740_ubwc_uche = !is_a750() && !sDisableUbwcUcheCoherent;
     const bool ubwc_ok = ((resource_hints & 2u) == 0u) || allow_a740_ubwc_uche;
+    const bool ccu_ok_for_sp =
+        !dirty_ccu_or_blit ||
+        (!sDisableHazardSpFastSync && !is_explicit_untracked &&
+         (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u);
     const bool cs_to_cs_buf =
         fast_sync &&
         sp_buffer_stages &&
@@ -1051,8 +1063,9 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         ubwc_ok &&
         ((((resource_hints & 1u) == 0u) &&
           (((resource_hints & 4u) != 0u) ||
-           (((resource_hints & 8u) != 0u) && !dirty_non_buf))) ||
-         (!sDisableCsTexUche && !dirty_ccu_or_blit && ((resource_hints & (1u | 8u)) != 0u)));
+           (((resource_hints & 8u) != 0u) &&
+            ccu_ok_for_sp && (!dirty_non_buf || allow_a740_ubwc_uche)))) ||
+         (!sDisableCsTexUche && ccu_ok_for_sp && ((resource_hints & (1u | 8u)) != 0u)));
     if (cs_to_cs_buf) {
         g_fs_cs_buf_only.fetch_add(1u, std::memory_order_relaxed);
         g_fs_wfi_saved.fetch_add(1u, std::memory_order_relaxed);
@@ -1121,8 +1134,11 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     }
 
     // Refine clean_ccu using actual dirty cache domains (Mesa tu_cache_state model):
-    // Compute-only workloads never touch CCU color/depth/blit caches.
+    // Compute-only workloads never touch CCU color/depth/blit caches. Untracked explicit
+    // memoryBarrierWithScope (bit 5 = 32u) that fell out of Fast Path A due to dirty CCU
+    // must clean CCU here rather than leaving NM_DIRTY_CCU_* deadlocked.
     const bool stages_exclude_ccu =
+        !is_explicit_untracked &&
         (src_stages != 0u && dst_stages != 0u) &&
         ((src_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) == 0u) &&
         ((dst_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) == 0u);
@@ -1140,17 +1156,20 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     bool want_ccu_clean_color =
         eff_clean_ccu && has_dirty_ccu_color && !barrier_ccu_flushed_ &&
         (!fast_ccu ||
+         is_explicit_untracked ||
          color_multi_mrt_incoherent ||
          (dst_has_non_ccu_color &&
           (src_stages == 0u || (src_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_BLIT)) != 0u)));
     bool want_ccu_clean_depth =
         eff_clean_ccu && has_dirty_ccu_depth && !barrier_ccu_flushed_ &&
         (!fast_ccu ||
+         is_explicit_untracked ||
          (dst_has_non_ccu_depth &&
           (src_stages == 0u || (src_stages & (NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) != 0u)));
     bool want_ccu_clean_blit =
         eff_clean_ccu && has_dirty_blit && !barrier_ccu_flushed_ &&
         (!fast_ccu ||
+         is_explicit_untracked ||
          (dst_has_non_ccu_color &&
           (src_stages == 0u || (src_stages & NM_STAGE_BLIT) != 0u)));
     bool want_ccu_clean = want_ccu_clean_color || want_ccu_clean_depth || want_ccu_clean_blit;

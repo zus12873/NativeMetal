@@ -6755,12 +6755,12 @@ impl CommandPlan {
                         ]
                     } else if cs_tex_scope && cur_pass_id == 0 && !disable_cs_tex_mb {
                         // Compute encoder memoryBarrierWithScope/Resources including textures/heaps:
-                        // tag [COMPUTE, COMPUTE, 1u|2u] so A740 takes L2 UCHE Fast Path A when no
-                        // CCU/Blit/CP writes are dirty, while A750 and dirty-CCU paths still flush.
+                        // tag [COMPUTE, COMPUTE, 1|2|32] (bit 5 = untracked explicit scope so dirty
+                        // CCU still flushes conservatively, while clean-CCU A740 takes Fast Path A).
                         [
                             u64::from(stage_mask::COMPUTE),
                             u64::from(stage_mask::COMPUTE),
-                            1u64 | 2u64,
+                            1u64 | 2u64 | 32u64,
                             0,
                             0,
                         ]
@@ -9952,9 +9952,9 @@ mod occlusion_query_tests {
             c.opcode == CommandOpcode::Barrier as u16
                 && c.inline_args[0] as u32 == stage_mask::COMPUTE
                 && c.inline_args[1] as u32 == stage_mask::COMPUTE
-                && c.inline_args[2] == (1 | 2)
+                && c.inline_args[2] == (1 | 2 | 32)
         });
-        assert!(has_cs_tex_mb, "cs_tex_scope ExplicitBarrier must emit [COMPUTE, COMPUTE, 1|2]");
+        assert!(has_cs_tex_mb, "cs_tex_scope ExplicitBarrier must emit [COMPUTE, COMPUTE, 1|2|32]");
 
         let has_ind_clean = cmds.iter().any(|c| {
             c.opcode == CommandOpcode::Barrier as u16

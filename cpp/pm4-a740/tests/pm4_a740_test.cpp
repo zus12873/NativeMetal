@@ -17007,14 +17007,16 @@ int main(int argc, char **argv) {
                 assert(count_ev7_br(out.words, CACHE_INVALIDATE7) == 2u);
             }
 
-            // Safety invariant: when CCU color IS dirty, FRAGMENT -> COMPUTE with texture hint MUST flush/inv!
+            // Safety invariant: when CCU color IS dirty, untracked explicit barrier (bit 5 = 32u)
+            // MUST flush CCU + invalidate UCHE; hazard-tracked SP->SP ((hints & 32u) == 0) preserves
+            // NM_DIRTY_CCU_COLOR for the unrelated RT while taking Fast Path A!
             nm::pm4::IbWriter w2(lim);
             assert(w2.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
             assert(w2.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
             assert(w2.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
             w2.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR);
             assert(w2.emit_a740_barrier_ex(true, true, true,
-                                           NM_STAGE_FRAGMENT, NM_STAGE_COMPUTE, 1u) == NM_EMIT_OK);
+                                           NM_STAGE_FRAGMENT, NM_STAGE_COMPUTE, 1u | 32u) == NM_EMIT_OK);
             nm::pm4::SegmentedBatch out2;
             assert(w2.finish(out2) == NM_EMIT_OK);
             assert(count_ev7_br(out2.words, CACHE_INVALIDATE7) == 2u);
@@ -17100,8 +17102,13 @@ int main(int argc, char **argv) {
             }
         }
 
-        // 2. Safety invariant: dirty CCU Color on A740 MUST block UBWC4 Fast Path A & emit CCU_CLEAN + CACHE_INVALIDATE7.
+        // 2. Safety invariant:
+        //    2a. Untracked explicit barrier (bit 5 = 32u) with dirty CCU Color MUST clean CCU + invalidate UCHE
+        //        AND clear NM_DIRTY_CCU_COLOR (no deadlock!).
+        //    2b. Hazard-tracked SP->SP barrier (bit 5 = 0) with unrelated dirty CCU Color takes Fast Path A
+        //        while preserving NM_DIRTY_CCU_COLOR so a subsequent COLOR_OUTPUT -> FRAGMENT barrier cleans it!
         {
+            const bool hazard_sp_disabled = env_off("NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC");
             nm::pm4::IbLimits lim{};
             lim.emit_ib1_preamble = false;
             lim.chip_id = NM_ADRENO740_CHIP_ID;
@@ -17112,10 +17119,40 @@ int main(int argc, char **argv) {
             w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR | nm::pm4::IbWriter::NM_DIRTY_IMAGE_WRITE);
             assert(!w.is_pure_uche_or_image_dirty());
             assert(w.emit_a740_barrier_ex(true, true, true,
-                                          NM_STAGE_COMPUTE, NM_STAGE_COMPUTE, 1u | 2u) == NM_EMIT_OK);
+                                          NM_STAGE_COMPUTE, NM_STAGE_COMPUTE, 1u | 2u | 32u) == NM_EMIT_OK);
+            if (!fast_sync_disabled) {
+                assert((w.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR) == 0u);
+            }
             nm::pm4::SegmentedBatch out;
             assert(w.finish(out) == NM_EMIT_OK);
             assert(count_ev7_bs(out.words, CACHE_INVALIDATE7) == 2u);
+            if (!fast_sync_disabled) {
+                assert(count_ev7_bs(out.words, CCU_CLEAN_COLOR) == 2u);
+            }
+
+            // 2b: hazard-tracked SP->SP with unrelated dirty CCU Color
+            nm::pm4::IbWriter wh(lim);
+            assert(wh.ensure_budget(128, 0, 0, 0) == NM_EMIT_OK);
+            assert(wh.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            assert(wh.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            wh.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR | nm::pm4::IbWriter::NM_DIRTY_IMAGE_WRITE);
+            assert(wh.emit_a740_barrier_ex(true, true, true,
+                                           NM_STAGE_COMPUTE, NM_STAGE_COMPUTE, 1u | 2u) == NM_EMIT_OK);
+            if (!fast_sync_disabled && !ubwc_uche_disabled && !hazard_sp_disabled) {
+                // Fast Path A taken AND NM_DIRTY_CCU_COLOR preserved for unrelated RT!
+                assert((wh.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR) != 0u);
+                // Now unrelated RT is read by FRAGMENT (src=COLOR_OUTPUT) -> MUST clean CCU Color!
+                assert(wh.emit_a740_barrier_ex(true, true, true,
+                                               NM_STAGE_COLOR_OUTPUT, NM_STAGE_FRAGMENT, 1u | 2u) == NM_EMIT_OK);
+                assert((wh.dirty_domains() & nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR) == 0u);
+            }
+            nm::pm4::SegmentedBatch outh;
+            assert(wh.finish(outh) == NM_EMIT_OK);
+            if (!fast_sync_disabled && !ubwc_uche_disabled && !hazard_sp_disabled) {
+                assert(count_pkt7_bs(outh.words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) == 1u);
+                assert(count_ev7_bs(outh.words, CACHE_INVALIDATE7) == 2u); // 1 init + 1 COLOR_OUTPUT->FRAGMENT
+                assert(count_ev7_bs(outh.words, CCU_CLEAN_COLOR) == 2u);   // 1 init + 1 COLOR_OUTPUT->FRAGMENT
+            }
         }
 
         // 3. A750 isolation: A750 MUST NOT take UBWC4 Fast Path A (preserves ubwc_coherency_quirk).
