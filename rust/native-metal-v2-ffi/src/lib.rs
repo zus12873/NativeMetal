@@ -479,11 +479,19 @@ struct DeviceInner {
     #[allow(dead_code)]
     prof_multi_cs_us: f64,
     #[allow(dead_code)]
+    prof_multi_cs_ind_us: f64,
+    #[allow(dead_code)]
+    prof_multi_blit_us: f64,
+    #[allow(dead_code)]
     prof_multi_gmem_cnt: u32,
     #[allow(dead_code)]
     prof_multi_sys_cnt: u32,
     #[allow(dead_code)]
     prof_multi_cs_cnt: u32,
+    #[allow(dead_code)]
+    prof_multi_cs_ind_cnt: u32,
+    #[allow(dead_code)]
+    prof_multi_blit_cnt: u32,
     #[allow(dead_code)]
     prof_multi_draws: u32,
     #[allow(dead_code)]
@@ -1046,9 +1054,13 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             prof_multi_gmem_us: 0.0,
             prof_multi_sys_us: 0.0,
             prof_multi_cs_us: 0.0,
+            prof_multi_cs_ind_us: 0.0,
+            prof_multi_blit_us: 0.0,
             prof_multi_gmem_cnt: 0,
             prof_multi_sys_cnt: 0,
             prof_multi_cs_cnt: 0,
+            prof_multi_cs_ind_cnt: 0,
+            prof_multi_blit_cnt: 0,
             prof_multi_draws: 0,
             prof_multi_bar: 0,
             prof_multi_report: String::new(),
@@ -8231,9 +8243,13 @@ fn batch_commit_impl(
                             g.prof_multi_gmem_us = 0.0;
                             g.prof_multi_sys_us = 0.0;
                             g.prof_multi_cs_us = 0.0;
+                            g.prof_multi_cs_ind_us = 0.0;
+                            g.prof_multi_blit_us = 0.0;
                             g.prof_multi_gmem_cnt = 0;
                             g.prof_multi_sys_cnt = 0;
                             g.prof_multi_cs_cnt = 0;
+                            g.prof_multi_cs_ind_cnt = 0;
+                            g.prof_multi_blit_cnt = 0;
                             g.prof_multi_draws = 0;
                             g.prof_multi_bar = 0;
                             g.prof_multi_report.clear();
@@ -9105,6 +9121,8 @@ fn batch_commit_impl(
                     let mut sum_rp_gmem = 0.0f64;
                     let mut sum_rp_sys = 0.0f64;
                     let mut sum_cs = 0.0f64;
+                    let mut sum_cs_ind = 0.0f64;
+                    let mut sum_blit = 0.0f64;
                     let mut total_draws = 0u32;
                     let mut total_bar = 0u32;
                     for e in &entries {
@@ -9114,15 +9132,17 @@ fn batch_commit_impl(
                             1 => { sum_rp_gmem += us; total_draws += e.draws as u32; }
                             2 => { sum_rp_sys += us; total_draws += e.draws as u32; }
                             3 => { sum_cs += us; }
+                            4 => { sum_blit += us; }
+                            5 => { sum_cs_ind += us; }
                             _ => {}
                         }
                     }
-                    let sum_passes = sum_rp_gmem + sum_rp_sys + sum_cs;
+                    let sum_passes = sum_rp_gmem + sum_rp_sys + sum_cs + sum_cs_ind + sum_blit;
                     let mut report = String::with_capacity(4096);
                     use std::fmt::Write as _;
                     let _ = writeln!(
                         report,
-                        "[NM-PROF pid={} sub=#{} fence={}] total={:.2}ms (gmem={:.2}ms sys={:.2}ms cs={:.2}ms other={:.2}ms) entries={} slots={} draws={} bar={}",
+                        "[NM-PROF pid={} sub=#{} fence={}] total={:.2}ms (gmem={:.2}ms sys={:.2}ms cs={:.2}ms csind={:.2}ms blit={:.2}ms other={:.2}ms) entries={} slots={} draws={} bar={}",
                         std::process::id(),
                         prof_submit_id,
                         fence.value,
@@ -9130,6 +9150,8 @@ fn batch_commit_impl(
                         sum_rp_gmem / 1000.0,
                         sum_rp_sys / 1000.0,
                         sum_cs / 1000.0,
+                        sum_cs_ind / 1000.0,
+                        sum_blit / 1000.0,
                         (total_us - sum_passes) / 1000.0,
                         entries.len(),
                         total_slots,
@@ -9148,8 +9170,44 @@ fn batch_commit_impl(
                                 },
                                 2 => if (e.flags & 2) != 0 { "SYS+LRZ" } else { "SYSMEM" },
                                 3 => "COMPUTE",
+                                4 => match e.c0_fmt {
+                                    20 => "BLIT_FILL",
+                                    21 => "BLIT_CBUF",
+                                    22 => "BLIT_B2T",
+                                    23 => "BLIT_T2B",
+                                    24 => "BLIT_CTEX",
+                                    25 => "BLIT_CLRT",
+                                    26 => "BLIT_MIPS",
+                                    _ => "BLIT",
+                                },
+                                5 => "CS_IND",
                                 _ => "OTHER",
                             };
+                            if e.kind == 4 {
+                                let extra = if e.c0_fmt == 21 {
+                                    format!("bytes={} {}", e.width, if (e.flags & 1) != 0 { "UNALIGN64" } else { "mod64ok" })
+                                } else if e.c0_fmt == 20 {
+                                    format!("bytes={}", e.width)
+                                } else {
+                                    format!("{}x{} fmt=f{} d/m={}", e.width, e.height, e.ds_fmt, e.draws)
+                                };
+                                let _ = writeln!(
+                                    report,
+                                    "  #{:02} {:10} {:36} bar={} -> {:7.1} us",
+                                    idx, kind_s, extra, e.barriers_before, us
+                                );
+                                continue;
+                            }
+                            if e.kind == 5 {
+                                let _ = writeln!(
+                                    report,
+                                    "  #{:02} {:10} local={}x{}x{} {:22} bar={} -> {:7.1} us",
+                                    idx, kind_s, e.width, e.height, e.draws,
+                                    if (e.flags & 1) != 0 { "SCRATCH_M2M" } else { "direct16B" },
+                                    e.barriers_before, us
+                                );
+                                continue;
+                            }
                             let c0_lay = if (e.flags & 8) != 0 { "UBWC" } else if (e.flags & 16) != 0 { "T63" } else { "LIN" };
                             let ds_s = if (e.flags & 4) != 0 {
                                 format!("ds=f{}/{}{}{}", e.ds_fmt, if (e.flags & 32) != 0 { "U" } else { "T" }, if (e.flags & 64) != 0 { "L" } else { "" }, if (e.flags & 128) != 0 { "S" } else { "" })
@@ -9196,11 +9254,15 @@ fn batch_commit_impl(
                             g2.prof_multi_gmem_us += sum_rp_gmem;
                             g2.prof_multi_sys_us += sum_rp_sys;
                             g2.prof_multi_cs_us += sum_cs;
+                            g2.prof_multi_cs_ind_us += sum_cs_ind;
+                            g2.prof_multi_blit_us += sum_blit;
                             for e in &entries {
                                 match e.kind {
                                     1 => g2.prof_multi_gmem_cnt += 1,
                                     2 => g2.prof_multi_sys_cnt += 1,
                                     3 => g2.prof_multi_cs_cnt += 1,
+                                    4 => g2.prof_multi_blit_cnt += 1,
+                                    5 => g2.prof_multi_cs_ind_cnt += 1,
                                     _ => {}
                                 }
                             }
@@ -9208,9 +9270,9 @@ fn batch_commit_impl(
                             g2.prof_multi_bar += total_bar;
                             g2.prof_multi_report.push_str(&report);
                             if g2.prof_multi_remaining == 0 {
-                                let sum_all = g2.prof_multi_gmem_us + g2.prof_multi_sys_us + g2.prof_multi_cs_us;
+                                let sum_all = g2.prof_multi_gmem_us + g2.prof_multi_sys_us + g2.prof_multi_cs_us + g2.prof_multi_cs_ind_us + g2.prof_multi_blit_us;
                                 let header = format!(
-                                    "[NM-PROF-MULTI pid={} submits={}/{}] total={:.2}ms (gmem={:.2}ms/{} sys={:.2}ms/{} cs={:.2}ms/{} other={:.2}ms) draws={} bar={}\n",
+                                    "[NM-PROF-MULTI pid={} submits={}/{}] total={:.2}ms (gmem={:.2}ms/{} sys={:.2}ms/{} cs={:.2}ms/{} csind={:.2}ms/{} blit={:.2}ms/{} other={:.2}ms) draws={} bar={}\n",
                                     std::process::id(),
                                     g2.prof_multi_submits,
                                     g2.prof_multi_target,
@@ -9221,6 +9283,10 @@ fn batch_commit_impl(
                                     g2.prof_multi_sys_cnt,
                                     g2.prof_multi_cs_us / 1000.0,
                                     g2.prof_multi_cs_cnt,
+                                    g2.prof_multi_cs_ind_us / 1000.0,
+                                    g2.prof_multi_cs_ind_cnt,
+                                    g2.prof_multi_blit_us / 1000.0,
+                                    g2.prof_multi_blit_cnt,
                                     (g2.prof_multi_total_us - sum_all) / 1000.0,
                                     g2.prof_multi_draws,
                                     g2.prof_multi_bar

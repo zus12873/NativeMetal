@@ -194,7 +194,7 @@ void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state);
 
 /* Optional per-pass hardware CP_ALWAYS_ON_COUNTER profiler (zero overhead when unarmed). */
 typedef struct NmPm4PassProfileEntry {
-    uint32_t kind;        /* 1=RP_GMEM, 2=RP_SYSMEM, 3=COMPUTE, 4=BLIT */
+    uint32_t kind;        /* 1=RP_GMEM, 2=RP_SYSMEM, 3=COMPUTE, 4=BLIT, 5=COMPUTE_INDIRECT */
     uint32_t width;
     uint32_t height;
     uint16_t draws;

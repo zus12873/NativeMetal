@@ -16003,6 +16003,180 @@ int main(int argc, char **argv) {
         }
         std::printf("PASS: GLES LineLoop/TriangleFan + OpenGL [-1,1] Z-clip + vp_xform_disable PM4\n");
     }
+    {
+        // Track A Phase 2: Empty-pass elision, 0-draw LINEAR multi-tile SYSMEM demote,
+        // and P0-1 BLIT (kind=4) / CS_IND (kind=5) profiler buckets.
+        auto make_empty_1024_rp = [](uint32_t load_act, uint32_t store_act) {
+            NmRenderPassBeginPayload rp{};
+            rp.render_width = 1024;
+            rp.render_height = 1024;
+            rp.sample_count = 1;
+            rp.render_mode = NM_RENDER_MODE_GMEM;
+            rp.color_count = 3;
+            for (uint32_t k = 0; k < 3u; ++k) {
+                rp.colors[k].va = 0x30000000ULL + static_cast<uint64_t>(k) * 0x400000ULL;
+                rp.colors[k].size_bytes = 0x400000ULL;
+                rp.colors[k].width = 1024;
+                rp.colors[k].height = 1024;
+                rp.colors[k].stride_bytes = 1024u * 4u;
+                rp.colors[k].pixel_format = NM_FMT_RGBA8_UNORM;
+                rp.colors[k].layout = NM_LAYOUT_LINEAR;
+                rp.colors[k].load_action = load_act;
+                rp.colors[k].store_action = store_act;
+            }
+            rp.has_depth_stencil = 1;
+            rp.depth_stencil.va = 0x31000000ULL;
+            rp.depth_stencil.size_bytes = 0x200000ULL;
+            rp.depth_stencil.width = 1024;
+            rp.depth_stencil.height = 1024;
+            rp.depth_stencil.stride_bytes = 1024u * 2u;
+            rp.depth_stencil.pixel_format = NM_FMT_DEPTH16_UNORM;
+            rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+            rp.depth_stencil.load_action = load_act;
+            rp.depth_stencil.store_action = store_act;
+            return rp;
+        };
+        auto has_pkt7 = [](const std::vector<uint32_t> &words, uint8_t op) -> bool {
+            size_t i = 0;
+            while (i < words.size()) {
+                uint32_t h = words[i];
+                uint32_t type = h >> 28;
+                if (type == 7u) {
+                    uint8_t cur_op = static_cast<uint8_t>((h >> 16) & 0x7Fu);
+                    uint32_t cnt = h & 0x7FFFu;
+                    if (cur_op == op) return true;
+                    i += 1u + cnt;
+                } else if (type == 4u) {
+                    uint32_t cnt = h & 0x7Fu;
+                    i += 1u + cnt;
+                } else {
+                    ++i;
+                }
+            }
+            return false;
+        };
+        // 1. Pure 0-draw LOAD+STORE pass -> completely elided (zero CP_BLIT / CP_SET_MARKER).
+        {
+            NmRenderPassBeginPayload rp = make_empty_1024_rp(NM_LOAD_ACTION_LOAD, NM_STORE_ACTION_STORE);
+            std::vector<uint8_t> payload(sizeof(rp));
+            std::memcpy(payload.data(), &rp, sizeof(rp));
+            std::vector<NmCommandRecord> cmds(2);
+            cmds[0].opcode = NM_CMD_BEGIN_PASS;
+            cmds[0].inline_args[0] = 1;
+            cmds[0].payload_offset = 0;
+            cmds[0].payload_bytes = static_cast<uint32_t>(sizeof(rp));
+            cmds[1].opcode = NM_CMD_END_PASS;
+            cmds[1].inline_args[0] = 1;
+            auto bytes = build_batch(1, cmds, {}, {}, {}, payload);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::SegmentedBatch out;
+            assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), 1, lim, out) == NM_EMIT_OK);
+            assert(!has_pkt7(out.words, static_cast<uint8_t>(CP_BLIT)));
+            assert(!has_pkt7(out.words, static_cast<uint8_t>(CP_SET_MARKER)));
+        }
+        // 2. 0-draw LOAD+STORE pass WITH inner NM_CMD_BARRIER -> NOT elided.
+        {
+            NmRenderPassBeginPayload rp = make_empty_1024_rp(NM_LOAD_ACTION_LOAD, NM_STORE_ACTION_STORE);
+            std::vector<uint8_t> payload(sizeof(rp));
+            std::memcpy(payload.data(), &rp, sizeof(rp));
+            std::vector<NmCommandRecord> cmds(3);
+            cmds[0].opcode = NM_CMD_BEGIN_PASS;
+            cmds[0].inline_args[0] = 1;
+            cmds[0].payload_offset = 0;
+            cmds[0].payload_bytes = static_cast<uint32_t>(sizeof(rp));
+            cmds[1].opcode = NM_CMD_BARRIER;
+            cmds[1].flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            cmds[2].opcode = NM_CMD_END_PASS;
+            cmds[2].inline_args[0] = 1;
+            auto bytes = build_batch(1, cmds, {}, {}, {}, payload);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::SegmentedBatch out;
+            assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), 1, lim, out) == NM_EMIT_OK);
+            assert(has_pkt7(out.words, static_cast<uint8_t>(CP_SET_MARKER)));
+        }
+        // 3. 0-draw CLEAR+STORE multi-tile LINEAR pass on A740 -> NOT elided, demoted to SYSMEM A2D clear.
+        {
+            NmRenderPassBeginPayload rp = make_empty_1024_rp(NM_LOAD_ACTION_CLEAR, NM_STORE_ACTION_STORE);
+            std::vector<uint8_t> payload(sizeof(rp));
+            std::memcpy(payload.data(), &rp, sizeof(rp));
+            std::vector<NmCommandRecord> cmds(2);
+            cmds[0].opcode = NM_CMD_BEGIN_PASS;
+            cmds[0].inline_args[0] = 1;
+            cmds[0].payload_offset = 0;
+            cmds[0].payload_bytes = static_cast<uint32_t>(sizeof(rp));
+            cmds[1].opcode = NM_CMD_END_PASS;
+            cmds[1].inline_args[0] = 1;
+            auto bytes = build_batch(1, cmds, {}, {}, {}, payload);
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::SegmentedBatch out;
+            nm_pm4_a740_profile_arm(0x40000000ULL, 64u);
+            assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), 1, lim, out) == NM_EMIT_OK);
+            NmPm4PassProfileEntry entries[8]{};
+            uint32_t ts_total = 0, bs = 0, be = 0;
+            uint32_t n = nm_pm4_a740_profile_take(entries, 8u, &ts_total, &bs, &be);
+            assert(n == 1u);
+            assert(entries[0].kind == 2u); // SYSMEM (not GMEM!)
+            assert(has_pkt7(out.words, static_cast<uint8_t>(CP_BLIT)));
+        }
+        // 4. P0-1 BLIT (kind=4) and CS_IND (kind=5) profiler buckets.
+        {
+            std::vector<NmResourceDescriptor> ress(4);
+            ress[0] = make_res(1, NM_RES_SHADER_BINARY, 0x20000000ULL, 4096, 1);
+            ress[1] = make_res(2, NM_RES_BUFFER, 0x20010000ULL, 4096, 1);
+            ress[2] = make_res(3, NM_RES_BUFFER, 0x20020000ULL, 4096, 1);
+            ress[3] = make_res(4, NM_RES_BUFFER, 0x20030000ULL, 4096, 1);
+            std::vector<NmCommandRecord> cmds;
+            NmCommandRecord cp{};
+            cp.opcode = NM_CMD_BLIT_COPY_BUFFER;
+            cp.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            cp.resource_start = 1;
+            cp.resource_count = 2;
+            cp.inline_args[0] = ress[1].gpu_addr.va + 4ULL;  // mod-64 mismatch vs dst
+            cp.inline_args[1] = ress[2].gpu_addr.va;
+            cp.inline_args[2] = 256ULL;
+            cmds.push_back(cp);
+            NmCommandRecord pipe{};
+            pipe.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+            pipe.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            pipe.resource_start = 0;
+            pipe.resource_count = 1;
+            pipe.inline_args[0] = ress[0].gpu_addr.va;
+            pipe.inline_args[1] = 4;
+            pipe.inline_args[2] = 4;
+            pipe.inline_args[3] = 2;
+            pipe.inline_args[4] = 1;
+            cmds.push_back(pipe);
+            NmCommandRecord ind{};
+            ind.opcode = NM_CMD_DISPATCH_COMPUTE_INDIRECT;
+            ind.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ind.resource_start = 1;
+            ind.resource_count = 3;
+            ind.inline_args[0] = ress[1].gpu_addr.va + 4ULL; // unaligned -> scratch_copy
+            ind.inline_args[1] = 8ULL | (4ULL << 32u);
+            ind.inline_args[2] = 2ULL | (4ULL << 32u); // valid num_wg_constid
+            ind.inline_args[3] = 0ULL;
+            ind.inline_args[4] = ress[3].gpu_addr.va;
+            cmds.push_back(ind);
+            auto bytes = build_batch(1, cmds, ress, {}, {}, {});
+            nm::pm4::IbLimits lim{};
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::SegmentedBatch out;
+            nm_pm4_a740_profile_arm(0x40000000ULL, 64u);
+            assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), 1, lim, out) == NM_EMIT_OK);
+            NmPm4PassProfileEntry entries[8]{};
+            uint32_t ts_total = 0, bs = 0, be = 0;
+            uint32_t n = nm_pm4_a740_profile_take(entries, 8u, &ts_total, &bs, &be);
+            assert(n == 2u);
+            assert(entries[0].kind == 4u && entries[0].c0_fmt == NM_CMD_BLIT_COPY_BUFFER &&
+                   entries[0].width == 256u && entries[0].flags == 1u);
+            assert(entries[1].kind == 5u && entries[1].width == 8u &&
+                   entries[1].height == 4u && entries[1].draws == 2u && entries[1].flags == 1u);
+        }
+        std::printf("PASS: Track A empty-pass elision, 0-draw LINEAR SYSMEM demote, and BLIT/CS_IND P0-1 profiling\n");
+    }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }
