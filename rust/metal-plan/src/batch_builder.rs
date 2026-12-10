@@ -534,6 +534,9 @@ enum PlannedOp {
     },
     FenceSync {
         is_signal: bool,
+        src_stages: u32,
+        dst_stages: u32,
+        res_hints: u32,
     },
     ExplicitBarrier {
         flush_cache: bool,
@@ -541,6 +544,9 @@ enum PlannedOp {
         fb_fetch_only: bool,
         cs_buf_only: bool,
         cs_tex_scope: bool,
+        src_stages: u32,
+        dst_stages: u32,
+        res_hints: u32,
     },
     WriteTimestamp {
         dst: NmResourceToken,
@@ -732,6 +738,14 @@ impl CommandPlan {
     }
 
     /// Rule 3: Explicit `useResource` / `useHeap` residency declaration.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+            && self.explicit_leases.is_empty()
+            && self.active_pass_id == 0
+            && self.active_pass_desc.is_none()
+    }
+
     pub fn use_resource(&mut self, token: NmResourceToken, access_mask: u32) {
         self.explicit_leases.add(token, access_mask);
         if self.active_pass_id != 0 {
@@ -2420,7 +2434,22 @@ impl CommandPlan {
     /// Phase 3 Layer 7: Encode `MTLFence` `updateFence:` (`is_signal=true`) or `waitForFence:` (`is_signal=false`),
     /// legal both inside and outside a render pass.
     pub fn fence_sync(&mut self, is_signal: bool) {
-        self.ops.push(PlannedOp::FenceSync { is_signal });
+        self.fence_sync_scoped(is_signal, 0, 0, 0);
+    }
+
+    pub fn fence_sync_scoped(
+        &mut self,
+        is_signal: bool,
+        src_stages: u32,
+        dst_stages: u32,
+        res_hints: u32,
+    ) {
+        self.ops.push(PlannedOp::FenceSync {
+            is_signal,
+            src_stages,
+            dst_stages,
+            res_hints,
+        });
     }
 
     pub fn explicit_barrier(&mut self, flush_cache: bool, invalidate_cache: bool) {
@@ -2466,6 +2495,29 @@ impl CommandPlan {
             fb_fetch_only,
             cs_buf_only,
             cs_tex_scope,
+            src_stages: 0,
+            dst_stages: 0,
+            res_hints: 0,
+        });
+    }
+
+    pub fn explicit_barrier_stages(
+        &mut self,
+        flush_cache: bool,
+        invalidate_cache: bool,
+        src_stages: u32,
+        dst_stages: u32,
+        res_hints: u32,
+    ) {
+        self.ops.push(PlannedOp::ExplicitBarrier {
+            flush_cache,
+            invalidate_cache,
+            fb_fetch_only: false,
+            cs_buf_only: false,
+            cs_tex_scope: false,
+            src_stages,
+            dst_stages,
+            res_hints,
         });
     }
 
@@ -6712,12 +6764,18 @@ impl CommandPlan {
                         });
                     }
                 }
-                PlannedOp::FenceSync { is_signal } => {
+                PlannedOp::FenceSync {
+                    is_signal,
+                    src_stages,
+                    dst_stages,
+                    res_hints,
+                } => {
                     let opcode = if is_signal {
                         CommandOpcode::SignalFence
                     } else {
                         CommandOpcode::WaitFence
                     };
+                    let packed_stages = u64::from(src_stages) | (u64::from(dst_stages) << 32);
                     commands.push(NmCommandRecord {
                         opcode: opcode as u16,
                         flags: base_flags,
@@ -6726,7 +6784,7 @@ impl CommandPlan {
                         resource_count: 0,
                         payload_offset: 0,
                         payload_bytes: 0,
-                        inline_args: [0, 0, 0, 0, 0],
+                        inline_args: [0, packed_stages, u64::from(res_hints), 0, 0],
                     });
                 }
                 PlannedOp::ExplicitBarrier {
@@ -6735,6 +6793,9 @@ impl CommandPlan {
                     fb_fetch_only,
                     cs_buf_only,
                     cs_tex_scope,
+                    src_stages,
+                    dst_stages,
+                    res_hints,
                 } => {
                     pass_read_synced.clear();
                     let mut bflags = base_flags;
@@ -6761,6 +6822,14 @@ impl CommandPlan {
                             u64::from(stage_mask::COMPUTE),
                             u64::from(stage_mask::COMPUTE),
                             1u64 | 2u64 | 32u64,
+                            0,
+                            0,
+                        ]
+                    } else if !fb_fetch_only && src_stages != 0 && dst_stages != 0 {
+                        [
+                            u64::from(src_stages),
+                            u64::from(dst_stages),
+                            u64::from(res_hints),
                             0,
                             0,
                         ]
@@ -8550,6 +8619,10 @@ impl PreparedSubmit {
     pub fn leases(&self) -> &ResourceLeaseSet {
         &self.leases
     }
+
+    pub fn into_leases(self) -> ResourceLeaseSet {
+        self.leases
+    }
 }
 
 impl BatchLifecycleManager {
@@ -9962,5 +10035,41 @@ mod occlusion_query_tests {
                 && (c.inline_args[2] & 16) != 0
         });
         assert!(has_ind_clean, "DispatchComputeIndirect must tag TOP_OF_PIPE + INDIRECT_READ (16u)");
+    }
+
+    #[test]
+    fn cd88bu_empty_plan_scoped_fence_and_render_barrier() {
+        let reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut empty = CommandPlan::new(88, BackendKind::XnuAdreno, 0, 0);
+        assert!(empty.is_empty());
+
+        empty.fence_sync_scoped(true, stage_mask::COMPUTE, stage_mask::COMPUTE, 1 | 2 | 32);
+        assert!(!empty.is_empty());
+        empty.fence_sync_scoped(false, stage_mask::COMPUTE, stage_mask::COMPUTE, 1 | 2 | 32);
+        empty.explicit_barrier_stages(true, true, stage_mask::VERTEX, stage_mask::FRAGMENT, 4);
+
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = empty.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+
+        let packed_cs = u64::from(stage_mask::COMPUTE) | (u64::from(stage_mask::COMPUTE) << 32);
+        assert!(cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::SignalFence as u16
+                && c.inline_args[0] == 0
+                && c.inline_args[1] == packed_cs
+                && c.inline_args[2] == (1 | 2 | 32)
+        }));
+        assert!(cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::WaitFence as u16
+                && c.inline_args[0] == 0
+                && c.inline_args[1] == packed_cs
+                && c.inline_args[2] == (1 | 2 | 32)
+        }));
+        assert!(cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && c.inline_args[0] as u32 == stage_mask::VERTEX
+                && c.inline_args[1] as u32 == stage_mask::FRAGMENT
+                && c.inline_args[2] == 4
+        }));
     }
 }

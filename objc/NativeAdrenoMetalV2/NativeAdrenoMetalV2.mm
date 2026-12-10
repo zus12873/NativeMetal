@@ -9657,9 +9657,45 @@ static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, f
 @interface NMV2Fence : NMV2Object <MTLFence> {
 @public
     __weak id<MTLDevice> _device;
+    std::atomic<uint32_t> _lastSignalStages;
 }
 @property(copy, nullable) NSString *label;
 @end
+
+static inline uint32_t nm_v2_map_render_fence_stages(MTLRenderStages stages) {
+    if (stages == MTLRenderStageVertex) {
+        return NM_V2_STAGE_VERTEX;
+    }
+    return NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT |
+           NM_V2_STAGE_COLOR_OUTPUT | NM_V2_STAGE_DEPTH_STENCIL;
+}
+
+static inline bool nm_v2_log_fast_sync_objc() {
+    static const bool sLog = []() {
+        const char *e = getenv("NATIVE_METAL_LOG_FAST_SYNC");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sLog;
+}
+
+static std::atomic<uint64_t> g_nm_diag_event_waits{0};
+static std::atomic<uint64_t> g_nm_diag_fence_syncs{0};
+static std::atomic<uint64_t> g_nm_diag_render_mb{0};
+static std::atomic<uint64_t> g_nm_diag_sync_res{0};
+
+static inline void nm_v2_note_sync_diag(std::atomic<uint64_t> &counter, bool forceFirstFew = false) {
+    if (!nm_v2_log_fast_sync_objc()) return;
+    const uint64_t n = counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if ((forceFirstFew && n <= 3u) || (n % 5000u) == 0u) {
+        fprintf(stderr,
+                "[NM-V2 pid=%d] ObjC SyncDiag: event_waits=%llu fence_syncs=%llu render_mb=%llu sync_res=%llu\n",
+                (int)getpid(),
+                (unsigned long long)g_nm_diag_event_waits.load(std::memory_order_relaxed),
+                (unsigned long long)g_nm_diag_fence_syncs.load(std::memory_order_relaxed),
+                (unsigned long long)g_nm_diag_render_mb.load(std::memory_order_relaxed),
+                (unsigned long long)g_nm_diag_sync_res.load(std::memory_order_relaxed));
+    }
+}
 
 @interface NMV2BinaryArchive : NMV2Object <MTLBinaryArchive> {
 @public
@@ -21517,6 +21553,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     // BEFORE submitting to the single-ring A740 hardware queue -> 100% deadlock-free across queues!
     // Never holds any shadow reservation across event waits (#510 P0 #4).
     if (!hasExistingError && waits.count > 0) {
+        nm_v2_note_sync_diag(g_nm_diag_event_waits, true);
         for (NMV2PendingEventOp *w in waits) {
             if (w->_event && ![w->_event _waitForValue:w->_value timeoutSeconds:10.0]) {
                 NMV2_LOCK(self) {
@@ -21712,6 +21749,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                         }
                     }
                 } else if (seg->_kind == kNMV2SegWaitEvent && seg->_waitEvent) {
+                    nm_v2_note_sync_diag(g_nm_diag_event_waits, true);
                     if (![seg->_waitEvent _waitForValue:seg->_waitValue timeoutSeconds:10.0]) {
                         commitRc = NM_V2_ERR_TIMEOUT;
                         hasExistingError = YES;
@@ -23741,7 +23779,14 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
                 }
             }
         }
-        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, 1u);
+        static const bool sDisableSyncResNoInv = []() {
+            const char *e = getenv("NATIVE_METAL_DISABLE_SYNC_RES_NO_INV");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        nm_v2_note_sync_diag(g_nm_diag_sync_res);
+        // GPU -> CPU synchronization only needs dirty GPU writes cleaned to DRAM (flush=1, inv=0);
+        // avoid wiping 2 MiB L2 UCHE unless NATIVE_METAL_DISABLE_SYNC_RES_NO_INV=1 is set.
+        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, sDisableSyncResNoInv ? 1u : 0u);
         if (rc != NM_V2_OK) {
             NMV2_LOCK(_cmdBuf) {
                 if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"synchronizeResource barrier failed");
@@ -25894,14 +25939,20 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)updateFence:(id<MTLFence>)fence {
     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+    NMV2Fence *f = (NMV2Fence *)fence;
+    f->_lastSignalStages.store(NM_V2_STAGE_BLIT, std::memory_order_release);
+    nm_v2_note_sync_diag(g_nm_diag_fence_syncs);
     [_cmdBuf->_retainedObjects addObject:fence];
-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 1u);
+    nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 1u, NM_V2_STAGE_BLIT, 0u, 0u);
     _cmdBuf->_hasGpuCommands = YES;
 }
 - (void)waitForFence:(id<MTLFence>)fence {
     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+    NMV2Fence *f = (NMV2Fence *)fence;
+    const uint32_t src = f->_lastSignalStages.load(std::memory_order_acquire);
+    nm_v2_note_sync_diag(g_nm_diag_fence_syncs);
     [_cmdBuf->_retainedObjects addObject:fence];
-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+    nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 0u, src, NM_V2_STAGE_BLIT, 0u);
     _cmdBuf->_hasGpuCommands = YES;
 }
 @end
@@ -27437,14 +27488,26 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)updateFence:(id<MTLFence>)fence {
     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+    NMV2Fence *f = (NMV2Fence *)fence;
+    f->_lastSignalStages.store(NM_V2_STAGE_COMPUTE, std::memory_order_release);
+    nm_v2_note_sync_diag(g_nm_diag_fence_syncs);
     [_cmdBuf->_retainedObjects addObject:fence];
-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 1u);
+    // Compute writes stay in L2 UCHE coherently (bit 5 = untracked explicit scope so dirty CCU
+    // flushes conservatively while clean-CCU A740 hits Fast Path A WFI+CCHE_INV without L2 wipe;
+    // NM_DIRTY_UCHE_WRITE stays set if a later Blit/Render waitForFence needs DRAM flush).
+    nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 1u, NM_V2_STAGE_COMPUTE, NM_V2_STAGE_COMPUTE,
+                                  1u | 2u | 32u);
     _cmdBuf->_hasGpuCommands = YES;
 }
 - (void)waitForFence:(id<MTLFence>)fence {
     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+    NMV2Fence *f = (NMV2Fence *)fence;
+    const uint32_t src = f->_lastSignalStages.load(std::memory_order_acquire);
+    const uint32_t spStages = NM_V2_STAGE_COMPUTE | NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT;
+    const uint32_t hints = (src != 0u && (src & ~spStages) == 0u) ? (1u | 2u | 32u) : 0u;
+    nm_v2_note_sync_diag(g_nm_diag_fence_syncs);
     [_cmdBuf->_retainedObjects addObject:fence];
-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+    nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 0u, src, NM_V2_STAGE_COMPUTE, hints);
     _cmdBuf->_hasGpuCommands = YES;
 }
 @end
@@ -27741,13 +27804,32 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (!_ended && _cmdBuf && _cmdBuf->_batch) {
         // nm03 OPT-NM1: A fragment-only MTLBarrierScopeRenderTargets barrier (or textureBarrier)
         // synchronizes framebuffer-fetch reads inside GMEM without flushing to DDR (flush_cache=2
-        // -> fb_fetch_only=true). Any general/vertex/buffer/texture barrier stays full SYSMEM flush.
+        // -> fb_fetch_only=true). Non-RenderTargets (Buffers/Textures) barriers pass their exact
+        // Vertex/Fragment stage masks so SP->SP hazards stay UCHE-coherent on A740!
         const BOOL fbFetchOnly =
             (scope == MTLBarrierScopeRenderTargets) &&
             (after == MTLRenderStageFragment) &&
             (before == MTLRenderStageFragment);
+        nm_v2_note_sync_diag(g_nm_diag_render_mb);
         if (![self _flushPendingIndexedDraws]) return;
-        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, fbFetchOnly ? 2u : 1u, 1u);
+        int32_t rc = NM_V2_OK;
+        if (fbFetchOnly) {
+            rc = nm_v2_batch_barrier(_cmdBuf->_batch, 2u, 1u);
+        } else if ((scope & MTLBarrierScopeRenderTargets) == 0 &&
+                   (scope & (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)) != 0) {
+            uint32_t src = 0u;
+            if (after & MTLRenderStageVertex) src |= NM_V2_STAGE_VERTEX;
+            if (after & MTLRenderStageFragment) src |= NM_V2_STAGE_FRAGMENT;
+            if (src == 0u) src = NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT;
+            uint32_t dst = 0u;
+            if (before & MTLRenderStageVertex) dst |= NM_V2_STAGE_VERTEX;
+            if (before & MTLRenderStageFragment) dst |= NM_V2_STAGE_FRAGMENT;
+            if (dst == 0u) dst = NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT;
+            const uint32_t hints = ((scope & MTLBarrierScopeTextures) != 0) ? (1u | 2u | 32u) : 4u;
+            rc = nm_v2_batch_barrier_scoped(_cmdBuf->_batch, 1u, 1u, src, dst, hints);
+        } else {
+            rc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, 1u);
+        }
         if (rc != NM_V2_OK) {
             [self _recordError:rc message:@"render memoryBarrier failed"];
             return;
@@ -29705,19 +29787,34 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     [self useHeaps:heaps count:count stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
 }
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
-    (void)stages;
     if (_ended || ![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+    NMV2Fence *f = (NMV2Fence *)fence;
+    const uint32_t src = nm_v2_map_render_fence_stages(stages);
+    f->_lastSignalStages.store(src, std::memory_order_release);
+    nm_v2_note_sync_diag(g_nm_diag_fence_syncs);
     [_cmdBuf->_retainedObjects addObject:fence];
-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 1u);
+    if (src == NM_V2_STAGE_VERTEX) {
+        nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 1u, NM_V2_STAGE_VERTEX, NM_V2_STAGE_VERTEX,
+                                      1u | 2u | 32u);
+    } else {
+        nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 1u, src, 0u, 0u);
+    }
     _cmdBuf->_hasGpuCommands = YES;
 }
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {
-    (void)stages;
     if (_ended || ![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+    NMV2Fence *f = (NMV2Fence *)fence;
+    const uint32_t src = f->_lastSignalStages.load(std::memory_order_acquire);
+    const uint32_t dst = nm_v2_map_render_fence_stages(stages);
+    const uint32_t spStages = NM_V2_STAGE_COMPUTE | NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT;
+    const uint32_t hints = (src != 0u && (src & ~spStages) == 0u && (dst & ~spStages) == 0u)
+        ? (1u | 2u | 32u)
+        : 0u;
+    nm_v2_note_sync_diag(g_nm_diag_fence_syncs);
     [_cmdBuf->_retainedObjects addObject:fence];
-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+    nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 0u, src, dst, hints);
     _cmdBuf->_hasGpuCommands = YES;
 }
 
@@ -37006,6 +37103,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 - (id<MTLFence>)newFence {
     NMV2Fence *f = [[NMV2Fence alloc] init];
     f->_device = (id<MTLDevice>)self;
+    f->_lastSignalStages.store(0u, std::memory_order_relaxed);
     return f;
 }
 

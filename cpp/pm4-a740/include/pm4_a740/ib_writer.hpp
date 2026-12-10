@@ -275,6 +275,7 @@ public:
                (dirty_domains_ & ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE)) == 0u;
     }
     [[nodiscard]] bool barrier_wfi_done() const { return barrier_wfi_done_; }
+    [[nodiscard]] bool last_pkt_was_wfi() const { return last_pkt_was_wfi_; }
 
     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
@@ -306,6 +307,12 @@ public:
     // (Mesa tu_cmd_buffer.cc:5908-5960, 6182-6215): WFI + CACHE_INVALIDATE7 + WFI
     // (zero CCU_CLEAN_COLOR, zero DDR flush).
     NmEmitStatus emit_a740_gmem_fb_fetch_barrier();
+
+    // A740 final-segment end-of-submit sync (pairs with NativeAdrenoRing::emitFramedFence which
+    // already executes CCU_INVALIDATE_DEPTH + CCU_INVALIDATE_COLOR + BV/BR CACHE_CLEAN + IRQ):
+    // cleans ONLY dirty CCU/Blit lines (+ WMW + WFI before kernel CCU_INVALIDATE_*), drains any
+    // pending CP_MEM_WRITE/CP_REG_TO_MEM/LRZ_FLUSH, and emits 0 packets for pure-UCHE compute!
+    NmEmitStatus emit_a740_submit_end_sync();
 
     // Emit mandatory Adreno 740/750 static non-context + context init
     // once per IB1 segment (matching Mesa 85fda3b36405 tu_init_hw/fd6_emit_restore).
@@ -349,7 +356,7 @@ private:
     }
 
     NmEmitStatus open_segment(bool is_continuation);
-    NmEmitStatus close_current_segment(bool emit_post_barrier);
+    NmEmitStatus close_current_segment(bool emit_post_barrier, bool is_final_segment = false);
     NmEmitStatus claim_ib1_words(uint32_t count);
     void append_claimed_words(const uint32_t *words, uint32_t count);
     void reset_barrier_state() {
@@ -359,6 +366,7 @@ private:
         barrier_ccu_invalidated_ = false;
         barrier_cche_invalidated_ = false;
         barrier_wfi_done_ = false;
+        last_pkt_was_wfi_ = false;
     }
     uint32_t current_segment_dwords() const;
     uint32_t current_segment_ib2_dwords() const;
@@ -376,7 +384,10 @@ private:
     bool barrier_ccu_invalidated_ = false;
     bool barrier_cche_invalidated_ = false;
     bool barrier_wfi_done_ = false;
+    bool last_pkt_was_wfi_ = false;
     bool ccu_color_multi_mrt_or_layered_ = false;
+    bool seg_had_cp_reg_to_mem_ = false;
+    bool seg_had_lrz_flush_ = false;
     uint32_t dirty_domains_ = NM_DIRTY_ALL;
     uint32_t current_segment_ib2_dwords_ = 0;
     uint32_t active_pass_id_ = 0;

@@ -640,7 +640,21 @@ int32_t nm_v2_batch_write_timestamp(NmV2CommandBatch *batch, uint64_t dst_id, ui
 int32_t nm_v2_batch_wait_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,
                                uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset,
                                uint64_t value, uint32_t gpu_poll);
+/* Stage masks matching schema/include/native_metal/fence_contract.h (NmStageMask). */
+#define NM_V2_STAGE_TOP_OF_PIPE   (1u << 0)
+#define NM_V2_STAGE_VERTEX        (1u << 1)
+#define NM_V2_STAGE_FRAGMENT      (1u << 2)
+#define NM_V2_STAGE_COMPUTE       (1u << 3)
+#define NM_V2_STAGE_BLIT          (1u << 4)
+#define NM_V2_STAGE_COLOR_OUTPUT  (1u << 5)
+#define NM_V2_STAGE_DEPTH_STENCIL (1u << 6)
+#define NM_V2_STAGE_HOST          (1u << 7)
+#define NM_V2_STAGE_ALL_COMMANDS  0xFFu
+
 int32_t nm_v2_batch_fence_sync(NmV2CommandBatch *batch, uint32_t is_signal);
+int32_t nm_v2_batch_fence_sync_scoped(NmV2CommandBatch *batch, uint32_t is_signal,
+                                      uint32_t src_stages, uint32_t dst_stages,
+                                      uint32_t res_hints);
 int32_t nm_v2_batch_begin_render_pass_mrt(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
                                           const NmV2RenderAttachmentDesc *resolves_8,
                                           uint32_t resolve_mask);
@@ -1026,6 +1040,9 @@ int32_t nm_v2_batch_dispatch_compute_indirect_ex2(NmV2CommandBatch *batch,
                                                   uint64_t scratch_offset);
 int32_t nm_v2_batch_barrier(NmV2CommandBatch *batch, uint32_t flush_cache,
                             uint32_t invalidate_cache);
+int32_t nm_v2_batch_barrier_scoped(NmV2CommandBatch *batch, uint32_t flush_cache,
+                                   uint32_t invalidate_cache, uint32_t src_stages,
+                                   uint32_t dst_stages, uint32_t res_hints);
 
 /* Phase 3 Layer 8A: Depth Bias / Depth Clip Mode + Buffer <-> Texture Blit Copies. */
 int32_t nm_v2_batch_set_depth_bias(NmV2CommandBatch *batch, float depth_bias, float slope_scale,

@@ -10969,15 +10969,26 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
         const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
         return !(e && e[0] != '\0' && e[0] != '0');
     }();
-    auto assert_close_tail = [&](const uint32_t *words, uint32_t count, bool is_a750) {
+    const bool fast_submit_end = fast_sync && []() {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SUBMIT_END");
+        return !(e && e[0] != '\0' && e[0] != '0');
+    }();
+    auto assert_close_tail = [&](const uint32_t *words, uint32_t count, bool is_a750, bool is_final) {
         const auto ops = decode_tail_ops(words, count);
         const uint32_t uche_clean_ev = is_a750
             ? static_cast<uint32_t>(CACHE_CLEAN)
             : static_cast<uint32_t>(CACHE_FLUSH7);
+        if (fast_submit_end && !is_a750 && is_final) {
+            // A740 final-segment fast submit-end sync: pure-compute submits emit ZERO trailing
+            // CACHE_FLUSH7 / CACHE_INVALIDATE7 / CCU_INVALIDATE_* / WFI (kernel epilogue
+            // NativeAdrenoRing::emitFramedFence handles CCU_INVALIDATE_* + CACHE_CLEAN + IRQ).
+            assert(!ops.empty());
+            assert(ops.back().first == CP_EXEC_CS);
+            return;
+        }
         if (fast_sync) {
-            // Compute-only IB close under FastSync (emit_a740_barrier(true, true, true) with
-            // src_stages=0, dst_stages=0): UCHE clean (zero redundant CCU cleans since compute
-            // never dirtied CCU) + CCU/UCHE invalidates + WMW + single WFI.
+            // Mid-batch split, A750, or DISABLE_FAST_SUBMIT_END=1 close under FastSync:
+            // UCHE clean + CCU/UCHE invalidates + WMW + single WFI.
             assert(ops.size() >= 6u);
             const size_t n = ops.size();
             assert(ops[n - 6u].first == CP_EVENT_WRITE7 && ops[n - 6u].second == uche_clean_ev);
@@ -11002,11 +11013,11 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             assert(ops[n - 1u].first == CP_WAIT_FOR_IDLE);
         }
     };
-    auto assert_a740_close_tail = [&](const uint32_t *words, uint32_t count) {
-        assert_close_tail(words, count, false);
+    auto assert_a740_close_tail = [&](const uint32_t *words, uint32_t count, bool is_final) {
+        assert_close_tail(words, count, false, is_final);
     };
     auto assert_a750_close_tail = [&](const uint32_t *words, uint32_t count) {
-        assert_close_tail(words, count, true);
+        assert_close_tail(words, count, true, true);
     };
 
     // 1. Single-segment and auto-split IB1 segments emit full CCU+blit+UCHE clean on close (A740 & A750),
@@ -11042,7 +11053,7 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             assert(nm_pm4_a740_emit_batch(single_batch.data(), single_batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
             assert(res.segment_count == 1u);
             assert((res.segments[0].flags & NM_IB_SEG_HAS_POST_BARRIER) != 0u);
-            assert_a740_close_tail(res.words, res.segments[0].word_count);
+            assert_a740_close_tail(res.words, res.segments[0].word_count, true);
             nm_pm4_a740_result_free(&res);
         }
         // Single-segment A750
@@ -11055,7 +11066,7 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             assert_a750_close_tail(res.words, res.segments[0].word_count);
             nm_pm4_a740_result_free(&res);
         }
-        // Auto-split multi-segment A740: EVERY segment ends with full close clean
+        // Auto-split multi-segment A740: mid-batch splits keep full close clean; final uses fast submit-end
         {
             std::vector<NmCommandRecord> cmds = {bind};
             for (int k = 0; k < 10; ++k) cmds.push_back(disp);
@@ -11066,7 +11077,8 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             assert(res.segment_count >= 2u);
             for (uint32_t s = 0; s < res.segment_count; ++s) {
                 assert((res.segments[s].flags & NM_IB_SEG_HAS_POST_BARRIER) != 0u);
-                assert_a740_close_tail(res.words + res.segments[s].word_offset, res.segments[s].word_count);
+                assert_a740_close_tail(res.words + res.segments[s].word_offset, res.segments[s].word_count,
+                                       s + 1u == res.segment_count);
             }
             nm_pm4_a740_result_free(&res);
         }
@@ -13578,7 +13590,7 @@ void test_occlusion_queries() {
         assert(st.zpass_begin == 2u && st.zpass_end == 2u);
         assert(st.sample_cntl_copy == 2u && st.sample_cntl_reset >= 1u);
         assert(st.m2m_1src == 2u && st.m2m_2src == 0u && st.cond_write5 == 0u);
-        assert(st.cache_inv7 >= 2u);
+        assert(st.cache_inv7 >= 1u); // OQ epilogue mandatory CACHE_INVALIDATE7 (static_init/submit_end skip redundant ones on A740)
         // A2C pipe must flip EARLY_Z -> LATE_Z on OQ enable, then back to EARLY_Z on Disabled!
         assert(st.depth_plane_zmodes.size() >= 3u);
         assert((st.depth_plane_zmodes[st.depth_plane_zmodes.size() - 2u] &
@@ -17203,6 +17215,221 @@ int main(int argc, char **argv) {
         }
 
         std::printf("PASS: Track E cd88bs A740 UBWC4 UCHE coherency, A750 isolation, and INDIRECT_READ CACHE_CLEAN-only\n");
+    }
+
+    // Track G (cd88bu): A740 fast submit-end sync, fast static-init prologue, stage-scoped
+    // MTLFence & in-pass render memoryBarrier, and empty-batch P0-1 profiler guard.
+    {
+        auto count_ev7_bu = [](const std::vector<uint32_t> &w, enum vgt_event_type target) -> uint32_t {
+            uint32_t hits = 0u;
+            size_t i = 0u;
+            while (i < w.size()) {
+                const uint32_t hdr = w[i];
+                const uint32_t ty = hdr >> 28u;
+                if (ty == 4u) {
+                    i += 1u + (hdr & 0x7Fu);
+                } else if (ty == 7u) {
+                    const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                    const uint32_t cnt = hdr & 0x7FFFu;
+                    if (op == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < w.size() &&
+                        (w[i + 1u] & 0xFFu) == static_cast<uint32_t>(target)) {
+                        ++hits;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    ++i;
+                }
+            }
+            return hits;
+        };
+        auto count_pkt7_bu = [](const std::vector<uint32_t> &w, uint8_t target_op) -> uint32_t {
+            uint32_t hits = 0u;
+            size_t i = 0u;
+            while (i < w.size()) {
+                const uint32_t hdr = w[i];
+                const uint32_t ty = hdr >> 28u;
+                if (ty == 4u) {
+                    i += 1u + (hdr & 0x7Fu);
+                } else if (ty == 7u) {
+                    const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                    const uint32_t cnt = hdr & 0x7FFFu;
+                    if (op == target_op) ++hits;
+                    i += 1u + cnt;
+                } else {
+                    ++i;
+                }
+            }
+            return hits;
+        };
+        const bool fast_sync_off = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool fast_end_off = fast_sync_off || []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SUBMIT_END");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool fast_init_off = fast_sync_off || []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_STATIC_INIT");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool scoped_fence_off = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool ubwc_uche_off = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_UBWC_UCHE_COHERENT");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+
+        const uint32_t cs_args[4] = {0u, 1u, 1u, 1u};
+        const uint32_t r2m_args[3] = {0x980u, 0x1000u, 0u};
+
+        // 1. A740 pure-compute final segment: fast static-init (0 CCU_INV/CACHE_INV7, 1 WFI) +
+        //    fast submit-end (0 CACHE_FLUSH7, 0 CACHE_INVALIDATE7, 0 CCU_INVALIDATE_*).
+        {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = true;
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(64, 0, 0, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            if (!fast_init_off && !fast_end_off) {
+                assert(count_ev7_bu(out.words, LRZ_CACHE_INVALIDATE) == 1u);
+                assert(count_ev7_bu(out.words, CCU_INVALIDATE_COLOR) == 0u);
+                assert(count_ev7_bu(out.words, CCU_INVALIDATE_DEPTH) == 0u);
+                assert(count_ev7_bu(out.words, CACHE_FLUSH7) == 0u);
+                assert(count_ev7_bu(out.words, CACHE_INVALIDATE7) == 0u);
+                assert(count_pkt7_bu(out.words, static_cast<uint8_t>(CP_WAIT_FOR_IDLE)) == 1u);
+            }
+        }
+
+        // 2. A740 dirty-CCU final segment: MUST still emit CCU_CLEAN_COLOR + CCU_CLEAN_DEPTH +
+        //    WMW + WFI before kernel epilogue's CCU_INVALIDATE_*, with ZERO CACHE_FLUSH7/CACHE_INVALIDATE7.
+        {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = true;
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(64, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            w.mark_dirty(nm::pm4::IbWriter::NM_DIRTY_CCU_COLOR | nm::pm4::IbWriter::NM_DIRTY_CCU_DEPTH);
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            assert(count_ev7_bu(out.words, CCU_CLEAN_COLOR) == 1u);
+            assert(count_ev7_bu(out.words, CCU_CLEAN_DEPTH) == 1u);
+            assert(count_pkt7_bu(out.words, static_cast<uint8_t>(CP_WAIT_MEM_WRITES)) >= 1u);
+            assert(count_pkt7_bu(out.words, static_cast<uint8_t>(CP_WAIT_FOR_IDLE)) >= 2u);
+            if (!fast_init_off && !fast_end_off) {
+                assert(count_ev7_bu(out.words, CACHE_FLUSH7) == 0u);
+                assert(count_ev7_bu(out.words, CACHE_INVALIDATE7) == 0u);
+                assert(count_ev7_bu(out.words, CCU_INVALIDATE_COLOR) == 0u);
+                assert(count_ev7_bu(out.words, CCU_INVALIDATE_DEPTH) == 0u);
+            }
+        }
+
+        // 3. A740 CP_REG_TO_MEM & LRZ_FLUSH_INVALIDATE final segment safety: drains WMW / WFI!
+        {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = true;
+            lim.chip_id = NM_ADRENO740_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(64, 0, 0, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_REG_TO_MEM, r2m_args, 3) == NM_EMIT_OK);
+            const uint32_t lrz_fl = static_cast<uint32_t>(CP_EVENT_WRITE7_0(
+                .event = LRZ_FLUSH_INVALIDATE, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM).value);
+            assert(w.emit_pkt7(CP_EVENT_WRITE7, &lrz_fl, 1) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            assert(count_pkt7_bu(out.words, static_cast<uint8_t>(CP_WAIT_MEM_WRITES)) >= 1u);
+            assert(count_pkt7_bu(out.words, static_cast<uint8_t>(CP_WAIT_FOR_IDLE)) >= 2u);
+        }
+
+        // 4. A750 isolation: A750 seg 0 MUST keep full prologue invalidates & CACHE_CLEAN close tail.
+        {
+            nm::pm4::IbLimits lim{};
+            lim.emit_ib1_preamble = true;
+            lim.chip_id = NM_ADRENO750_CHIP_ID;
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(64, 0, 0, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
+            assert(w.emit_pkt7(CP_EXEC_CS, cs_args, 4) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            assert(count_ev7_bu(out.words, CCU_INVALIDATE_COLOR) >= 2u);
+            assert(count_ev7_bu(out.words, CACHE_INVALIDATE7) >= 2u);
+            assert(count_ev7_bu(out.words, CACHE_CLEAN) >= 1u);
+        }
+
+        // 5. Stage-scoped Compute MTLFence (NM_CMD_SIGNAL_FENCE / NM_CMD_WAIT_FENCE with
+        //    inline_args[0]==0, inline_args[1]==COMPUTE|(COMPUTE<<32), inline_args[2]==1|2|32):
+        //    hits Fast Path A (CP_CCHE_INVALIDATE, 0 CACHE_FLUSH7 / 0 CACHE_INVALIDATE7) on clean CCU!
+        {
+            const uint64_t as_gen = 995;
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(9951, NM_RES_SHADER_BINARY, 0x0000000199500000ULL, 4096, as_gen),
+            };
+            NmCommandRecord bind{};
+            bind.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+            bind.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            bind.resource_start = 0;
+            bind.resource_count = 1;
+            bind.inline_args[0] = ress[0].gpu_addr.va;
+            bind.inline_args[1] = 2;
+            bind.inline_args[2] = 4;
+            bind.inline_args[3] = 0;
+            bind.inline_args[4] = 1;
+            NmCommandRecord disp{};
+            disp.opcode = NM_CMD_DISPATCH_COMPUTE;
+            disp.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            disp.inline_args[0] = 1ULL | (1ULL << 32);
+            disp.inline_args[1] = 1ULL;
+            disp.inline_args[2] = 8ULL | (8ULL << 32);
+            disp.inline_args[3] = 1ULL;
+            NmCommandRecord sig{};
+            sig.opcode = NM_CMD_SIGNAL_FENCE;
+            sig.inline_args[0] = 0ULL;
+            sig.inline_args[1] = static_cast<uint64_t>(NM_STAGE_COMPUTE) |
+                                 (static_cast<uint64_t>(NM_STAGE_COMPUTE) << 32u);
+            sig.inline_args[2] = 1ULL | 2ULL | 32ULL;
+            NmCommandRecord wait{};
+            wait.opcode = NM_CMD_WAIT_FENCE;
+            wait.inline_args[0] = 0ULL;
+            wait.inline_args[1] = static_cast<uint64_t>(NM_STAGE_COMPUTE) |
+                                  (static_cast<uint64_t>(NM_STAGE_COMPUTE) << 32u);
+            wait.inline_args[2] = 1ULL | 2ULL | 32ULL;
+            auto b = build_batch(as_gen, {bind, disp, sig, wait, disp}, ress,
+                                 {NmRelocEntry{0, 0, 0, ress[0].gpu_addr.va, 4, 0}}, {}, {});
+            NmPm4EmitConfig cfg{4096, 64, 64, 16, NM_ADRENO740_CHIP_ID, 0u};
+            NmPm4SegmentedResult res{};
+            assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+            std::vector<uint32_t> words(res.words, res.words + res.word_count);
+            if (!fast_sync_off && !fast_init_off && !fast_end_off && !scoped_fence_off && !ubwc_uche_off) {
+                assert(count_pkt7_bu(words, static_cast<uint8_t>(CP_CCHE_INVALIDATE)) >= 1u);
+                assert(count_ev7_bu(words, CACHE_FLUSH7) == 0u);
+                assert(count_ev7_bu(words, CACHE_INVALIDATE7) == 0u);
+            }
+            nm_pm4_a740_result_free(&res);
+        }
+
+        // 6. Empty-batch P0-1 profiler guard: 0-command batch MUST still produce segment_count == 0
+        //    even while profiler is armed (never forces open a fake segment).
+        {
+            const uint64_t as_gen = 996;
+            auto empty_b = build_batch(as_gen, {}, {}, {}, {}, {});
+            NmPm4EmitConfig cfg{4096, 64, 64, 16, NM_ADRENO740_CHIP_ID, 0u};
+            NmPm4SegmentedResult res{};
+            nm_pm4_a740_profile_arm(0x0000000199600000ULL, 64u);
+            assert(nm_pm4_a740_emit_batch(empty_b.data(), empty_b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
+            assert(res.segment_count == 0u);
+            assert(res.word_count == 0u);
+            uint32_t slots = 0u, bs = 0u, be = 0u;
+            (void)nm_pm4_a740_profile_take(nullptr, 0u, &slots, &bs, &be);
+            assert(slots == 0u);
+            nm_pm4_a740_result_free(&res);
+        }
+
+        std::printf("PASS: Track G cd88bu A740 fast submit-end, fast static-init, scoped MTLFence, and empty-batch prof guard\n");
     }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;

@@ -497,6 +497,12 @@ struct DeviceInner {
     #[allow(dead_code)]
     prof_multi_bar: u32,
     #[allow(dead_code)]
+    prof_multi_prev_end_ts: u64,
+    #[allow(dead_code)]
+    prof_multi_gap_us: f64,
+    #[allow(dead_code)]
+    prof_multi_elided_empty: u32,
+    #[allow(dead_code)]
     prof_multi_report: String,
     /// Freed BO `(va, size_bytes)` ranges pending cross-pass LRZ slot invalidation in Phase 2.
     pending_lrz_invalidations: Vec<(u64, u64)>,
@@ -1149,6 +1155,9 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             prof_multi_blit_cnt: 0,
             prof_multi_draws: 0,
             prof_multi_bar: 0,
+            prof_multi_prev_end_ts: 0,
+            prof_multi_gap_us: 0.0,
+            prof_multi_elided_empty: 0,
             prof_multi_report: String::new(),
             pending_lrz_invalidations: Vec::new(),
             last_error: String::new(),
@@ -6410,6 +6419,17 @@ pub extern "C" fn nm_v2_batch_fence_sync(
     batch: *mut NmV2CommandBatch,
     is_signal: u32,
 ) -> i32 {
+    nm_v2_batch_fence_sync_scoped(batch, is_signal, 0, 0, 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_fence_sync_scoped(
+    batch: *mut NmV2CommandBatch,
+    is_signal: u32,
+    src_stages: u32,
+    dst_stages: u32,
+    res_hints: u32,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -6418,7 +6438,7 @@ pub extern "C" fn nm_v2_batch_fence_sync(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        p.fence_sync(is_signal != 0);
+        p.fence_sync_scoped(is_signal != 0, src_stages, dst_stages, res_hints);
         NM_V2_OK
     })
 }
@@ -6491,6 +6511,34 @@ pub extern "C" fn nm_v2_batch_barrier(
             fb_fetch_only,
             cs_buf_only,
             cs_tex_scope,
+        );
+        NM_V2_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_barrier_scoped(
+    batch: *mut NmV2CommandBatch,
+    flush_cache: u32,
+    invalidate_cache: u32,
+    src_stages: u32,
+    dst_stages: u32,
+    res_hints: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        p.explicit_barrier_stages(
+            flush_cache != 0,
+            invalidate_cache != 0,
+            src_stages,
+            dst_stages,
+            res_hints,
         );
         NM_V2_OK
     })
@@ -8152,6 +8200,11 @@ fn batch_commit_impl(
             }
         };
 
+        static EMPTY_BATCH_ELIDE_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let disable_empty_batch_elide = *EMPTY_BATCH_ELIDE_DISABLED.get_or_init(|| {
+            matches!(std::env::var("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+        });
+
         // Phase 1 (locked): drain queued CPU writes / deferred destroys, resolve registry/hazards/
         // cache ownership (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!),
         // drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
@@ -8166,6 +8219,29 @@ fn batch_commit_impl(
             d.drain_pending_destroys(&mut g);
             d.drain_pending_cpu_writes(&mut g);
             g.last_error.clear();
+            // Empty-batch CP_NOP kernel submit elision (Phase 1 fast path):
+            // When a committed batch has zero ops and zero leases and a real fence has already
+            // been issued on a healthy device, reuse `last_submitted_fence` without burning a
+            // SUBMIT_MANIFEST_FLEX ioctl, kernel prologue L2 wipe (CACHE_FLUSH7+CACHE_INVALIDATE7),
+            // or kernel epilogue IRQ/yield. FIFO completion ordering is preserved verbatim!
+            if !disable_empty_batch_elide
+                && taken_plan.is_empty()
+                && g.last_submitted_fence > 0
+                && g.backend.poll_status().is_ok()
+            {
+                let reused_fence = g.last_submitted_fence;
+                if g.prof_multi_remaining > 0 {
+                    g.prof_multi_elided_empty = g.prof_multi_elided_empty.saturating_add(1);
+                }
+                drop(g);
+                d.checkin_plan(taken_plan);
+                d.checkin_wire_buf(wire_buf);
+                d.checkin_prepared_vecs(prepared_vecs);
+                unsafe {
+                    *out_fence_value = reused_fence;
+                }
+                return NM_V2_OK;
+            }
             let as_gen = g.backend.address_space_generation();
             let prepared_res = {
                 let DeviceInner {
@@ -8421,6 +8497,9 @@ fn batch_commit_impl(
                         g.prof_multi_blit_cnt = 0;
                         g.prof_multi_draws = 0;
                         g.prof_multi_bar = 0;
+                        g.prof_multi_prev_end_ts = 0;
+                        g.prof_multi_gap_us = 0.0;
+                        g.prof_multi_elided_empty = 0;
                         g.prof_multi_report.clear();
                         trigger_hit = true;
                     } else if has_work {
@@ -8659,7 +8738,7 @@ fn batch_commit_impl(
                 _pad6: 0,
             };
             let oq_cfg = build_nm_pm4_oq_config(oq_scratch);
-            if prof_ts_va != 0 {
+            if prof_ts_va != 0 && frozen.command_count > 0 {
                 unsafe { nm_pm4_a740_profile_arm(prof_ts_va, 2048); }
             }
             let rc = unsafe {
@@ -8708,7 +8787,7 @@ fn batch_commit_impl(
             BorrowedPm4Guard(seg_res)
         };
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
-        let prof_captured = if prof_ts_va != 0 {
+        let prof_captured = if prof_ts_va != 0 && frozen.command_count > 0 {
             let mut entries = vec![NmPm4PassProfileEntry::default(); 256];
             let mut total_slots = 0u32;
             let mut b_start = u32::MAX;
@@ -9008,6 +9087,42 @@ fn batch_commit_impl(
                 idx_by_id.clear();
                 g.scoped_idx_scratch = idx_by_id;
             }
+        }
+
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        if seg_res.segment_count == 0
+            && !disable_empty_batch_elide
+            && g.last_submitted_fence > 0
+            && g.backend.poll_status().is_ok()
+        {
+            // Phase 3 empty-batch CP_NOP elision: batches containing only UseResource/UseHeap or
+            // emitter-elided empty render passes produce 0 PM4 segments (zero GPU memory accesses).
+            // Reuse `last_submitted_fence` without submitting a CP_NOP IB / wiping 2 MiB L2 UCHE!
+            let reused_fence = g.last_submitted_fence;
+            if g.prof_multi_remaining > 0 {
+                g.prof_multi_elided_empty = g.prof_multi_elided_empty.saturating_add(1);
+            }
+            if scoped_imports.capacity() <= 1024 {
+                scoped_imports.clear();
+                g.scoped_imports_scratch = scoped_imports;
+            }
+            g.managed_roots_phase3.clear();
+            let elided_leases = prepared_submit.into_leases();
+            if let Ok(mut bp) = d.batch_pools.lock() {
+                if bp.lease_set_pool.len() < MAX_POOLED_PLANS {
+                    bp.lease_set_pool.push(elided_leases);
+                }
+            }
+            lrz_commit_pin.disarm_locked(&mut g);
+            vsc_commit_pin.disarm_locked(&mut g);
+            drop(borrowed_pm4);
+            drop(g);
+            d.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
+            d.checkin_prepared_vecs(recycled_vecs);
+            unsafe {
+                *out_fence_value = reused_fence;
+            }
+            return NM_V2_OK;
         }
 
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
@@ -9316,6 +9431,20 @@ fn batch_commit_impl(
                         }
                     };
                     let total_us = to_us(b_start, b_end);
+                    let start_ts = if (b_start as usize) < 2048 { ts[b_start as usize] } else { 0 };
+                    let end_ts = if (b_end as usize) < 2048 { ts[b_end as usize] } else { 0 };
+                    let gap_us = if prof_from_trigger
+                        && g2.prof_multi_prev_end_ts > 0
+                        && start_ts >= g2.prof_multi_prev_end_ts
+                    {
+                        (start_ts - g2.prof_multi_prev_end_ts) as f64 / 19.2
+                    } else {
+                        0.0
+                    };
+                    if prof_from_trigger && end_ts > 0 {
+                        g2.prof_multi_prev_end_ts = end_ts;
+                        g2.prof_multi_gap_us += gap_us;
+                    }
                     let mut sum_rp_gmem = 0.0f64;
                     let mut sum_rp_sys = 0.0f64;
                     let mut sum_cs = 0.0f64;
@@ -9340,11 +9469,12 @@ fn batch_commit_impl(
                     use std::fmt::Write as _;
                     let _ = writeln!(
                         report,
-                        "[NM-PROF pid={} sub=#{} fence={}] total={:.2}ms (gmem={:.2}ms sys={:.2}ms cs={:.2}ms csind={:.2}ms blit={:.2}ms other={:.2}ms) entries={} slots={} draws={} bar={}",
+                        "[NM-PROF pid={} sub=#{} fence={}] total={:.2}ms gap={:.1}us (gmem={:.2}ms sys={:.2}ms cs={:.2}ms csind={:.2}ms blit={:.2}ms other={:.2}ms) entries={} slots={} draws={} bar={}",
                         std::process::id(),
                         prof_submit_id,
                         fence.value,
                         total_us / 1000.0,
+                        gap_us,
                         sum_rp_gmem / 1000.0,
                         sum_rp_sys / 1000.0,
                         sum_cs / 1000.0,
@@ -9470,11 +9600,13 @@ fn batch_commit_impl(
                             if g2.prof_multi_remaining == 0 {
                                 let sum_all = g2.prof_multi_gmem_us + g2.prof_multi_sys_us + g2.prof_multi_cs_us + g2.prof_multi_cs_ind_us + g2.prof_multi_blit_us;
                                 let header = format!(
-                                    "[NM-PROF-MULTI pid={} submits={}/{}] total={:.2}ms (gmem={:.2}ms/{} sys={:.2}ms/{} cs={:.2}ms/{} csind={:.2}ms/{} blit={:.2}ms/{} other={:.2}ms) draws={} bar={}\n",
+                                    "[NM-PROF-MULTI pid={} submits={}/{} elided_empty={}] total={:.2}ms gap={:.2}ms (gmem={:.2}ms/{} sys={:.2}ms/{} cs={:.2}ms/{} csind={:.2}ms/{} blit={:.2}ms/{} other={:.2}ms) draws={} bar={}\n",
                                     std::process::id(),
                                     g2.prof_multi_submits,
                                     g2.prof_multi_target,
+                                    g2.prof_multi_elided_empty,
                                     g2.prof_multi_total_us / 1000.0,
+                                    g2.prof_multi_gap_us / 1000.0,
                                     g2.prof_multi_gmem_us / 1000.0,
                                     g2.prof_multi_gmem_cnt,
                                     g2.prof_multi_sys_us / 1000.0,
@@ -13047,6 +13179,7 @@ mod tests {
         for _ in 0..DESKTOP_MAX_INFLIGHT_BATCHES {
             let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
             assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
+            assert_eq!(nm_v2_batch_barrier(b, 1, 1), NM_V2_OK);
             let mut f = 0u64;
             assert_eq!(nm_v2_batch_commit(dev, b, &mut f), NM_V2_OK);
             assert!(f > last_ok_fence);
@@ -13056,6 +13189,7 @@ mod tests {
         {
             let mut overflow_b: *mut NmV2CommandBatch = core::ptr::null_mut();
             assert_eq!(nm_v2_batch_create(dev, &mut overflow_b), NM_V2_OK);
+            assert_eq!(nm_v2_batch_barrier(overflow_b, 1, 1), NM_V2_OK);
             let mut overflow_f = 0u64;
             assert_eq!(nm_v2_batch_commit(dev, overflow_b, &mut overflow_f), NM_V2_ERR_PLAN);
             assert_eq!(overflow_f, 0, "must fail BEFORE kernel submit_ibs issues a live fence");
@@ -17226,6 +17360,79 @@ mod tests {
             nm_v2_resource_destroy(dev, live_buf.token_id, live_buf.token_generation, live_buf.token_kind, live_buf.token_flags),
             NM_V2_OK
         );
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn test_cd88bu_empty_batch_elision_and_scoped_sync_ffi() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+
+        // 1. First empty batch allocates fence 1 (last_submitted_fence == 0 cannot elide).
+        let mut b0: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b0), NM_V2_OK);
+        let mut f0 = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b0, &mut f0), NM_V2_OK);
+        assert_eq!(f0, 1);
+        nm_v2_batch_destroy(b0);
+
+        let mut snap = NmV2TelemetrySnapshot::default();
+        assert_eq!(nm_v2_device_get_telemetry(dev, &mut snap), NM_V2_OK);
+        assert_eq!(snap.submit_count, 1);
+
+        // 2. Subsequent empty batch elides kernel submit and reuses fence 1 cleanly!
+        let mut b1: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b1), NM_V2_OK);
+        let mut f1 = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b1, &mut f1), NM_V2_OK);
+        assert_eq!(f1, f0, "empty batch after real submit must reuse last_submitted_fence");
+        assert_eq!(nm_v2_wait_fence(dev, f1, 1_000_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(b1);
+
+        assert_eq!(nm_v2_device_get_telemetry(dev, &mut snap), NM_V2_OK);
+        assert_eq!(snap.submit_count, 1, "elided empty batch must not increment kernel submit_count");
+
+        // 3. Non-empty batch with scoped fence + scoped barrier submits fence 2.
+        let mut b2: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b2), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_fence_sync_scoped(
+                b2,
+                1,
+                native_metal_schema::stage_mask::COMPUTE,
+                native_metal_schema::stage_mask::COMPUTE,
+                1 | 2 | 32,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_batch_barrier_scoped(
+                b2,
+                1,
+                1,
+                native_metal_schema::stage_mask::VERTEX,
+                native_metal_schema::stage_mask::FRAGMENT,
+                4,
+            ),
+            NM_V2_OK
+        );
+        let mut f2 = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b2, &mut f2), NM_V2_OK);
+        assert_eq!(f2, 2);
+        assert_eq!(nm_v2_wait_fence(dev, f2, 1_000_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(b2);
+
+        // 4. Another empty batch after fence 2 reuses fence 2.
+        let mut b3: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b3), NM_V2_OK);
+        let mut f3 = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b3, &mut f3), NM_V2_OK);
+        assert_eq!(f3, 2);
+        nm_v2_batch_destroy(b3);
+
+        assert_eq!(nm_v2_device_get_telemetry(dev, &mut snap), NM_V2_OK);
+        assert_eq!(snap.submit_count, 2);
+
         nm_v2_device_destroy(dev);
     }
 }
