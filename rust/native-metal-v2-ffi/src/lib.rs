@@ -6,6 +6,9 @@
 //! - EVERY `extern "C"` entry point wraps its body in `std::panic::catch_unwind` (never unwinds across C/ObjC).
 //! - ZERO `metal2vulkan`, Vulkan, or Turnip runtime references.
 
+#[cfg_attr(any(not(target_os = "macos"), test, feature = "host-mock"), allow(dead_code))]
+mod prof;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -558,6 +561,8 @@ struct DeviceInner {
     profile_ts_bo: Option<(u64, NmResourceToken, u64, usize)>,
     /// Non-blocking hardware-timestamp-guided GMEM promoter for large LINEAR FB-fetch passes.
     linear_fb_adapt: LinearFbAdaptTracker,
+    /// Running multi-submit P0-1 capture (a trigger file that holds N > 1).
+    prof_capture: Option<prof::ProfCapture>,
     /// Freed BO `(va, size_bytes)` ranges pending cross-pass LRZ slot invalidation in Phase 2.
     pending_lrz_invalidations: Vec<(u64, u64)>,
     /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
@@ -748,6 +753,52 @@ fn parse_vsc_bo_bytes(env_val: Option<&str>) -> u64 {
     mb * MIB
 }
 
+/// A zeroed, CPU-readable BO for pass timestamps: `(token, gpu_va, cpu_ptr)`.
+#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+fn alloc_profile_bo(
+    backend: &mut XnuAdrenoBackend<ActiveTransport>,
+    bytes: u64,
+) -> Option<(NmResourceToken, u64, usize)> {
+    let req = ResourceAllocRequest {
+        kind: ResourceKind::Buffer as u16,
+        size_bytes: bytes,
+        align_bytes: 4096,
+        layout: ImageLayout::Linear as u16,
+        pixel_format: 0,
+        width: bytes as u32,
+        height: 1,
+        stride_bytes: bytes as u32,
+        visibility: NmVisibilityContract {
+            coherency_mode: CoherencyMode::OwnedCoherent as u32,
+            cpu_access_mask: 3,
+            gpu_access_mask: 3,
+            capability_flags: 0,
+        },
+        external_handle: None,
+    };
+    let desc = backend.allocate_or_import(&req).ok()?;
+    match backend.bo_cpu_ptr(desc.token) {
+        Some((ptr, len)) if !ptr.is_null() && len >= bytes as usize => {
+            unsafe { core::ptr::write_bytes(ptr, 0, bytes as usize) };
+            let _ = backend.make_gpu_visible(desc.token);
+            Some((desc.token, desc.gpu_addr.va, ptr as usize))
+        }
+        _ => {
+            let _ = backend.free_bo(desc.token);
+            None
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+fn write_profile_dump(report: &str) {
+    let own = format!("nm_prof_dump_{}.txt", std::process::id());
+    for dir in [std::env::temp_dir(), std::path::PathBuf::from("/tmp")] {
+        let _ = std::fs::write(dir.join(&own), report);
+        let _ = std::fs::write(dir.join("nm_prof_dump.txt"), report);
+    }
+}
+
 impl Drop for DeviceInner {
     fn drop(&mut self) {
         if let Some((_, tok, _, _)) = self.lrz_scratch_bo.take() {
@@ -764,6 +815,9 @@ impl Drop for DeviceInner {
         }
         if let Some((_, tok, _, _)) = self.linear_fb_adapt.probe_bo.take() {
             let _ = self.backend.free_bo(tok);
+        }
+        if let Some(capture) = self.prof_capture.take() {
+            let _ = self.backend.free_bo(capture.token);
         }
     }
 }
@@ -1591,6 +1645,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             pending_vsc_bo_frees: Vec::new(),
             profile_ts_bo: None,
             linear_fb_adapt: LinearFbAdaptTracker::default(),
+            prof_capture: None,
             pending_lrz_invalidations: Vec::new(),
             last_error: String::new(),
             pools,
@@ -10029,7 +10084,7 @@ fn batch_commit_impl(
         let dedup_off = *BL_DEDUP_DISABLED.get_or_init(|| {
             matches!(std::env::var("NM_DISABLE_BINDLESS_CONTENT_DEDUP").as_deref(), Ok(v) if !v.is_empty() && v != "0")
         });
-        let (as_gen, mut opt_prepared, mut bl_cpu_ptrs, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_trigger_path, fb_adapt_cfg) = {
+        let (as_gen, mut opt_prepared, mut bl_cpu_ptrs, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_trigger_path, fb_adapt_cfg, prof_slot) = {
             let Ok(mut g) = d.inner.lock() else {
                 if let Some(s) = opt_scratch.take() {
                     d.checkin_prepare_scratch(s);
@@ -10054,6 +10109,9 @@ fn batch_commit_impl(
             {
                 d.drain_pending_destroys(&mut g, true, None);
                 let reused_fence = g.last_submitted_fence;
+                if let Some(capture) = g.prof_capture.as_mut() {
+                    capture.elided_empty = capture.elided_empty.saturating_add(1);
+                }
                 drop(g);
                 if let Some(s) = opt_scratch.take() {
                     d.checkin_prepare_scratch(s);
@@ -10457,6 +10515,7 @@ fn batch_commit_impl(
             let mut prof_tok: Option<NmResourceToken> = None;
             let mut prof_from_trigger = false;
             let mut prof_trigger_path: Option<String> = None;
+            let mut prof_slot: Option<(NmResourceToken, u32)> = None;
             #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
             {
                 let prof_on = prof_mode > 0u32;
@@ -10470,24 +10529,54 @@ fn batch_commit_impl(
                 } else {
                     total_rp >= 2
                 };
+                if g.prof_capture.as_ref().is_some_and(|c| c.as_gen != as_gen) {
+                    // The address space was lost under the capture: its timestamps are gone with it.
+                    if let Some(stale) = g.prof_capture.take() {
+                        let _ = g.backend.free_bo(stale.token);
+                    }
+                }
                 static LAST_PID_TRIG_MTIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let mut pid_trig_hit = false;
-                if let Some((pid_trig, mtime_key, want_big)) = pre_pid_trig {
-                    if !prof_on && has_work {
-                        let prev_key = LAST_PID_TRIG_MTIME.load(std::sync::atomic::Ordering::Relaxed);
-                        let matches_cb = !want_big || total_rp >= 20;
-                        if mtime_key != prev_key && matches_cb {
-                            LAST_PID_TRIG_MTIME.store(mtime_key, std::sync::atomic::Ordering::Relaxed);
-                            pid_trig_hit = true;
-                            prof_trigger_path = Some(pid_trig.to_string());
+                let mut global_trig_hit = false;
+                if g.prof_capture.is_none() && !prof_on {
+                    let cand_trig: Option<(&str, Option<(u64, bool)>)> =
+                        if let Some((pid_trig, mtime_key, non_empty)) = pre_pid_trig {
+                            Some((pid_trig, Some((mtime_key, non_empty))))
+                        } else if pre_global_trig {
+                            Some(("/tmp/nm_prof_trigger", None))
+                        } else {
+                            None
+                        };
+                    if let Some((tp, pid_meta)) = cand_trig {
+                        let raw_trig = std::fs::read_to_string(tp).ok();
+                        let parsed_n = raw_trig
+                            .as_deref()
+                            .and_then(|s| s.trim().parse::<u32>().ok());
+                        if let Some(req_n) = parsed_n.filter(|&n| n > 1 && !nm_prof_ctrs_on()) {
+                            let target_n = req_n.clamp(2, 256);
+                            let _ = std::fs::remove_file(tp);
+                            let bytes = prof::ProfCapture::bo_bytes(target_n);
+                            g.prof_capture = alloc_profile_bo(&mut g.backend, bytes)
+                                .map(|(tok, va, ptr)| prof::ProfCapture::new(as_gen, tok, va, ptr, target_n));
+                        } else if let Some((mtime_key, non_empty)) = pid_meta {
+                            if has_work {
+                                let prev_key = LAST_PID_TRIG_MTIME.load(std::sync::atomic::Ordering::Relaxed);
+                                // Non-numeric non-empty PID trigger preserves PR #74 `want_big` (>= 20 RPs).
+                                let want_big = non_empty && parsed_n != Some(1);
+                                let matches_cb = !want_big || total_rp >= 20;
+                                if mtime_key != prev_key && matches_cb {
+                                    LAST_PID_TRIG_MTIME.store(mtime_key, std::sync::atomic::Ordering::Relaxed);
+                                    pid_trig_hit = true;
+                                    prof_trigger_path = Some(tp.to_string());
+                                }
+                            }
+                        } else if has_work {
+                            global_trig_hit = true;
+                            prof_trigger_path = Some(tp.to_string());
                         }
                     }
                 }
-                let global_trig_hit = !prof_on && !pid_trig_hit && has_work && pre_global_trig;
                 let trigger_hit = pid_trig_hit || global_trig_hit;
-                if global_trig_hit {
-                    prof_trigger_path = Some("/tmp/nm_prof_trigger".to_string());
-                }
                 let in_sub_range = match prof_sub_range {
                     Some((lo, hi)) => sub_idx >= lo && sub_idx <= hi,
                     None => false,
@@ -10499,7 +10588,13 @@ fn batch_commit_impl(
                 } else {
                     prof_on && has_work && sub_idx >= 30 && (sub_idx % 40) == 0
                 };
-                if prof_sample_hit || trigger_hit {
+                if let Some(capture) = g.prof_capture.as_mut() {
+                    // Every submit (GMEM, SYSMEM, compute, blit) of a capture is profiled.
+                    if let Some(slot) = capture.take_slot() {
+                        prof_va = capture.slot_va(slot);
+                        prof_slot = Some((capture.token, slot));
+                    }
+                } else if prof_sample_hit || trigger_hit {
                     prof_from_trigger = trigger_hit;
                     let need_prof_alloc = match g.profile_ts_bo {
                         Some((saved_gen, tok, va, ptr)) if saved_gen == as_gen && va != 0 && ptr != 0 => {
@@ -10514,43 +10609,18 @@ fn batch_commit_impl(
                         if let Some((_, old_tok, _, _)) = g.profile_ts_bo.take() {
                             let _ = g.backend.free_bo(old_tok);
                         }
-                        // NATIVE_METAL_PROFILE_CTRS=1 appends 2048 x 200-byte perf-counter
+                        // NATIVE_METAL_PROFILE_CTRS=1 appends 2048 x 208-byte perf-counter
                         // snapshots after the 16 KiB timestamp area (pm4_a740_cabi.h layout).
                         let prof_bo_bytes_v: u64 = if nm_prof_ctrs_on() {
-                            (16 * 1024 + 2048 * 208 + 4095) / 4096 * 4096
+                            (prof::SLOT_BYTES + 2048 * 208 + 4095) / 4096 * 4096
                         } else {
-                            16 * 1024
+                            prof::SLOT_BYTES
                         };
-                        #[allow(non_snake_case)]
-                        let PROF_BO_BYTES: u64 = prof_bo_bytes_v;
-                        let req = ResourceAllocRequest {
-                            kind: ResourceKind::Buffer as u16,
-                            size_bytes: PROF_BO_BYTES,
-                            align_bytes: 4096,
-                            layout: ImageLayout::Linear as u16,
-                            pixel_format: 0,
-                            width: PROF_BO_BYTES as u32,
-                            height: 1,
-                            stride_bytes: PROF_BO_BYTES as u32,
-                            visibility: NmVisibilityContract {
-                                coherency_mode: CoherencyMode::OwnedCoherent as u32,
-                                cpu_access_mask: 3,
-                                gpu_access_mask: 3,
-                                capability_flags: 0,
-                            },
-                            external_handle: None,
-                        };
-                        if let Ok(desc) = g.backend.allocate_or_import(&req) {
-                            if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
-                                if !ptr.is_null() && len >= PROF_BO_BYTES as usize {
-                                    unsafe { core::ptr::write_bytes(ptr, 0, PROF_BO_BYTES as usize); }
-                                    let _ = g.backend.make_gpu_visible(desc.token);
-                                    prof_va = desc.gpu_addr.va;
-                                    prof_cpu = ptr as usize;
-                                    prof_tok = Some(desc.token);
-                                    g.profile_ts_bo = Some((as_gen, desc.token, prof_va, prof_cpu));
-                                }
-                            }
+                        if let Some((tok, va, ptr)) = alloc_profile_bo(&mut g.backend, prof_bo_bytes_v) {
+                            prof_va = va;
+                            prof_cpu = ptr;
+                            prof_tok = Some(tok);
+                            g.profile_ts_bo = Some((as_gen, tok, va, ptr));
                         }
                     }
                 }
@@ -10651,7 +10721,7 @@ fn batch_commit_impl(
             if vsc_va != 0 {
                 g.vsc_commit_pins = g.vsc_commit_pins.saturating_add(1);
             }
-            (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_trigger_path, fb_adapt_cfg)
+            (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_trigger_path, fb_adapt_cfg, prof_slot)
         };
         struct LrzCommitPin<'a> {
             inner: &'a std::sync::Mutex<DeviceInner>,
@@ -10697,6 +10767,29 @@ fn batch_commit_impl(
                 }
             }
         }
+        struct ProfSlotPin<'a> {
+            inner: &'a std::sync::Mutex<DeviceInner>,
+            slot: Option<(NmResourceToken, u32)>,
+        }
+        impl ProfSlotPin<'_> {
+            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+            fn give_back_locked(&mut self, g: &mut DeviceInner) {
+                let Some((token, slot)) = self.slot.take() else { return };
+                if let Some(capture) = g.prof_capture.as_mut().filter(|c| c.token == token) {
+                    capture.give_back(slot);
+                }
+            }
+        }
+        impl Drop for ProfSlotPin<'_> {
+            fn drop(&mut self) {
+                let Some((token, slot)) = self.slot else { return };
+                if let Ok(mut g) = self.inner.lock() {
+                    if let Some(capture) = g.prof_capture.as_mut().filter(|c| c.token == token) {
+                        capture.give_back(slot);
+                    }
+                }
+            }
+        }
         // Declared BEFORE Phase 3's lock guard `g` so `g` drops (unlocking Mutex after inserting
         // the fence into `submitted_fences`) strictly BEFORE commit-pin drops decrement pins
         // on error paths. On the normal success path we disarm directly under `g` to avoid
@@ -10708,6 +10801,11 @@ fn batch_commit_impl(
         let mut vsc_commit_pin = VscCommitPin {
             inner: &d.inner,
             active: vsc_bo_va != 0,
+        };
+        #[allow(unused_mut)]
+        let mut prof_slot_pin = ProfSlotPin {
+            inner: &d.inner,
+            slot: prof_slot,
         };
         struct CommitScratchGuard<'a> {
             dev: &'a NmV2Device,
@@ -11554,6 +11652,10 @@ fn batch_commit_impl(
             // commit pins, and reuse `last_submitted_fence` without submitting a CP_NOP IB.
             let reused_fence = g.last_submitted_fence;
             d.drain_pending_destroys(&mut g, true, None);
+            if let Some(capture) = g.prof_capture.as_mut() {
+                capture.elided_empty = capture.elided_empty.saturating_add(1);
+            }
+            prof_slot_pin.give_back_locked(&mut g);
             if scoped_imports.capacity() <= 1024 {
                 scoped_imports.clear();
                 g.scoped_imports_scratch = scoped_imports;
@@ -11580,6 +11682,8 @@ fn batch_commit_impl(
             return NM_V2_OK;
         }
 
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        let prof_cpu_submit_ns = g.start_time.elapsed().as_nanos() as u64;
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         let fence = {
             let submit_res = if seg_res.segment_count == 0 {
@@ -11957,7 +12061,7 @@ fn batch_commit_impl(
         let prof_submit_id = g.telemetry.submit_count;
         let prof_submit_us = prof_t3.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         let _ = (prof_ser_us, prof_emit_us, prof_clean_us, prof_submit_us, prof_clean_cnt, prof_clean_bytes, prof_lease_cnt, prof_cmd_cnt);
-        let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path, &fb_adapt_cfg);
+        let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path, &fb_adapt_cfg, &prof_slot_pin);
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         {
             if fb_adapt_captured.0 {
@@ -11971,7 +12075,50 @@ fn batch_commit_impl(
             }
         }
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
-        if let Some((entries, total_slots, b_start, b_end)) = prof_captured {
+        let (prof_single, prof_finished) = match (prof_slot, prof_captured) {
+            (Some((token, slot)), Some((entries, total_slots, batch_start, batch_end))) => {
+                let mut finished = None;
+                if let Some(capture) = g.prof_capture.as_mut().filter(|c| c.token == token) {
+                    capture.records.push(prof::ProfSubmit {
+                        slot,
+                        submit_id: prof_submit_id,
+                        fence: fence.value,
+                        presents: frozen.telemetry.present_count,
+                        cpu_submit_ns: prof_cpu_submit_ns,
+                        entries,
+                        total_slots,
+                        batch_start,
+                        batch_end,
+                    });
+                    prof_slot_pin.slot = None;
+                    if capture.is_complete() {
+                        finished = g.prof_capture.take();
+                    }
+                }
+                (None, finished)
+            }
+            (_, single) => (single, None),
+        };
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        if let Some(capture) = prof_finished {
+            drop(g);
+            // Only here does the capture wait, for all of its submits at once; a hung GPU costs one timeout.
+            let finished = capture
+                .records
+                .iter()
+                .all(|record| nm_v2_wait_fence(dev, record.fence, 5_000_000_000) == NM_V2_OK);
+            if let Ok(mut g2) = d.inner.lock() {
+                let _ = g2.backend.make_cpu_visible(capture.token);
+                let len = (g2.backend.bo_cpu_ptr(capture.token)).map_or(0, |(_, bytes)| bytes / 8);
+                let ts = unsafe { core::slice::from_raw_parts(capture.cpu_ptr as *const u64, len) }.to_vec();
+                if finished {
+                    // After a timeout the GPU may still write into the BO: better to lose it than to reuse its memory.
+                    let _ = g2.backend.free_bo(capture.token);
+                }
+                drop(g2);
+                write_profile_dump(&capture.report(std::process::id(), &ts));
+            }
+        } else if let Some((entries, total_slots, b_start, b_end)) = prof_single {
             if let Some(ptok) = prof_ts_tok {
                 drop(g);
                 let _ = nm_v2_wait_fence(dev, fence.value, 5_000_000_000);
@@ -11986,6 +12133,8 @@ fn batch_commit_impl(
                         }
                     };
                     let total_us = to_us(b_start, b_end);
+                    let start_ts = ts.get(b_start as usize).copied().unwrap_or(0);
+                    let end_ts = ts.get(b_end as usize).copied().unwrap_or(0);
                     let mut sum_rp_gmem = 0.0f64;
                     let mut sum_rp_sys = 0.0f64;
                     let mut sum_cs = 0.0f64;
@@ -12070,7 +12219,7 @@ fn batch_commit_impl(
                     }
                     let _ = writeln!(
                         report,
-                        "[NM-PROF pid={} sub=#{} fence={}] total={:.2}ms (gmem={:.2}ms sys={:.2}ms cs={:.2}ms cs_ind={:.2}ms blit={:.2}ms gaps={:.2}ms tail={:.2}ms other={:.2}ms) entries={} slots={} draws={} bar={} | cpu_us(plan={} ser={} emit={} clean={} sub={}) cleans={}({}KB) leases={} cmds={}",
+                        "[NM-PROF pid={} sub=#{} fence={}] total={:.2}ms gap=0.0us (gmem={:.2}ms sys={:.2}ms cs={:.2}ms cs_ind={:.2}ms blit={:.2}ms gaps={:.2}ms tail={:.2}ms other={:.2}ms) entries={} slots={} draws={} bar={} present={} cpu_submit_us={:.1} gpu_ts={}..{} | cpu_us(plan={} ser={} emit={} clean={} sub={}) cleans={}({}KB) leases={} cmds={}",
                         std::process::id(),
                         prof_submit_id,
                         fence.value,
@@ -12087,6 +12236,10 @@ fn batch_commit_impl(
                         total_slots,
                         total_draws,
                         total_bar,
+                        frozen.telemetry.present_count,
+                        prof_cpu_submit_ns as f64 / 1000.0,
+                        start_ts,
+                        end_ts,
                         prof_plan_us,
                         prof_ser_us,
                         prof_emit_us,
@@ -12204,12 +12357,8 @@ fn batch_commit_impl(
                     }
                     if prof_from_trigger {
                         let tmp_dir = std::env::temp_dir();
-                        let _ = std::fs::write(tmp_dir.join(format!("nm_prof_dump_{}.txt", std::process::id())), &report);
                         let _ = std::fs::write(tmp_dir.join(format!("nm_prof_dump_{}_{}.txt", std::process::id(), prof_submit_id)), &report);
-                        let _ = std::fs::write(tmp_dir.join("nm_prof_dump.txt"), &report);
-                        let dump_path = format!("/tmp/nm_prof_dump_{}.txt", std::process::id());
-                        let _ = std::fs::write(&dump_path, &report);
-                        let _ = std::fs::write("/tmp/nm_prof_dump.txt", &report);
+                        write_profile_dump(&report);
                         if let Some(ref tp) = prof_trigger_path {
                             let _ = std::fs::remove_file(tp);
                         }

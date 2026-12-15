@@ -1513,6 +1513,7 @@ mod tests {
         p.blit_copy_texture(ubwc_ok, lin, 1024, 768);
         let frozen = p.freeze_to_batch(&reg, &mut cache, 1).unwrap();
         assert!(!frozen.batch_bytes.is_empty());
+        assert_eq!(frozen.telemetry.present_count, 0);
 
         // Negative 1: UBWC without batch_flags::ALLOW_UBWC rejected
         let mut p_noflag = CommandPlan::new(
@@ -2240,6 +2241,7 @@ mod tests {
 
         let frozen = p.freeze_to_batch(&reg, &mut cache, 1).unwrap();
         assert!(!frozen.batch_bytes.is_empty());
+        assert_eq!(frozen.telemetry.present_count, 2);
 
         // Sysmem 4x MSAA with LoadAction::Clear:
         // - GMEM-tileable MSAA attachments now legally execute via an empty-body GMEM Clear+Store pre-pass.

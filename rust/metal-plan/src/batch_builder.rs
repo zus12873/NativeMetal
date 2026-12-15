@@ -9003,6 +9003,7 @@ impl CommandPlan {
                     });
                 }
                 PlannedOp::PresentScanout { target } => {
+                    telemetry.present_count += 1;
                     let idx = ensure_res(target, &mut resources, res_index_by_id)?;
                     let desc = resources[idx as usize];
                     crate::layout::validate_gop_scanout_target(&desc)
@@ -9043,6 +9044,7 @@ impl CommandPlan {
                     });
                 }
                 PlannedOp::PresentDrawable { target } => {
+                    telemetry.present_count += 1;
                     let idx = ensure_res(target, &mut resources, res_index_by_id)?;
                     let desc = resources[idx as usize];
                     crate::layout::validate_present_drawable_target(&desc)
@@ -9603,6 +9605,8 @@ pub struct BatchTelemetryStats {
     pub sysmem_pass_count: u64,
     pub ubwc_pass_count: u64,
     pub depth_pass_count: u64,
+    /// Drawables and scanout targets handed over for display.
+    pub present_count: u64,
     pub cache_clean_calls: u64,
     pub cache_clean_bytes: u64,
     pub cache_invalidate_calls: u64,
