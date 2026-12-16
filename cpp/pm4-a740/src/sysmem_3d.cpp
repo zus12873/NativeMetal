@@ -948,7 +948,10 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                 if (ds_is_s8_only) {
                     ds_stencil_va = ds.va;
                     ds_stencil_tiled = ds_tiled;
-                    ds_stencil_arr_pitch = ds_tiled.layer_size;
+                    ds_stencil_arr_pitch = (ds.array_pitch_bytes >= ds_tiled.layer_size &&
+                                            (ds.array_pitch_bytes & 0xFFFu) == 0u)
+                                               ? ds.array_pitch_bytes
+                                               : ds_tiled.layer_size;
                     ds_stencil_w = ds.width;
                     ds_stencil_h = ds.height;
                 } else if (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
@@ -1010,7 +1013,10 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                 if (sep_stencil->pixel_format == NM_FMT_STENCIL8) {
                     ds_stencil_va = sep_stencil->va;
                     ds_stencil_tiled = sep_base_tiled;
-                    ds_stencil_arr_pitch = sep_base_tiled.layer_size;
+                    ds_stencil_arr_pitch = (sep_stencil->array_pitch_bytes >= sep_base_tiled.layer_size &&
+                                            (sep_stencil->array_pitch_bytes & 0xFFFu) == 0u)
+                                               ? sep_stencil->array_pitch_bytes
+                                               : sep_base_tiled.layer_size;
                 } else {
                     uint64_t st_off = 0ULL;
                     NmEmitStatus sst = nm_a740_compute_d32s8_stencil_plane(
@@ -1781,8 +1787,13 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             : (ubwc ? ds_pixel_va : ds.va);
         const uint32_t dpitch_val = ds_is_s8_only ? ds_stencil_tiled.pixel_pitch : ds.stride_bytes;
         const uint32_t darr = ds_is_s8_only
-            ? ds_stencil_tiled.layer_size
-            : (ubwc ? ds_ubwc.pixel_layer_size : ds_tiled.layer_size);
+            ? ds_stencil_arr_pitch
+            : (ubwc
+                   ? ds_ubwc.pixel_layer_size
+                   : ((ds.array_pitch_bytes >= ds_tiled.layer_size &&
+                       (ds.array_pitch_bytes & 0xFFFu) == 0u)
+                          ? ds.array_pitch_bytes
+                          : ds_tiled.layer_size));
         const auto dinfo = RB_DEPTH_BUFFER_INFO(
             A7XX, .depth_format = dfmt, .tilemode = dtile, .losslesscompen = ubwc);
         const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = dfmt);

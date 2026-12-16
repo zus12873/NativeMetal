@@ -45,7 +45,7 @@ typedef struct NmPm4LrzSlot {
     uint8_t prev_dir;                  /* 0=UNKNOWN, 1=LESS, 2=GREATER */
     uint8_t disable_write_for_rp;      /* 0 or 1 */
     uint8_t color_written_with_z_test; /* 0 or 1 */
-    uint32_t reserved;
+    uint32_t reserved;                 /* tracked depth stride_bytes (pitch) to prevent mip/view LRZ collisions */
 } NmPm4LrzSlot;
 
 typedef struct NmPm4LrzTracker {

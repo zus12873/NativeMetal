@@ -1129,9 +1129,16 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
 
     NmA740Ubwc4Layout ubwc{};
     NmA740Tiled63Layout tiled{};
+    NmA740Tiled63MipLayout tiled_mip{};
     const bool is_tiled63 = (params->layout == NM_LAYOUT_TILED_6_3);
     const bool explicit_ubwc = (is_ubwc && params->ubwc_flag_va != 0ULL);
+    const bool is_depth_stencil_fmt =
+        (params->pixel_format == NM_FMT_DEPTH16_UNORM ||
+         params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
+         params->pixel_format == NM_FMT_STENCIL8 ||
+         params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
     uint32_t pitchalign_rel = 0u;
+    uint32_t tiled_default_layer_size = 0u;
     uint64_t pixel_va = params->gpu_va;
     uint64_t ubwc_flag_va = params->gpu_va;
     if (is_ubwc) {
@@ -1217,15 +1224,31 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
             params->tex_type == NM_A740_TEX_BUFFER) {
             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
-        const uint32_t t_layers = (params->tex_type == NM_A740_TEX_3D) ? depth : total_layers;
-        NmEmitStatus tst = nm_a740_validate_tiled63_surface(
-            params->gpu_va, 0u, 0u /* check_size=0 */,
-            params->width, params->height, params->stride_bytes,
-            params->pixel_format, samples, t_layers, &tiled);
-        if (tst != NM_EMIT_OK) {
-            return tst;
+        if (mips > 1u && is_depth_stencil_fmt) {
+            if (params->tex_type == NM_A740_TEX_3D || samples > 1u) {
+                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            }
+            NmEmitStatus tst = nm_a740_validate_tiled63_mip_surface(
+                params->gpu_va, 0u, 0u /* check_size=0 */,
+                params->width, params->height, params->stride_bytes,
+                params->pixel_format, samples, mips, total_layers, &tiled_mip);
+            if (tst != NM_EMIT_OK) {
+                return tst;
+            }
+            pitchalign_rel = tiled_mip.pitchalign_rel;
+            tiled_default_layer_size = tiled_mip.layer_size;
+        } else {
+            const uint32_t t_layers = (params->tex_type == NM_A740_TEX_3D) ? depth : total_layers;
+            NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+                params->gpu_va, 0u, 0u /* check_size=0 */,
+                params->width, params->height, params->stride_bytes,
+                params->pixel_format, samples, t_layers, &tiled);
+            if (tst != NM_EMIT_OK) {
+                return tst;
+            }
+            pitchalign_rel = tiled.pitchalign_rel;
+            tiled_default_layer_size = tiled.layer_size;
         }
-        pitchalign_rel = tiled.pitchalign_rel;
     }
 
     const enum a6xx_tile_mode tile =
@@ -1267,9 +1290,9 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
             default_array_pitch = mip_l.layer_size_bytes;
         }
     }
-    uint32_t tiled_array_pitch = tiled.layer_size;
+    uint32_t tiled_array_pitch = tiled_default_layer_size;
     if (is_tiled63 && eff_array_pitch_param == 0u && mips > 1u &&
-        params->tex_type != NM_A740_TEX_3D) {
+        !is_depth_stencil_fmt && params->tex_type != NM_A740_TEX_3D) {
         NmA740LinearMipLayout tm_l{};
         if (nm_a740_compute_tiled63_mip_layout_ex(
                 params->width, params->height, params->pixel_format,
@@ -1366,12 +1389,8 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     }
     // Mesa fd6_layout.c:163-173 & fd6_view.cc:278-279:
     // Set TILE_ALL on all TILE6_3 surfaces (so all mip levels and narrow surfaces stay TILE6_3
-    // matching nm_a740_compute_tiled63_mip_layout) and on all depth/stencil UBWC surfaces.
-    const bool is_depth_stencil_fmt =
-        (params->pixel_format == NM_FMT_DEPTH16_UNORM ||
-         params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
-         params->pixel_format == NM_FMT_STENCIL8 ||
-         params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+    // matching nm_a740_compute_tiled63_mip_layout & nm_a740_compute_tiled63_ds_mip_layout) and on
+    // all depth/stencil / multi-mip / 3D UBWC surfaces.
     if (is_tiled63 ||
         (is_ubwc && (is_depth_stencil_fmt || mips > 1u || explicit_ubwc ||
                      params->tex_type == NM_A740_TEX_3D))) {

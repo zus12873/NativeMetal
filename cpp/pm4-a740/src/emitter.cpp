@@ -4459,6 +4459,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     const auto &s = limits.lrz_tracker->slots[si];
                                     if (s.valid && s.depth_va == ds_lrz_key(ds) &&
                                         s.width == rp.render_width && s.height == rp.render_height &&
+                                        s.reserved == ds.stride_bytes &&
                                         lrz_depth_formats_compatible(s.pixel_format, ds.pixel_format)) {
                                         gmem_lrz_eligible = true;
                                         gmem_lrz_is_reuse = true;
@@ -6559,6 +6560,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         slot.height = rp.render_height;
                                         slot.pixel_format = ds.pixel_format;
                                         slot.clear_depth_bits = ds.clear_value[0];
+                                        slot.reserved = ds.stride_bytes;
                                         slot.valid = 1u;
                                         slot.prev_dir = 0u;
                                         slot.disable_write_for_rp = 0u;
@@ -7528,6 +7530,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     slot.height = rp.render_height;
                                     slot.pixel_format = ds.pixel_format;
                                     slot.clear_depth_bits = ds.clear_value[0];
+                                    slot.reserved = ds.stride_bytes;
                                     slot.valid = 1u;
                                     slot.prev_dir = 0u;
                                     slot.disable_write_for_rp = 0u;
@@ -7550,6 +7553,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     const auto &s = limits.lrz_tracker->slots[si];
                                     if (s.valid && s.depth_va == sys_ds_key &&
                                         s.width == rp.render_width && s.height == rp.render_height &&
+                                        s.reserved == ds.stride_bytes &&
                                         lrz_depth_formats_compatible(s.pixel_format, ds.pixel_format)) {
                                         found = static_cast<int32_t>(si);
                                         break;
@@ -7575,6 +7579,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         note_lrz_slot(found);
                                     } else {
                                         slot.valid = 0u;
+                                    }
+                                } else {
+                                    if (ds.store_action == NM_STORE_ACTION_STORE) {
+                                        invalidate_lrz_va(sys_ds_key);
                                     }
                                 }
                             } else {

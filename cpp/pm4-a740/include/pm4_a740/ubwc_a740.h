@@ -167,6 +167,71 @@ NmEmitStatus nm_a740_compute_d32s8_stencil_plane_ubwc(uint32_t width,
                                                       uint64_t *out_stencil_offset,
                                                       NmA740Tiled63Layout *out_stencil_layout);
 
+#define NM_A740_TILED63_MAX_MIP_LEVELS UINT32_C(15)
+
+/* Exact Adreno 740 non-UBWC macrotiled (TILE6_3) depth/stencil mipmap + array-layer layout
+ * matching pinned Mesa 85fda3b36405 (`fd6_layout.c:163-348`, `freedreno_layout.h:189-238`,
+ * `fd6_view.cc:252-279`). Depth/stencil surfaces set `tile_all = true`, so every mip level
+ * `0..mip_levels-1` stays `TILE6_3` (`TEX_MEMOBJ_3_TILE_ALL`). Combined D32F_S8 stores the
+ * S8 mip pyramid right after the 4 KiB-aligned D32F mip pyramid inside each array slice,
+ * staying 100% bit-identical to single-mip `nm_a740_compute_tiled63_layout` when `mips == 1`. */
+typedef struct NmA740Tiled63MipLayout {
+    uint32_t width0;
+    uint32_t height0;
+    uint32_t mip_levels;
+    uint32_t array_layers;
+    uint32_t sample_count;
+    uint32_t cpp;
+    uint32_t pitchalign_rel;
+    uint32_t pitch_align_bytes;
+    uint32_t height_align;
+    uint32_t level_offset[NM_A740_TILED63_MAX_MIP_LEVELS];
+    uint32_t level_pitch[NM_A740_TILED63_MAX_MIP_LEVELS];
+    uint32_t level_size[NM_A740_TILED63_MAX_MIP_LEVELS];
+    uint32_t depth_layer_size;
+    uint32_t stencil_plane_offset;
+    uint32_t stencil_level_offset[NM_A740_TILED63_MAX_MIP_LEVELS];
+    uint32_t stencil_level_pitch[NM_A740_TILED63_MAX_MIP_LEVELS];
+    uint32_t stencil_level_size[NM_A740_TILED63_MAX_MIP_LEVELS];
+    uint32_t stencil_layer_size;
+    uint32_t layer_size;
+    uint64_t total_bo_bytes;
+} NmA740Tiled63MipLayout;
+
+/* Compute exact Adreno 740 TILE6_3 depth/stencil mipmap layout (honoring an optional
+ * macrotile-aligned mip-0 pitch0_override when non-zero). Multi-mip (mip_levels > 1) requires
+ * 1x depth/stencil formats (D16, D32F, S8, D32F_S8) with TILE_ALL across all levels. */
+NmEmitStatus nm_a740_compute_tiled63_ds_mip_layout_ex(uint32_t width0,
+                                                      uint32_t height0,
+                                                      uint16_t pixel_format,
+                                                      uint32_t sample_count,
+                                                      uint32_t mip_levels,
+                                                      uint32_t layers,
+                                                      uint32_t pitch0_override,
+                                                      NmA740Tiled63MipLayout *out_layout);
+
+NmEmitStatus nm_a740_compute_tiled63_ds_mip_layout(uint32_t width0,
+                                                   uint32_t height0,
+                                                   uint16_t pixel_format,
+                                                   uint32_t sample_count,
+                                                   uint32_t mip_levels,
+                                                   uint32_t layers,
+                                                   NmA740Tiled63MipLayout *out_layout);
+
+/* Validate an existing mipmapped TILE6_3 depth/stencil surface BO (4 KiB base VA, macrotile-aligned
+ * mip-0 stride_bytes, and sufficient backing size when check_size != 0). */
+NmEmitStatus nm_a740_validate_tiled63_mip_surface(uint64_t bo_va,
+                                                  uint64_t size_bytes,
+                                                  uint32_t check_size,
+                                                  uint32_t width0,
+                                                  uint32_t height0,
+                                                  uint32_t stride_bytes,
+                                                  uint16_t pixel_format,
+                                                  uint32_t sample_count,
+                                                  uint32_t mip_levels,
+                                                  uint32_t layers,
+                                                  NmA740Tiled63MipLayout *out_layout);
+
 #ifdef __cplusplus
 }
 #endif

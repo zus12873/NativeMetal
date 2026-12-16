@@ -1992,7 +1992,11 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
             // registers paired with separate TILE6_3 stencil plane (with depth test/write disabled).
             const uint64_t st_va = is_tiled63 ? ds.va : 0ULL;
             const uint32_t st_pitch_val = is_tiled63 ? tiled.pixel_pitch : 0u;
-            const uint32_t st_apitch_val = is_tiled63 ? tiled.layer_size : 0u;
+            const uint32_t st_apitch_val = is_tiled63
+                ? ((ds.array_pitch_bytes >= tiled.layer_size && (ds.array_pitch_bytes & 0xFFFu) == 0u)
+                       ? ds.array_pitch_bytes
+                       : tiled.layer_size)
+                : 0u;
 
             const auto dinfo = RB_DEPTH_BUFFER_INFO(
                 A7XX, .depth_format = DEPTH6_32, .tilemode = TILE6_3, .losslesscompen = false);
@@ -2047,7 +2051,9 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         const uint32_t darr = is_ubwc
             ? ubwc.pixel_layer_size
             : (is_tiled63
-                ? tiled.layer_size
+                ? ((ds.array_pitch_bytes >= tiled.layer_size && (ds.array_pitch_bytes & 0xFFFu) == 0u)
+                       ? ds.array_pitch_bytes
+                       : tiled.layer_size)
                 : (ds.array_pitch_bytes ? ds.array_pitch_bytes : (ds.stride_bytes * ds.height)));
         const auto dapitch = A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(.rb_depth_buffer_array_pitch = darr);
         const auto dbase = pack_A6XX_RB_DEPTH_BUFFER_BASE({.qword = pixel_va});
@@ -2091,7 +2097,10 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                         if (sep_stencil->pixel_format == NM_FMT_STENCIL8) {
                             st_va = sep_stencil->va;
                             st_pitch_val = st_base_tiled.pixel_pitch;
-                            st_apitch_val = st_base_tiled.layer_size;
+                            st_apitch_val = (sep_stencil->array_pitch_bytes >= st_base_tiled.layer_size &&
+                                             (sep_stencil->array_pitch_bytes & 0xFFFu) == 0u)
+                                                ? sep_stencil->array_pitch_bytes
+                                                : st_base_tiled.layer_size;
                         } else if (sep_stencil->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
                             uint64_t st_off = 0ULL;
                             NmA740Tiled63Layout st_layout{};

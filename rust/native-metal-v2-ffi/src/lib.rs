@@ -3068,7 +3068,128 @@ fn resource_create_view_impl(
                                 p.pixel_pitch == stride_bytes
                                     && view_size_bytes >= u64::from(p.layer_size)
                             })))));
-        if !d32fs8_plane_ok && !full_surface_ok && !tiled63_subview_ok && !ubwc4_subview_ok {
+        let tiled63_ds_mip_ok = {
+            let mut root_tex_desc = parent_desc;
+            let mut cur_parent = g
+                .registry
+                .get_live(parent_tok)
+                .ok()
+                .and_then(|r| r.parent_token);
+            for _ in 0..16 {
+                let Some(ptok) = cur_parent else { break };
+                if ptok.kind == ResourceKind::Heap as u16 {
+                    break;
+                }
+                let Some(pr) = g.registry.get_any(ptok) else { break };
+                root_tex_desc = pr.descriptor;
+                cur_parent = pr.parent_token;
+            }
+            let root_samples = g
+                .tiled_sample_counts
+                .get(&root_tex_desc.token.id)
+                .copied()
+                .unwrap_or(1u32);
+            let rel_offset = parent_desc
+                .gpu_addr
+                .va
+                .checked_sub(root_tex_desc.gpu_addr.va)
+                .and_then(|d| d.checked_add(byte_offset));
+            let fmt_ok = pixel_format == parent_desc.pixel_format
+                || (parent_desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
+                    && (pixel_format == PixelFormat::Depth32Float as u16
+                        || pixel_format == PixelFormat::Stencil8 as u16));
+            if root_tex_desc.layout == ImageLayout::Tiled6_3 as u16
+                && parent_desc.layout == ImageLayout::Tiled6_3 as u16
+                && view_layout == ImageLayout::Tiled6_3 as u16
+                && metal_plan::is_depth_stencil_format(root_tex_desc.pixel_format)
+                && fmt_ok
+                && parent_samples == 1
+                && root_samples == 1
+                && (byte_offset & 4095) == 0
+                && view_size_bytes > 0
+                && width > 0
+                && height > 0
+                && root_tex_desc.width > 0
+                && root_tex_desc.height > 0
+                && rel_offset.is_some()
+                && metal_plan::compute_tiled63_layout(
+                    root_tex_desc.width,
+                    root_tex_desc.height,
+                    root_tex_desc.pixel_format,
+                    1,
+                    1,
+                )
+                .is_some_and(|t0| t0.pixel_pitch == root_tex_desc.stride_bytes)
+            {
+                let rel_off = rel_offset.unwrap();
+                let max_dim = root_tex_desc.width.max(root_tex_desc.height);
+                let max_mips = ((32 - max_dim.leading_zeros()) as usize)
+                    .min(metal_plan::ADRENO740_MAX_MIP_LEVELS);
+                let want_stencil_plane = root_tex_desc.pixel_format
+                    == PixelFormat::Depth32FloatStencil8 as u16
+                    && pixel_format == PixelFormat::Stencil8 as u16;
+                let mut matched = false;
+                for mips in 2..=max_mips {
+                    let Some(mip) = metal_plan::compute_tiled63_ds_mip_layout(
+                        root_tex_desc.width,
+                        root_tex_desc.height,
+                        root_tex_desc.pixel_format,
+                        1,
+                        mips as u32,
+                        1,
+                    ) else {
+                        continue;
+                    };
+                    let layer_sz = u64::from(mip.layer_size);
+                    if layer_sz == 0
+                        || root_tex_desc.gpu_addr.size_bytes < layer_sz
+                        || (root_tex_desc.gpu_addr.size_bytes % layer_sz) != 0
+                    {
+                        continue;
+                    }
+                    let in_slice = rel_off % layer_sz;
+                    for lvl in 0..mips {
+                        let lw = (root_tex_desc.width >> lvl).max(1);
+                        let lh = (root_tex_desc.height >> lvl).max(1);
+                        if lw != width || lh != height {
+                            continue;
+                        }
+                        if want_stencil_plane {
+                            let st_off = u64::from(mip.stencil_plane_offset)
+                                + u64::from(mip.stencil_level_offset[lvl]);
+                            if in_slice == st_off
+                                && stride_bytes == mip.stencil_level_pitch[lvl]
+                                && view_size_bytes >= u64::from(mip.stencil_level_size[lvl])
+                            {
+                                matched = true;
+                                break;
+                            }
+                        } else {
+                            let d_off = u64::from(mip.level_offset[lvl]);
+                            let min_sz = if pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+                                layer_sz.saturating_sub(d_off)
+                            } else {
+                                u64::from(mip.level_size[lvl])
+                            };
+                            if in_slice == d_off
+                                && stride_bytes == mip.level_pitch[lvl]
+                                && view_size_bytes >= min_sz
+                            {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if matched {
+                        break;
+                    }
+                }
+                matched
+            } else {
+                false
+            }
+        };
+        if !d32fs8_plane_ok && !tiled63_ds_mip_ok && !full_surface_ok && !tiled63_subview_ok && !ubwc4_subview_ok {
             g.last_error = format!(
                 "tiled/ubwc view mismatch parent_layout={} view_layout={} off={} sz={}/{} {}x{} vs {}x{} stride={}/{} bpb={}/{}",
                 parent_desc.layout, view_layout, byte_offset, view_size_bytes, parent_desc.gpu_addr.size_bytes,
@@ -20198,6 +20319,319 @@ mod tests {
         assert_eq!(nm_v2_device_get_telemetry(dev, &mut snap), NM_V2_OK);
         assert_eq!(snap.submit_count, 2);
 
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn test_item5b_tiled63_mipmapped_depth_stencil_views_and_render_passes() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+
+        // Exact Weather.app geometry: 16x16 D32F_S8, 4 mips, 1 layer, TILE6_3.
+        let layout = metal_plan::compute_tiled63_ds_mip_layout(
+            16,
+            16,
+            PixelFormat::Depth32FloatStencil8 as u16,
+            1,
+            4,
+            1,
+        )
+        .expect("16x16 mips=4 D32F_S8 layout");
+        let mut ds_tex = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::Texture2D as u16,
+                layout.total_bo_bytes,
+                4096,
+                PixelFormat::Depth32FloatStencil8 as u16,
+                ImageLayout::Tiled6_3 as u16,
+                16,
+                16,
+                layout.level_pitch[0],
+                0,
+                &mut ds_tex,
+            ),
+            NM_V2_OK
+        );
+
+        // Create D32F & S8 plane sub-views for every mip level 0..3 and attach each pair to a render pass!
+        let mut d_views = [NmV2ResourceInfo::default(); 4];
+        let mut s_views = [NmV2ResourceInfo::default(); 4];
+        for lvl in 0..4usize {
+            let lw = (16u32 >> lvl).max(1);
+            let lh = (16u32 >> lvl).max(1);
+            assert_eq!(
+                nm_v2_resource_create_view_with_layout(
+                    dev,
+                    ds_tex.token_id,
+                    ds_tex.token_generation,
+                    ds_tex.token_kind,
+                    ds_tex.token_flags,
+                    ResourceKind::TextureView as u16,
+                    ImageLayout::Tiled6_3 as u16,
+                    u64::from(layout.level_offset[lvl]),
+                    u64::from(layout.level_size[lvl]),
+                    PixelFormat::Depth32Float as u16,
+                    lw,
+                    lh,
+                    layout.level_pitch[lvl],
+                    &mut d_views[lvl],
+                ),
+                NM_V2_OK
+            );
+            assert_eq!(d_views[lvl].gpu_va, ds_tex.gpu_va + u64::from(layout.level_offset[lvl]));
+
+            let st_off = u64::from(layout.stencil_plane_offset) + u64::from(layout.stencil_level_offset[lvl]);
+            assert_eq!(
+                nm_v2_resource_create_view_with_layout(
+                    dev,
+                    ds_tex.token_id,
+                    ds_tex.token_generation,
+                    ds_tex.token_kind,
+                    ds_tex.token_flags,
+                    ResourceKind::TextureView as u16,
+                    ImageLayout::Tiled6_3 as u16,
+                    st_off,
+                    u64::from(layout.stencil_level_size[lvl]),
+                    PixelFormat::Stencil8 as u16,
+                    lw,
+                    lh,
+                    layout.stencil_level_pitch[lvl],
+                    &mut s_views[lvl],
+                ),
+                NM_V2_OK
+            );
+            assert_eq!(s_views[lvl].gpu_va, ds_tex.gpu_va + st_off);
+        }
+
+        // Combined D32F_S8 sub-mip view (levels 1..3 -> 8x8) and nested X32_Stencil8 view from it!
+        let mut sub_d32s8 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                ds_tex.token_id,
+                ds_tex.token_generation,
+                ds_tex.token_kind,
+                ds_tex.token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                u64::from(layout.level_offset[1]),
+                layout.total_bo_bytes - u64::from(layout.level_offset[1]),
+                PixelFormat::Depth32FloatStencil8 as u16,
+                8,
+                8,
+                layout.level_pitch[1],
+                &mut sub_d32s8,
+            ),
+            NM_V2_OK
+        );
+        let mut nested_s8 = NmV2ResourceInfo::default();
+        let nested_st_off = u64::from(layout.stencil_plane_offset - layout.level_offset[1])
+            + u64::from(layout.stencil_level_offset[2]);
+        assert_eq!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                sub_d32s8.token_id,
+                sub_d32s8.token_generation,
+                sub_d32s8.token_kind,
+                sub_d32s8.token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                nested_st_off,
+                u64::from(layout.stencil_level_size[2]),
+                PixelFormat::Stencil8 as u16,
+                4,
+                4,
+                layout.stencil_level_pitch[2],
+                &mut nested_s8,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nested_s8.gpu_va,
+            ds_tex.gpu_va + u64::from(layout.stencil_plane_offset) + u64::from(layout.stencil_level_offset[2])
+        );
+
+        // Negative view checks: unaligned offset, non-mip dimension, undersized view,
+        // wrong mip offset (8192 is mip 2, not mip 1 8x8), and invalid D32F -> S8 plane cross-view.
+        let mut bad_view = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                ds_tex.token_id,
+                ds_tex.token_generation,
+                ds_tex.token_kind,
+                ds_tex.token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                2048,
+                4096,
+                PixelFormat::Depth32Float as u16,
+                8,
+                8,
+                256,
+                &mut bad_view,
+            ),
+            NM_V2_ERR_UNSUPPORTED
+        );
+        assert_eq!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                ds_tex.token_id,
+                ds_tex.token_generation,
+                ds_tex.token_kind,
+                ds_tex.token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                4096,
+                4096,
+                PixelFormat::Depth32Float as u16,
+                12,
+                12,
+                256,
+                &mut bad_view,
+            ),
+            NM_V2_ERR_UNSUPPORTED
+        );
+        assert_eq!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                ds_tex.token_id,
+                ds_tex.token_generation,
+                ds_tex.token_kind,
+                ds_tex.token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                4096,
+                2048,
+                PixelFormat::Depth32Float as u16,
+                8,
+                8,
+                256,
+                &mut bad_view,
+            ),
+            NM_V2_ERR_UNSUPPORTED
+        );
+        assert_eq!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                ds_tex.token_id,
+                ds_tex.token_generation,
+                ds_tex.token_kind,
+                ds_tex.token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                8192,
+                4096,
+                PixelFormat::Depth32Float as u16,
+                8,
+                8,
+                256,
+                &mut bad_view,
+            ),
+            NM_V2_ERR_UNSUPPORTED
+        );
+        assert_eq!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                d_views[0].token_id,
+                d_views[0].token_generation,
+                d_views[0].token_kind,
+                d_views[0].token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                0,
+                4096,
+                PixelFormat::Stencil8 as u16,
+                16,
+                16,
+                128,
+                &mut bad_view,
+            ),
+            NM_V2_ERR_UNSUPPORTED
+        );
+
+        // Submit render passes attaching every mip 0..3 as D32F + separate S8 in both GMEM & SYSMEM!
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        for mode in [RenderMode::Gmem as u32, RenderMode::Sysmem as u32] {
+            for lvl in 0..4usize {
+                let lw = (16u32 >> lvl).max(1);
+                let lh = (16u32 >> lvl).max(1);
+                let mut rp = NmV2RenderPassDesc::default();
+                rp.render_mode = mode;
+                rp.render_width = lw;
+                rp.render_height = lh;
+                rp.sample_count = 1;
+                rp.has_depth_stencil = 1;
+                rp.depth_stencil = NmV2RenderAttachmentDesc {
+                    token_id: d_views[lvl].token_id,
+                    token_generation: d_views[lvl].token_generation,
+                    token_kind: d_views[lvl].token_kind,
+                    token_flags: d_views[lvl].token_flags,
+                    load_action: LoadAction::Clear as u32,
+                    store_action: StoreAction::Store as u32,
+                    clear_value: [0x3F80_0000, 0, 0, 0],
+                };
+                rp.stencil_clear_value = 0x33;
+                rp.stencil_flags = native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
+                    | ((LoadAction::Clear as u32)
+                        << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
+                    | ((StoreAction::Store as u32)
+                        << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT)
+                    | native_metal_schema::attachment_flags::HAS_SEPARATE_STENCIL;
+                let sep_st = NmV2RenderAttachmentDesc {
+                    token_id: s_views[lvl].token_id,
+                    token_generation: s_views[lvl].token_generation,
+                    token_kind: s_views[lvl].token_kind,
+                    token_flags: s_views[lvl].token_flags,
+                    load_action: LoadAction::Clear as u32,
+                    store_action: StoreAction::Store as u32,
+                    clear_value: [0x33, 0, 0, 0],
+                };
+                assert_eq!(
+                    nm_v2_batch_begin_render_pass_mrt_full(
+                        batch,
+                        &rp,
+                        core::ptr::null(),
+                        0,
+                        &sep_st,
+                        1,
+                        core::ptr::null(),
+                    ),
+                    NM_V2_OK
+                );
+                assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+            }
+        }
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch);
+
+        assert_eq!(
+            nm_v2_resource_destroy(dev, nested_s8.token_id, nested_s8.token_generation, nested_s8.token_kind, nested_s8.token_flags),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(dev, sub_d32s8.token_id, sub_d32s8.token_generation, sub_d32s8.token_kind, sub_d32s8.token_flags),
+            NM_V2_OK
+        );
+        for lvl in 0..4usize {
+            assert_eq!(
+                nm_v2_resource_destroy(dev, d_views[lvl].token_id, d_views[lvl].token_generation, d_views[lvl].token_kind, d_views[lvl].token_flags),
+                NM_V2_OK
+            );
+            assert_eq!(
+                nm_v2_resource_destroy(dev, s_views[lvl].token_id, s_views[lvl].token_generation, s_views[lvl].token_kind, s_views[lvl].token_flags),
+                NM_V2_OK
+            );
+        }
+        assert_eq!(
+            nm_v2_resource_destroy(dev, ds_tex.token_id, ds_tex.token_generation, ds_tex.token_kind, ds_tex.token_flags),
+            NM_V2_OK
+        );
         nm_v2_device_destroy(dev);
     }
 }

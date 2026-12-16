@@ -30,6 +30,7 @@
 
 #include "NativeMetalV2FFI.h"
 #include "pm4_a740/descriptors_a740.h"
+#include "pm4_a740/ubwc_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "../../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
 
@@ -5329,6 +5330,455 @@ static void test_a740_scheduled_present_and_ios_feature_sets(id<MTLDevice> dev) 
     printf("PASS: A740 priority=1 default + scheduledPresent default OFF (A750 ON / A740 =1 opt-in) + FIFO + macOS supportsFeatureSet\n");
 }
 
+static void test_tiled63_mipmapped_depth_stencil_weather_vfx(id<MTLDevice> dev) {
+    // 1. Exact Weather.app / VFX.framework TexturePool.swift crash reproducer:
+    //    MTLPixelFormatDepth32Float_Stencil8 (260), 2D, 16x16, mips=4, arr=1, samp=1, Private, ShaderRead|RenderTarget.
+    MTLTextureDescriptor *wd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                                  width:16
+                                                                                 height:16
+                                                                              mipmapped:YES];
+    wd.mipmapLevelCount = 4;
+    wd.arrayLength = 1;
+    wd.sampleCount = 1;
+    wd.storageMode = MTLStorageModePrivate;
+    wd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> wTex = [dev newTextureWithDescriptor:wd];
+    assert(wTex != nil);
+    assert(wTex.mipmapLevelCount == 4);
+    assert(nm_v2_host_test_texture_layout(wTex) == NM_LAYOUT_TILED_6_3);
+    assert(wTex.allocatedSize == 32768u);
+
+    // Verify packed A740 descriptor matches Mesa fd6_view.cc:252-279 (TILE6_3, MIPLVLS=3, PITCH=256,
+    // PITCHALIGN=2, ARRAY_PITCH=32768, TILE_ALL set).
+    uint32_t dw[16]{};
+    assert(nm_v2_host_test_texture_pack_a740_desc(wTex, dw));
+    assert((dw[0] & A6XX_TEX_MEMOBJ_0_TILE_MODE__MASK) == A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_3));
+    assert((dw[0] & A6XX_TEX_MEMOBJ_0_FMT__MASK) == A6XX_TEX_MEMOBJ_0_FMT(FMT6_32_FLOAT));
+    assert((dw[0] & A6XX_TEX_MEMOBJ_0_MIPLVLS__MASK) == A6XX_TEX_MEMOBJ_0_MIPLVLS(3u));
+    assert(dw[1] == (A6XX_TEX_MEMOBJ_1_WIDTH(16u) | A6XX_TEX_MEMOBJ_1_HEIGHT(16u)));
+    assert((dw[2] & A6XX_TEX_MEMOBJ_2_PITCHALIGN__MASK) == A6XX_TEX_MEMOBJ_2_PITCHALIGN(2u));
+    assert((dw[2] & A6XX_TEX_MEMOBJ_2_PITCH__MASK) == A6XX_TEX_MEMOBJ_2_PITCH(256u));
+    assert((dw[3] & A6XX_TEX_MEMOBJ_3_TILE_ALL) != 0u);
+    assert((dw[3] & A6XX_TEX_MEMOBJ_3_ARRAY_PITCH__MASK) == A6XX_TEX_MEMOBJ_3_ARRAY_PITCH(32768u));
+    const uint64_t wBaseVa = static_cast<uint64_t>(dw[4]) | ((static_cast<uint64_t>(dw[5]) & 0x1FFFFULL) << 32u);
+    assert(wBaseVa != 0ULL && (wBaseVa & 4095ULL) == 0ULL);
+
+    // 2. Sub-range mip views: D32F_S8 levels=(1,3), Depth32Float levels=(2,2), X32_Stencil8 levels=(1,3).
+    id<MTLTexture> subD32S8 = [wTex newTextureViewWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                      textureType:MTLTextureType2D
+                                                           levels:NSMakeRange(1, 3)
+                                                           slices:NSMakeRange(0, 1)];
+    assert(subD32S8 != nil && subD32S8.width == 8 && subD32S8.height == 8 && subD32S8.mipmapLevelCount == 3);
+    uint32_t subDw[16]{};
+    assert(nm_v2_host_test_texture_pack_a740_desc(subD32S8, subDw));
+    const uint64_t subVa = static_cast<uint64_t>(subDw[4]) | ((static_cast<uint64_t>(subDw[5]) & 0x1FFFFULL) << 32u);
+    assert(subVa == wBaseVa + 4096ULL);
+    assert((subDw[0] & A6XX_TEX_MEMOBJ_0_MIPLVLS__MASK) == A6XX_TEX_MEMOBJ_0_MIPLVLS(2u));
+    assert((subDw[3] & A6XX_TEX_MEMOBJ_3_TILE_ALL) != 0u);
+
+    id<MTLTexture> stView = [wTex newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8
+                                                    textureType:MTLTextureType2D
+                                                         levels:NSMakeRange(1, 3)
+                                                         slices:NSMakeRange(0, 1)];
+    assert(stView != nil && stView.width == 8 && stView.height == 8 && stView.mipmapLevelCount == 3);
+    uint32_t stDw[16]{};
+    assert(nm_v2_host_test_texture_pack_a740_desc(stView, stDw));
+    const uint64_t stVa = static_cast<uint64_t>(stDw[4]) | ((static_cast<uint64_t>(stDw[5]) & 0x1FFFFULL) << 32u);
+    assert(stVa == wBaseVa + 16384ULL + 4096ULL);
+    assert((stDw[0] & A6XX_TEX_MEMOBJ_0_FMT__MASK) == A6XX_TEX_MEMOBJ_0_FMT(FMT6_8_UINT));
+    assert((stDw[0] & A6XX_TEX_MEMOBJ_0_MIPLVLS__MASK) == A6XX_TEX_MEMOBJ_0_MIPLVLS(2u));
+    assert((stDw[2] & A6XX_TEX_MEMOBJ_2_PITCHALIGN__MASK) == A6XX_TEX_MEMOBJ_2_PITCHALIGN(1u));
+    assert((stDw[2] & A6XX_TEX_MEMOBJ_2_PITCH__MASK) == A6XX_TEX_MEMOBJ_2_PITCH(128u));
+    assert((stDw[3] & A6XX_TEX_MEMOBJ_3_TILE_ALL) != 0u);
+
+    // Nested X32_Stencil8 view from subD32S8 (relative level 1 -> absolute level 2).
+    id<MTLTexture> nestedSt = [subD32S8 newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8
+                                                          textureType:MTLTextureType2D
+                                                               levels:NSMakeRange(1, 1)
+                                                               slices:NSMakeRange(0, 1)];
+    assert(nestedSt != nil && nestedSt.width == 4 && nestedSt.height == 4 && nestedSt.mipmapLevelCount == 1);
+    uint32_t nstDw[16]{};
+    assert(nm_v2_host_test_texture_pack_a740_desc(nestedSt, nstDw));
+    const uint64_t nstVa = static_cast<uint64_t>(nstDw[4]) | ((static_cast<uint64_t>(nstDw[5]) & 0x1FFFFULL) << 32u);
+    assert(nstVa == wBaseVa + 16384ULL + 8192ULL);
+
+    // 3. Render passes attaching EVERY mip level 0..3 of wTex (depth+stencil, depth-only, stencil-only,
+    //    and via subD32S8 view) in one command buffer!
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    assert(cb != nil);
+    for (NSUInteger lvl = 0; lvl < 4; ++lvl) {
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.depthAttachment.texture = wTex;
+        rpd.depthAttachment.level = lvl;
+        rpd.depthAttachment.slice = 0;
+        rpd.depthAttachment.loadAction = MTLLoadActionClear;
+        rpd.depthAttachment.storeAction = MTLStoreActionStore;
+        rpd.depthAttachment.clearDepth = 1.0;
+        rpd.stencilAttachment.texture = wTex;
+        rpd.stencilAttachment.level = lvl;
+        rpd.stencilAttachment.slice = 0;
+        rpd.stencilAttachment.loadAction = MTLLoadActionClear;
+        rpd.stencilAttachment.storeAction = MTLStoreActionStore;
+        rpd.stencilAttachment.clearStencil = 0x42;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        assert(enc != nil);
+        [enc endEncoding];
+    }
+    // Depth-only pass on mip 2, stencil-only pass on mip 3, and combined pass via subD32S8 at relative level 1 (abs 2).
+    {
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.depthAttachment.texture = wTex;
+        rpd.depthAttachment.level = 2;
+        rpd.depthAttachment.loadAction = MTLLoadActionLoad;
+        rpd.depthAttachment.storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        assert(enc != nil);
+        [enc endEncoding];
+    }
+    {
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.stencilAttachment.texture = wTex;
+        rpd.stencilAttachment.level = 3;
+        rpd.stencilAttachment.loadAction = MTLLoadActionClear;
+        rpd.stencilAttachment.storeAction = MTLStoreActionStore;
+        rpd.stencilAttachment.clearStencil = 7;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        assert(enc != nil);
+        [enc endEncoding];
+    }
+    {
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.depthAttachment.texture = subD32S8;
+        rpd.depthAttachment.level = 1;
+        rpd.depthAttachment.loadAction = MTLLoadActionClear;
+        rpd.depthAttachment.storeAction = MTLStoreActionStore;
+        rpd.stencilAttachment.texture = subD32S8;
+        rpd.stencilAttachment.level = 1;
+        rpd.stencilAttachment.loadAction = MTLLoadActionClear;
+        rpd.stencilAttachment.storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        assert(enc != nil);
+        [enc endEncoding];
+    }
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+    // 4. All 4 depth/stencil formats (D16, D32F, S8, D32F_S8) at 512x512 mips=10 + 2DArray + Cube + MTLHeap!
+    const MTLPixelFormat allDs[4] = {
+        MTLPixelFormatDepth16Unorm,
+        MTLPixelFormatDepth32Float,
+        MTLPixelFormatStencil8,
+        MTLPixelFormatDepth32Float_Stencil8,
+    };
+    for (MTLPixelFormat pf : allDs) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf
+                                                                                      width:512
+                                                                                     height:512
+                                                                                  mipmapped:YES];
+        td.mipmapLevelCount = 10;
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+        assert(t != nil && nm_v2_host_test_texture_layout(t) == NM_LAYOUT_TILED_6_3);
+        uint32_t d[16]{};
+        assert(nm_v2_host_test_texture_pack_a740_desc(t, d));
+        assert((d[0] & A6XX_TEX_MEMOBJ_0_MIPLVLS__MASK) == A6XX_TEX_MEMOBJ_0_MIPLVLS(9u));
+        assert((d[3] & A6XX_TEX_MEMOBJ_3_TILE_ALL) != 0u);
+    }
+
+    // 2DArray (2 slices, 4 mips) + Cube (6 faces, 4 mips) + MTLHeap placement!
+    {
+        MTLTextureDescriptor *ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                                      width:32
+                                                                                     height:32
+                                                                                  mipmapped:YES];
+        ad.textureType = MTLTextureType2DArray;
+        ad.mipmapLevelCount = 4;
+        ad.arrayLength = 2;
+        ad.storageMode = MTLStorageModePrivate;
+        ad.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        const MTLSizeAndAlign sa = [dev heapTextureSizeAndAlignWithDescriptor:ad];
+        assert(sa.size > 0 && sa.align == 4096u);
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.size = sa.size + 65536u;
+        hd.storageMode = MTLStorageModePrivate;
+        hd.type = MTLHeapTypePlacement;
+        id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+        assert(heap != nil);
+        id<MTLTexture> ht = [heap newTextureWithDescriptor:ad offset:4096u];
+        assert(ht != nil && ht.allocatedSize == sa.size && nm_v2_host_test_texture_layout(ht) == NM_LAYOUT_TILED_6_3);
+        uint32_t hdw[16]{};
+        assert(nm_v2_host_test_texture_pack_a740_desc(ht, hdw));
+        assert((hdw[0] & A6XX_TEX_MEMOBJ_0_MIPLVLS__MASK) == A6XX_TEX_MEMOBJ_0_MIPLVLS(3u));
+        assert((hdw[3] & A6XX_TEX_MEMOBJ_3_TILE_ALL) != 0u);
+
+        // Render into slice 1, mip 2 of heap-placed mipmapped D32F_S8 array.
+        id<MTLCommandBuffer> cb2 = [q commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.depthAttachment.texture = ht;
+        rpd.depthAttachment.level = 2;
+        rpd.depthAttachment.slice = 1;
+        rpd.depthAttachment.loadAction = MTLLoadActionClear;
+        rpd.depthAttachment.storeAction = MTLStoreActionStore;
+        rpd.stencilAttachment.texture = ht;
+        rpd.stencilAttachment.level = 2;
+        rpd.stencilAttachment.slice = 1;
+        rpd.stencilAttachment.loadAction = MTLLoadActionClear;
+        rpd.stencilAttachment.storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb2 renderCommandEncoderWithDescriptor:rpd];
+        assert(enc != nil);
+        [enc endEncoding];
+        [cb2 commit];
+        [cb2 waitUntilCompleted];
+        assert(cb2.status == MTLCommandBufferStatusCompleted && cb2.error == nil);
+
+        // Negative: layered rendering (renderTargetArrayLength > 1) into mipmapped TILED_6_3 depth MUST reject cleanly.
+        id<MTLCommandBuffer> cbBad = [q commandBuffer];
+        MTLRenderPassDescriptor *rpdBad = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpdBad.renderTargetArrayLength = 2;
+        rpdBad.depthAttachment.texture = ht;
+        rpdBad.depthAttachment.level = 1;
+        rpdBad.depthAttachment.loadAction = MTLLoadActionClear;
+        rpdBad.depthAttachment.storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> encBad = [cbBad renderCommandEncoderWithDescriptor:rpdBad];
+        assert(encBad == nil);
+    }
+
+    // Cube depth texture with 4 mips + blit copy at mip 2 (DepthFromDepthStencil & StencilFromDepthStencil).
+    {
+        MTLTextureDescriptor *cd = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                         size:32
+                                                                                    mipmapped:YES];
+        cd.mipmapLevelCount = 4;
+        cd.storageMode = MTLStorageModePrivate;
+        cd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        id<MTLTexture> cTex = [dev newTextureWithDescriptor:cd];
+        assert(cTex != nil && nm_v2_host_test_texture_layout(cTex) == NM_LAYOUT_TILED_6_3);
+        uint32_t cdw[16]{};
+        assert(nm_v2_host_test_texture_pack_a740_desc(cTex, cdw));
+        assert((cdw[0] & A6XX_TEX_MEMOBJ_0_MIPLVLS__MASK) == A6XX_TEX_MEMOBJ_0_MIPLVLS(3u));
+        assert((cdw[3] & A6XX_TEX_MEMOBJ_3_TILE_ALL) != 0u);
+
+        // Buffer <-> mip 2 depth/stencil blit roundtrip on wTex (D32F_S8 16x16 mips=4 -> mip 2 is 4x4).
+        id<MTLBuffer> dBuf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> sBuf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        assert(dBuf != nil && sBuf != nil);
+        id<MTLCommandBuffer> bcb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [bcb blitCommandEncoder];
+        assert(blit != nil);
+        [blit copyFromBuffer:dBuf sourceOffset:0 sourceBytesPerRow:64 sourceBytesPerImage:256
+                  sourceSize:MTLSizeMake(4, 4, 1) toTexture:wTex destinationSlice:0 destinationLevel:2
+           destinationOrigin:MTLOriginMake(0, 0, 0) options:MTLBlitOptionDepthFromDepthStencil];
+        [blit copyFromBuffer:sBuf sourceOffset:0 sourceBytesPerRow:64 sourceBytesPerImage:256
+                  sourceSize:MTLSizeMake(4, 4, 1) toTexture:wTex destinationSlice:0 destinationLevel:2
+           destinationOrigin:MTLOriginMake(0, 0, 0) options:MTLBlitOptionStencilFromDepthStencil];
+        [blit copyFromTexture:wTex sourceSlice:0 sourceLevel:2 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(4, 4, 1) toBuffer:dBuf destinationOffset:0
+       destinationBytesPerRow:64 destinationBytesPerImage:256 options:MTLBlitOptionDepthFromDepthStencil];
+        [blit copyFromTexture:wTex sourceSlice:0 sourceLevel:2 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(4, 4, 1) toBuffer:sBuf destinationOffset:0
+       destinationBytesPerRow:64 destinationBytesPerImage:256 options:MTLBlitOptionStencilFromDepthStencil];
+        [blit endEncoding];
+        [bcb commit];
+        [bcb waitUntilCompleted];
+        assert(bcb.status == MTLCommandBufferStatusCompleted && bcb.error == nil);
+    }
+
+    // 5. Negative: MSAA + mipmaps on depth/stencil MUST still return nil.
+    {
+        MTLTextureDescriptor *msBad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                                         width:32
+                                                                                        height:32
+                                                                                     mipmapped:YES];
+        msBad.textureType = MTLTextureType2DMultisample;
+        msBad.sampleCount = 4;
+        msBad.mipmapLevelCount = 3;
+        msBad.storageMode = MTLStorageModePrivate;
+        msBad.usage = MTLTextureUsageRenderTarget;
+        assert([dev newTextureWithDescriptor:msBad] == nil);
+    }
+
+    printf("PASS: Item 5b mipmapped TILED_6_3 depth/stencil (Weather.app 16x16x4 D32F_S8, views, GMEM/SYSMEM mips, heap, blits)\n");
+}
+
+static void test_heap_cs_only_tiled63_mps_aliasing_and_opt_in(id<MTLDevice> dev) {
+    const char *origEnv = getenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
+    const bool hadOrigEnv = (origEnv != nullptr);
+    const std::string savedEnv = origEnv ? std::string(origEnv) : std::string();
+    const uint32_t origChipId = nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_740);
+    auto restoreAll = [&]() {
+        (void)nm_v2_host_test_set_chip_id(dev, origChipId);
+        if (hadOrigEnv) setenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC", savedEnv.c_str(), 1);
+        else unsetenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
+    };
+
+    unsetenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
+
+    // 1. Exact Apple Music / MediaCoreUI MPSImageGaussianBlur (256x256 sigma=20.0) 7-texture
+    //    MTLHeap compute-only (usage=0x3, RGBA16Float) makeAliasable aliasing chain.
+    //    Every >=16x16 intermediate must use NM_LAYOUT_TILED_6_3 (zero UBWC flag plane) so
+    //    intra-CB aliasing (T3/T4/T7 overlapping live T1) can never read raw FP16 pixels as UBWC flags.
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+    hd.size = 2 * 1024 * 1024;
+    hd.storageMode = MTLStorageModePrivate;
+    hd.type = MTLHeapTypeAutomatic;
+    id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+    assert(heap != nil);
+
+    auto makeCsDesc = [](NSUInteger w, NSUInteger h, MTLTextureUsage usage) -> MTLTextureDescriptor * {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                     width:w
+                                                                                    height:h
+                                                                                 mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = usage;
+        return d;
+    };
+
+    auto checkCsTiled63 = [&](id<MTLTexture> tex, MTLTextureDescriptor *d) {
+        assert(tex != nil);
+        assert(nm_v2_host_test_texture_layout(tex) == NM_LAYOUT_TILED_6_3);
+        NmA740Tiled63Layout tiled{};
+        assert(nm_a740_compute_tiled63_layout((uint32_t)d.width, (uint32_t)d.height,
+                                              NM_FMT_RGBA16_FLOAT, 1u, 1u, &tiled) == NM_EMIT_OK);
+        NmA740Ubwc4Layout ubwc{};
+        assert(nm_a740_compute_ubwc4_layout((uint32_t)d.width, (uint32_t)d.height,
+                                            NM_FMT_RGBA16_FLOAT, 1u, 1u, 1u, &ubwc) == NM_EMIT_OK);
+        const MTLSizeAndAlign sa = [dev heapTextureSizeAndAlignWithDescriptor:d];
+        assert(sa.size == tiled.total_bo_bytes && sa.align == 4096u);
+        assert(sa.size < ubwc.total_bo_bytes);
+        assert(tex.allocatedSize == sa.size);
+        uint32_t dw[16]{};
+        assert(nm_v2_host_test_texture_pack_a740_desc(tex, dw));
+        assert((dw[0] & A6XX_TEX_MEMOBJ_0_TILE_MODE__MASK) == A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_3));
+        assert((dw[3] & A6XX_TEX_MEMOBJ_3_FLAG) == 0u);
+        assert(dw[7] == 0u && dw[8] == 0u && dw[9] == 0u && dw[10] == 0u);
+    };
+
+    const MTLTextureUsage csRw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    @autoreleasepool {
+        MTLTextureDescriptor *d1 = makeCsDesc(256, 50, csRw);
+        MTLTextureDescriptor *d2 = makeCsDesc(50, 50, csRw);
+        MTLTextureDescriptor *d3 = makeCsDesc(50, 28, csRw);
+        MTLTextureDescriptor *d4 = makeCsDesc(26, 26, csRw);
+        MTLTextureDescriptor *d5 = makeCsDesc(24, 20, csRw);
+        MTLTextureDescriptor *d6 = makeCsDesc(18, 18, csRw);
+        MTLTextureDescriptor *d7 = makeCsDesc(256, 18, csRw);
+
+        // Hold strong references across the whole chain, matching MTLCommandBuffer retention during encoding.
+        id<MTLTexture> t1 = [heap newTextureWithDescriptor:d1];
+        checkCsTiled63(t1, d1);
+        id<MTLTexture> t2 = [heap newTextureWithDescriptor:d2];
+        checkCsTiled63(t2, d2);
+        [t1 makeAliasable];
+
+        id<MTLTexture> t3 = [heap newTextureWithDescriptor:d3];
+        checkCsTiled63(t3, d3);
+        [t2 makeAliasable];
+
+        id<MTLTexture> t4 = [heap newTextureWithDescriptor:d4];
+        checkCsTiled63(t4, d4);
+        [t3 makeAliasable];
+
+        id<MTLTexture> t5 = [heap newTextureWithDescriptor:d5];
+        checkCsTiled63(t5, d5);
+        [t4 makeAliasable];
+
+        id<MTLTexture> t6 = [heap newTextureWithDescriptor:d6];
+        checkCsTiled63(t6, d6);
+        [t5 makeAliasable];
+
+        id<MTLTexture> t7 = [heap newTextureWithDescriptor:d7];
+        checkCsTiled63(t7, d7);
+        [t6 makeAliasable];
+        [t7 makeAliasable];
+
+        // Confirm intra-CB heap aliasing actively reused T1's byte range while T1 stayed live.
+        assert(t3.heapOffset == t1.heapOffset);
+        assert(t4.heapOffset > t1.heapOffset && t4.heapOffset < t1.heapOffset + t1.allocatedSize);
+        assert(t7.heapOffset > t1.heapOffset && t7.heapOffset < t1.heapOffset + t1.allocatedSize);
+        SEL aliasSel = sel_registerName("doesAliasResource:");
+        assert(((BOOL (*)(id, SEL, id))objc_msgSend)(t4, aliasSel, t1));
+        assert(((BOOL (*)(id, SEL, id))objc_msgSend)(t7, aliasSel, t1));
+
+        // Small (<16) compute-only MPS intermediate stays LINEAR; write-only (usage=0x2) gets TILED_6_3.
+        MTLTextureDescriptor *dSmall = makeCsDesc(22, 14, csRw);
+        id<MTLTexture> tSmall = [heap newTextureWithDescriptor:dSmall];
+        assert(tSmall != nil && nm_v2_host_test_texture_layout(tSmall) == NM_LAYOUT_LINEAR);
+        [tSmall makeAliasable];
+
+        MTLTextureDescriptor *dWo = makeCsDesc(64, 34, MTLTextureUsageShaderWrite);
+        id<MTLTexture> tWo = [heap newTextureWithDescriptor:dWo];
+        checkCsTiled63(tWo, dWo);
+        [tWo makeAliasable];
+    }
+
+    // 2. Render-target heap textures >= 32K px (usage=0x5 and usage=0x7) MUST retain UBWC 4.0
+    //    (e.g. Cyberpunk 2077), while < 32K px heap RTs route to TILE6_3 per PR #75.
+    {
+        const MTLTextureUsage rtUsages[2] = {
+            MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
+            MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
+        };
+        for (MTLTextureUsage u : rtUsages) {
+            MTLTextureDescriptor *rd = makeCsDesc(256, 256, u);
+            id<MTLTexture> rt = [heap newTextureWithDescriptor:rd];
+            assert(rt != nil && nm_v2_host_test_texture_layout(rt) == NM_LAYOUT_UBWC_4);
+            uint32_t rdw[16]{};
+            assert(nm_v2_host_test_texture_pack_a740_desc(rt, rdw));
+            assert((rdw[3] & A6XX_TEX_MEMOBJ_3_FLAG) != 0u);
+            [rt makeAliasable];
+
+            // PR #75: < 32K px heap RTs (e.g. 128x64 = 8192 px) route to TILE6_3 (zero UBWC flag clears).
+            MTLTextureDescriptor *smallRd = makeCsDesc(128, 64, u);
+            id<MTLTexture> smallRt = [heap newTextureWithDescriptor:smallRd];
+            assert(smallRt != nil && nm_v2_host_test_texture_layout(smallRt) == NM_LAYOUT_TILED_6_3);
+            [smallRt makeAliasable];
+        }
+    }
+
+    // 3. Default OFF holds on A740 & A750 even for >= 32K px textures; explicit
+    //    NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC=1 stays TILED_6_3; explicit =0 opts back into
+    //    UBWC 4.0 cleanly for >= 32K px textures (while < 32K px stays TILED_6_3 per PR #75).
+    {
+        MTLTextureDescriptor *d = makeCsDesc(256, 256, csRw);
+        MTLTextureDescriptor *dLargeA750 = makeCsDesc(640, 64, csRw);
+        (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_750);
+        id<MTLTexture> a750Tex = [heap newTextureWithDescriptor:dLargeA750];
+        checkCsTiled63(a750Tex, dLargeA750);
+        [a750Tex makeAliasable];
+
+        (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_740);
+        id<MTLTexture> a740DefTex = [heap newTextureWithDescriptor:d];
+        checkCsTiled63(a740DefTex, d);
+        [a740DefTex makeAliasable];
+
+        setenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC", "1", 1);
+        id<MTLTexture> disTex = [heap newTextureWithDescriptor:d];
+        checkCsTiled63(disTex, d);
+        [disTex makeAliasable];
+
+        setenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC", "0", 1);
+        NmA740Ubwc4Layout ubwc{};
+        assert(nm_a740_compute_ubwc4_layout(256u, 256u, NM_FMT_RGBA16_FLOAT, 1u, 1u, 1u, &ubwc) == NM_EMIT_OK);
+        const MTLSizeAndAlign saOptIn = [dev heapTextureSizeAndAlignWithDescriptor:d];
+        assert(saOptIn.size == ubwc.total_bo_bytes && saOptIn.align == 4096u);
+        id<MTLTexture> optInTex = [heap newTextureWithDescriptor:d];
+        assert(optInTex != nil && optInTex.allocatedSize == saOptIn.size);
+        assert(nm_v2_host_test_texture_layout(optInTex) == NM_LAYOUT_UBWC_4);
+        uint32_t udw[16]{};
+        assert(nm_v2_host_test_texture_pack_a740_desc(optInTex, udw));
+        assert((udw[3] & A6XX_TEX_MEMOBJ_3_FLAG) != 0u);
+        [optInTex makeAliasable];
+    }
+
+    restoreAll();
+    printf("PASS: Item 2 MTLHeap compute-only TILED_6_3 default (MPSImageGaussianBlur aliasing), RT UBWC_4 preserved, and =0 opt-in\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -5390,6 +5840,8 @@ int main() {
         NMV2_RUN_TEST(test_iosurface_active_ro_then_rw_shadow_fallback, dev);
         NMV2_RUN_TEST(test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface, dev);
         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
+        NMV2_RUN_TEST(test_tiled63_mipmapped_depth_stencil_weather_vfx, dev);
+        NMV2_RUN_TEST(test_heap_cs_only_tiled63_mps_aliasing_and_opt_in, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

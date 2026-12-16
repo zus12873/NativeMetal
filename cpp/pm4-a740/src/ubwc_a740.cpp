@@ -49,6 +49,13 @@ bool is_r8g8_2comp_format(uint16_t fmt) {
            fmt == NM_FMT_RG8_SNORM || fmt == NM_FMT_RG8_UINT || fmt == NM_FMT_RG8_SINT;
 }
 
+bool is_depth_stencil_tiled63_format(uint16_t fmt) {
+    return fmt == NM_FMT_DEPTH16_UNORM ||
+           fmt == NM_FMT_DEPTH32_FLOAT ||
+           fmt == NM_FMT_STENCIL8 ||
+           fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8;
+}
+
 void compressed_block_dims_tiled63(uint16_t fmt, uint32_t &bw, uint32_t &bh) {
     switch (fmt) {
         case NM_FMT_BC1_RGBA:
@@ -895,6 +902,183 @@ NmEmitStatus nm_a740_compute_d32s8_stencil_plane_ubwc(uint32_t width,
         return sst;
     }
     *out_stencil_offset = d_ubwc.pixel_offset + static_cast<uint64_t>(d_ubwc.pixel_layer_size);
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_compute_tiled63_ds_mip_layout_ex(uint32_t width0,
+                                                      uint32_t height0,
+                                                      uint16_t pixel_format,
+                                                      uint32_t sample_count,
+                                                      uint32_t mip_levels,
+                                                      uint32_t layers,
+                                                      uint32_t pitch0_override,
+                                                      NmA740Tiled63MipLayout *out_layout) {
+    if (!out_layout) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    std::memset(out_layout, 0, sizeof(*out_layout));
+    if (width0 == 0 || height0 == 0 || width0 > 16384u || height0 > 16384u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t mips = mip_levels ? mip_levels : 1u;
+    if (mips > NM_A740_TILED63_MAX_MIP_LEVELS) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t samples = sample_count ? sample_count : 1u;
+    if (samples != 1u && samples != 2u && samples != 4u) {
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+    if (mips > 1u && (samples > 1u || !is_depth_stencil_tiled63_format(pixel_format))) {
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+    const uint32_t nlayers = layers ? layers : 1u;
+    if (nlayers > 2048u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t base_cpp = base_cpp_tiled63(pixel_format);
+    if (base_cpp == 0u) {
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+    uint32_t bw = 1u, bh = 1u;
+    compressed_block_dims_tiled63(pixel_format, bw, bh);
+    const bool is_bc = (bw > 1u || bh > 1u);
+    if (is_bc && samples > 1u) {
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+    const uint32_t cpp = base_cpp * samples;
+    const uint32_t cpp_shift = ctz_u32(cpp);
+
+    // Exact match to pinned Mesa 85fda3b36405 `fd6_layout.c:78-92,163-165,257-348`
+    // and `freedreno_layout.h:189-238` (`tile_all = true` for all depth/stencil formats):
+    uint32_t pitchalign_rel = cpp_shift;
+    uint32_t height_align = 16u;
+    if ((is_r8g8_2comp_format(pixel_format) && samples == 1u) || cpp == 1u) {
+        pitchalign_rel = 1u;
+        height_align = 32u;
+    } else if (cpp == 2u) {
+        pitchalign_rel = 2u;
+    }
+    const uint32_t pitch_align_bytes = 1u << (pitchalign_rel + 6u);
+    const uint32_t nblocksx0 = is_bc ? ceil_div_u32(width0, bw) : width0;
+    const uint64_t raw_row0 = static_cast<uint64_t>(nblocksx0) * static_cast<uint64_t>(cpp);
+    const uint64_t min_pitch0_64 = align_up_u64(raw_row0, pitch_align_bytes);
+    if (min_pitch0_64 == 0ULL || min_pitch0_64 > 0x3FFFC0ULL) {
+        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    }
+    uint32_t pitch0 = static_cast<uint32_t>(min_pitch0_64);
+    if (pitch0_override != 0u) {
+        if (pitch0_override < pitch0 || (pitch0_override % pitch_align_bytes) != 0u) {
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        }
+        if (pitch0_override > 0x3FFFC0u) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+        pitch0 = pitch0_override;
+    }
+
+    uint64_t off = 0ULL;
+    for (uint32_t lvl = 0u; lvl < mips; ++lvl) {
+        const uint32_t lh = std::max<uint32_t>(1u, height0 >> lvl);
+        const uint32_t nblocksy_raw = is_bc ? ceil_div_u32(lh, bh) : lh;
+        uint32_t nblocksy = align_up_u32(nblocksy_raw, height_align);
+        if (lvl == mips - 1u) {
+            nblocksy = align_up_u32(nblocksy, 4u);
+        }
+        const uint32_t min_p = std::max<uint32_t>(1u, pitch0 >> lvl);
+        const uint32_t pitch_l = align_up_u32(min_p, pitch_align_bytes);
+        const uint64_t size_l = static_cast<uint64_t>(nblocksy) * static_cast<uint64_t>(pitch_l);
+        if (off > UINT32_MAX || size_l > UINT32_MAX || off > static_cast<uint64_t>(UINT32_MAX) - size_l) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+        out_layout->level_offset[lvl] = static_cast<uint32_t>(off);
+        out_layout->level_pitch[lvl] = pitch_l;
+        out_layout->level_size[lvl] = static_cast<uint32_t>(size_l);
+        off += size_l;
+    }
+
+    const uint64_t depth_layer_64 = align_up_u64(off, NM_A740_UBWC_BASE_ALIGN);
+    if (depth_layer_64 == 0ULL || depth_layer_64 > UINT32_MAX) {
+        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    }
+    uint64_t layer_size_64 = depth_layer_64;
+    out_layout->depth_layer_size = static_cast<uint32_t>(depth_layer_64);
+
+    if (pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+        // Combined D32F_S8 stores the separate 1B/px*samples TILE6_3 S8 mip pyramid right after
+        // the 4 KiB-aligned D32F mip pyramid inside each slice (100% bit-identical to single-mip
+        // nm_a740_compute_tiled63_layout when mips == 1).
+        NmA740Tiled63MipLayout s8{};
+        NmEmitStatus sst = nm_a740_compute_tiled63_ds_mip_layout_ex(
+            width0, height0, NM_FMT_STENCIL8, samples, mips, 1u, 0u, &s8);
+        if (sst != NM_EMIT_OK) {
+            return sst;
+        }
+        if (layer_size_64 > static_cast<uint64_t>(UINT32_MAX) - static_cast<uint64_t>(s8.layer_size)) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+        out_layout->stencil_plane_offset = static_cast<uint32_t>(depth_layer_64);
+        for (uint32_t lvl = 0u; lvl < mips; ++lvl) {
+            out_layout->stencil_level_offset[lvl] = s8.level_offset[lvl];
+            out_layout->stencil_level_pitch[lvl] = s8.level_pitch[lvl];
+            out_layout->stencil_level_size[lvl] = s8.level_size[lvl];
+        }
+        out_layout->stencil_layer_size = s8.layer_size;
+        layer_size_64 += static_cast<uint64_t>(s8.layer_size);
+    }
+
+    const uint64_t total_bo_bytes = layer_size_64 * static_cast<uint64_t>(nlayers);
+    out_layout->width0 = width0;
+    out_layout->height0 = height0;
+    out_layout->mip_levels = mips;
+    out_layout->array_layers = nlayers;
+    out_layout->sample_count = samples;
+    out_layout->cpp = cpp;
+    out_layout->pitchalign_rel = pitchalign_rel;
+    out_layout->pitch_align_bytes = pitch_align_bytes;
+    out_layout->height_align = height_align;
+    out_layout->layer_size = static_cast<uint32_t>(layer_size_64);
+    out_layout->total_bo_bytes = total_bo_bytes;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_compute_tiled63_ds_mip_layout(uint32_t width0,
+                                                   uint32_t height0,
+                                                   uint16_t pixel_format,
+                                                   uint32_t sample_count,
+                                                   uint32_t mip_levels,
+                                                   uint32_t layers,
+                                                   NmA740Tiled63MipLayout *out_layout) {
+    return nm_a740_compute_tiled63_ds_mip_layout_ex(
+        width0, height0, pixel_format, sample_count, mip_levels, layers, 0u, out_layout);
+}
+
+NmEmitStatus nm_a740_validate_tiled63_mip_surface(uint64_t bo_va,
+                                                  uint64_t size_bytes,
+                                                  uint32_t check_size,
+                                                  uint32_t width0,
+                                                  uint32_t height0,
+                                                  uint32_t stride_bytes,
+                                                  uint16_t pixel_format,
+                                                  uint32_t sample_count,
+                                                  uint32_t mip_levels,
+                                                  uint32_t layers,
+                                                  NmA740Tiled63MipLayout *out_layout) {
+    if (bo_va == 0 || (bo_va & (NM_A740_UBWC_BASE_ALIGN - 1u)) != 0u) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    if (stride_bytes == 0u) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    NmA740Tiled63MipLayout tmp{};
+    NmA740Tiled63MipLayout *dst = out_layout ? out_layout : &tmp;
+    NmEmitStatus st = nm_a740_compute_tiled63_ds_mip_layout_ex(
+        width0, height0, pixel_format, sample_count, mip_levels, layers, stride_bytes, dst);
+    if (st != NM_EMIT_OK) {
+        return st;
+    }
+    if (check_size && size_bytes < dst->total_bo_bytes) {
+        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    }
     return NM_EMIT_OK;
 }
 

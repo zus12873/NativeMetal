@@ -6312,4 +6312,88 @@ mod tests {
         // After VERTEX synced sub[7], subsequent FRAGMENT read has no remaining RAW.
         assert!(ht.record_access(&reg, subs[7], stage_mask::FRAGMENT, ACCESS_READ).is_none());
     }
+
+    #[test]
+    fn item5b_tiled63_depth_stencil_mip_layout_matches_mesa_and_single_mip() {
+        // 1. Exact Weather.app descriptor: 16x16 Depth32FloatStencil8, 4 mips, 1 layer, 1x.
+        let w = compute_tiled63_ds_mip_layout(
+            16,
+            16,
+            PixelFormat::Depth32FloatStencil8 as u16,
+            1,
+            4,
+            1,
+        )
+        .expect("16x16 mips=4 D32F_S8 layout");
+        assert_eq!(w.cpp, 4);
+        assert_eq!(w.pitchalign_rel, 2);
+        assert_eq!(w.pitch_align_bytes, 256);
+        assert_eq!(w.height_align, 16);
+        assert_eq!(w.depth_layer_size, 16384);
+        assert_eq!(w.stencil_plane_offset, 16384);
+        assert_eq!(w.stencil_layer_size, 16384);
+        assert_eq!(w.layer_size, 32768);
+        assert_eq!(w.total_bo_bytes, 32768);
+        for lvl in 0..4usize {
+            assert_eq!(w.level_offset[lvl], (lvl as u32) * 4096);
+            assert_eq!(w.level_pitch[lvl], 256);
+            assert_eq!(w.level_size[lvl], 4096);
+            assert_eq!(w.stencil_level_offset[lvl], (lvl as u32) * 4096);
+            assert_eq!(w.stencil_level_pitch[lvl], 128);
+            assert_eq!(w.stencil_level_size[lvl], 4096);
+        }
+
+        // 2. Large 512x512 mips=10 D32F_S8 array (2 layers) & NPOT 129x129 pitch minification.
+        let big = compute_tiled63_ds_mip_layout(
+            512,
+            512,
+            PixelFormat::Depth32FloatStencil8 as u16,
+            1,
+            10,
+            2,
+        )
+        .expect("512x512 mips=10 D32F_S8 layout");
+        assert_eq!(big.level_pitch[0], 2048);
+        assert_eq!(big.level_pitch[1], 1024);
+        assert_eq!(big.level_pitch[2], 512);
+        assert_eq!(big.level_pitch[3], 256);
+        assert_eq!(big.stencil_level_pitch[0], 512);
+        assert_eq!(big.stencil_level_pitch[1], 256);
+        assert_eq!(big.stencil_level_pitch[2], 128);
+        assert_eq!(big.layer_size, big.depth_layer_size + big.stencil_layer_size);
+        assert_eq!(big.total_bo_bytes, u64::from(big.layer_size) * 2);
+
+        let npot = compute_tiled63_ds_mip_layout(
+            129,
+            129,
+            PixelFormat::Depth32Float as u16,
+            1,
+            8,
+            1,
+        )
+        .expect("129x129 mips=8 D32F layout");
+        assert_eq!(npot.level_pitch[0], 768);
+        assert_eq!(npot.level_pitch[1], 512);
+        assert_eq!(npot.level_pitch[2], 256);
+
+        // 3. Single-mip (mips == 1) stays bit-identical to compute_tiled63_layout.
+        for fmt in [
+            PixelFormat::Depth16Unorm as u16,
+            PixelFormat::Depth32Float as u16,
+            PixelFormat::Stencil8 as u16,
+            PixelFormat::Depth32FloatStencil8 as u16,
+        ] {
+            for samples in [1u32, 2, 4] {
+                let s1 = compute_tiled63_layout(67, 53, fmt, samples, 3).unwrap();
+                let m1 = compute_tiled63_ds_mip_layout(67, 53, fmt, samples, 1, 3).unwrap();
+                assert_eq!(m1.level_pitch[0], s1.pixel_pitch);
+                assert_eq!(m1.layer_size, s1.layer_size);
+                assert_eq!(m1.total_bo_bytes, s1.total_bo_bytes);
+            }
+        }
+
+        // 4. Negative cases: MSAA + mips > 1 and color TILED_6_3 + mips > 1 rejected.
+        assert!(compute_tiled63_ds_mip_layout(64, 64, PixelFormat::Depth32Float as u16, 4, 3, 1).is_none());
+        assert!(compute_tiled63_ds_mip_layout(64, 64, PixelFormat::Rgba8Unorm as u16, 1, 3, 1).is_none());
+    }
 }
