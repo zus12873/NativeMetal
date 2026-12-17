@@ -5785,12 +5785,19 @@ static void test_heap_cs_only_tiled63_mps_aliasing_and_opt_in(id<MTLDevice> dev)
 }
 
 static void test_tier2_bindless_always_bound_and_safe_fallback(void) {
-    auto assertSlot0Zero = [](const void *cpuPtr) {
+    uint32_t expectedNullTex[16]{};
+    assert(nm_a740_pack_null_texture_descriptor(expectedNullTex) == NM_EMIT_OK);
+    assert(expectedNullTex[0] != 0u && expectedNullTex[1] == 0u && expectedNullTex[2] != 0u);
+    uint32_t expectedNullSmp[16]{};
+    const NmA740SamplerDescParams defaultSmp{};
+    assert(nm_a740_pack_sampler_descriptor(&defaultSmp, expectedNullSmp) == NM_EMIT_OK);
+    auto assertSlot0NullTex = [&expectedNullTex](const void *cpuPtr) {
         assert(cpuPtr != nullptr);
-        const uint8_t *bytes = (const uint8_t *)cpuPtr;
-        for (size_t i = 0; i < 64u; ++i) {
-            assert(bytes[i] == 0u);
-        }
+        assert(memcmp(cpuPtr, expectedNullTex, 64u) == 0);
+    };
+    auto assertSlot0NullSmp = [&expectedNullSmp](const void *cpuPtr) {
+        assert(cpuPtr != nullptr);
+        assert(memcmp(cpuPtr, expectedNullSmp, 64u) == 0);
     };
     auto extractBindlessReg64 = [](const uint32_t *words, uint32_t count,
                                    uint32_t regLo, uint64_t &outVal) -> BOOL {
@@ -5872,8 +5879,8 @@ static void test_tier2_bindless_always_bound_and_safe_fallback(void) {
         nm_v2_host_test_tier2_heap_info(gfxDev, &ready, &texVa, &smpVa, &texCpu, &smpCpu);
         assert(ready && texVa != 0ULL && smpVa != 0ULL);
         assert((texVa & 0x3FULL) == 0ULL && (smpVa & 0x3FULL) == 0ULL);
-        assertSlot0Zero(texCpu);
-        assertSlot0Zero(smpCpu);
+        assertSlot0NullTex(texCpu);
+        assertSlot0NullSmp(smpCpu);
 
         std::vector<uint32_t> pm4(16384u, 0u);
         uint32_t wc = 0u;
@@ -5898,8 +5905,8 @@ static void test_tier2_bindless_always_bound_and_safe_fallback(void) {
         assert(goodTex && goodSmp);
         assert(goodTex.gpuResourceID._impl == 1ULL);
         assert(goodSmp.gpuResourceID._impl == 1ULL);
-        assertSlot0Zero(texCpu);
-        assertSlot0Zero(smpCpu);
+        assertSlot0NullTex(texCpu);
+        assertSlot0NullSmp(smpCpu);
 
         // 3. Failed texture descriptor pack (real BO with _res.token_id != 0, forced invalid swizzle
         //    so _packA740Descriptor: returns NO) MUST return 0, never _res.token_id or _globalTraceObjectID.
@@ -5940,8 +5947,8 @@ static void test_tier2_bindless_always_bound_and_safe_fallback(void) {
         memcpy(&encTex, (const uint8_t *)encBuf.contents + 0, 8);
         memcpy(&encSmp, (const uint8_t *)encBuf.contents + 8, 8);
         assert(encTex == 0ULL && encSmp == 0ULL);
-        assertSlot0Zero(texCpu);
-        assertSlot0Zero(smpCpu);
+        assertSlot0NullTex(texCpu);
+        assertSlot0NullSmp(smpCpu);
         nm_v2_host_test_tier2_set_next_slots(gfxDev, prevTexNext, prevSmpNext, nullptr, nullptr);
     }
 
@@ -5972,8 +5979,8 @@ static void test_tier2_bindless_always_bound_and_safe_fallback(void) {
 
         nm_v2_host_test_tier2_heap_info(csDev, &ready, &texVa, &smpVa, &texCpu, &smpCpu);
         assert(ready && texVa != 0ULL && smpVa != 0ULL);
-        assertSlot0Zero(texCpu);
-        assertSlot0Zero(smpCpu);
+        assertSlot0NullTex(texCpu);
+        assertSlot0NullSmp(smpCpu);
 
         std::vector<uint32_t> pm4(16384u, 0u);
         uint32_t wc = 0u;
@@ -5989,7 +5996,7 @@ static void test_tier2_bindless_always_bound_and_safe_fallback(void) {
         assert(gotCs3 == expCs3.value);
     }
 
-    printf("PASS: Tier-2 SP_{GFX,CS}_BINDLESS_BASE[2]/[3] eagerly bound before gpuResourceID, slot 0 reserved+zeroed, and failed gpuResourceID returns 0\n");
+    printf("PASS: Tier-2 SP_{GFX,CS}_BINDLESS_BASE[2]/[3] eagerly bound before gpuResourceID, slot 0 reserved with valid null descriptors, and failed gpuResourceID returns 0\n");
 }
 
 int main() {
