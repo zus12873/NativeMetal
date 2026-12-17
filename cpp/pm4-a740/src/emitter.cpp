@@ -5268,9 +5268,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     // If P1 enabled LRZ, explicitly disable LRZ at the seam since
                                     // fused P2 runs without per-draw LRZ tracking.
                                     if (s_st == NM_EMIT_OK && gmem_lrz_eligible) {
-                                        s_st = cand_seam_p2_w.emit_reg32(GRAS_LRZ_CNTL(A7XX, 0));
+                                        s_st = cand_seam_p2_w.emit_reg32(GRAS_LRZ_CNTL(A7XX));
                                         if (s_st == NM_EMIT_OK) {
-                                            s_st = cand_seam_p2_w.emit_reg32(A6XX_RB_LRZ_CNTL(0));
+                                            s_st = cand_seam_p2_w.emit_reg32(A6XX_RB_LRZ_CNTL());
                                         }
                                     }
 
@@ -6209,9 +6209,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         sst = sds_scratch.emit_disable_all_draw_states();
                                     }
                                     if (sst == NM_EMIT_OK && gmem_lrz_eligible) {
-                                        sst = sds_scratch.emit_reg32(GRAS_LRZ_CNTL(A7XX, 0));
+                                        sst = sds_scratch.emit_reg32(GRAS_LRZ_CNTL(A7XX));
                                         if (sst == NM_EMIT_OK) {
-                                            sst = sds_scratch.emit_reg32(A6XX_RB_LRZ_CNTL(0));
+                                            sst = sds_scratch.emit_reg32(A6XX_RB_LRZ_CNTL());
                                         }
                                     }
                                     body_sds_ctx.reset_for_seam();
