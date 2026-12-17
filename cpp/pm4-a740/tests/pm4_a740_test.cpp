@@ -18344,7 +18344,8 @@ int main(int argc, char **argv) {
                     nm_pm4_a740_result_free(&out);
                 }
             }
-            // Verify all 4 mip levels got distinct non-colliding LRZ slots with exact width/height/stride!
+            // Only the full-size 16x16 mip gets an LRZ slot. Tiny sub-16x16 mips deliberately
+            // use the ordinary depth path and must not emit LRZ metadata or LRZ_CLEAR.
             for (uint32_t lvl = 0u; lvl < 4u; ++lvl) {
                 const uint64_t want_va = ds_base_va + w_mip.level_offset[lvl];
                 const uint32_t lw = std::max<uint32_t>(1u, 16u >> lvl);
@@ -18357,7 +18358,7 @@ int main(int argc, char **argv) {
                         break;
                     }
                 }
-                assert(found_slot);
+                assert(found_slot == (lw >= 16u));
             }
             // Verify a LOAD+STORE pass at the same depth_va/WxH with a mismatched stride_bytes
             // (512 != 256) does NOT reuse the mip-0 LRZ slot, invalidates it safely, and leaves
@@ -18409,7 +18410,7 @@ int main(int argc, char **argv) {
                 NmPm4SegmentedResult out{};
                 assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &out) == NM_EMIT_OK);
                 nm_pm4_a740_result_free(&out);
-                // Mip 0 slot invalidated; mip 1..3 slots still valid!
+                // Mip 0 slot invalidated. Tiny mip slots were never created.
                 for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
                     if (lrz.slots[si].depth_va == d_va) {
                         assert(lrz.slots[si].valid == 0u);
@@ -18424,7 +18425,7 @@ int main(int argc, char **argv) {
                             break;
                         }
                     }
-                    assert(still_valid);
+                    assert(!still_valid);
                 }
             }
         }
