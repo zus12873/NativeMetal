@@ -5905,6 +5905,14 @@ static void test_tier2_bindless_always_bound_and_safe_fallback(void) {
         assert(goodTex && goodSmp);
         assert(goodTex.gpuResourceID._impl == 1ULL);
         assert(goodSmp.gpuResourceID._impl == 1ULL);
+        // MTLTextureSPI / MTLSamplerStateSPI: gpuHandle MUST equal gpuResourceID._impl (Tier-2 slot),
+        // never _res.gpu_va (which is a 48-bit GPU VA that wedges A740 TPL1 when indexed in base2).
+        const uint64_t goodTexHandle = ((uint64_t (*)(id, SEL))objc_msgSend)(goodTex, sel_registerName("gpuHandle"));
+        const uint64_t goodTexAddr   = ((uint64_t (*)(id, SEL))objc_msgSend)(goodTex, sel_registerName("gpuAddress"));
+        const uint64_t goodSmpHandle = ((uint64_t (*)(id, SEL))objc_msgSend)(goodSmp, sel_registerName("gpuHandle"));
+        assert(goodTexHandle == goodTex.gpuResourceID._impl && goodTexHandle == 1ULL);
+        assert(goodTexAddr != 0ULL && goodTexAddr != goodTexHandle);
+        assert(goodSmpHandle == goodSmp.gpuResourceID._impl && goodSmpHandle == 1ULL);
         assertSlot0NullTex(texCpu);
         assertSlot0NullSmp(smpCpu);
 
@@ -5917,6 +5925,7 @@ static void test_tier2_bindless_always_bound_and_safe_fallback(void) {
         uint32_t packDw[16]{};
         assert(!nm_v2_host_test_texture_pack_a740_desc(packFailTex, packDw));
         assert(packFailTex.gpuResourceID._impl == 0ULL);
+        assert(((uint64_t (*)(id, SEL))objc_msgSend)(packFailTex, sel_registerName("gpuHandle")) == 0ULL);
 
         // 4. Exhausted Tier-2 texture & sampler pools MUST return 0 (safe zeroed slot 0),
         //    never _res.token_id (allocationID != 0) or _globalTraceObjectID; MTLArgumentEncoder encodes 0ULL.
@@ -5929,6 +5938,8 @@ static void test_tier2_bindless_always_bound_and_safe_fallback(void) {
         assert(nm_v2_host_test_texture_pack_a740_desc(oobTex, packDw));
         assert(oobTex.gpuResourceID._impl == 0ULL);
         assert(oobSmp.gpuResourceID._impl == 0ULL);
+        assert(((uint64_t (*)(id, SEL))objc_msgSend)(oobTex, sel_registerName("gpuHandle")) == 0ULL);
+        assert(((uint64_t (*)(id, SEL))objc_msgSend)(oobSmp, sel_registerName("gpuHandle")) == 0ULL);
 
         MTLArgumentDescriptor *dTex = [MTLArgumentDescriptor argumentDescriptor];
         dTex.dataType = MTLDataTypeTexture;
