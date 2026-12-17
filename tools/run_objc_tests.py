@@ -125,7 +125,7 @@ def main() -> int:
             f"-I{objc_dir}",
             *([f"-I{repo_root / 'cpp/air-to-nir/include'}"] if with_air else []),
         ]
-        objc_flags = ["-fobjc-arc", "-Wno-deprecated-declarations"]
+        objc_flags = ["-fobjc-arc", "-Wno-deprecated-declarations", "-Wno-unguarded-availability-new"]
 
         objs: list[str] = []
         for src_rel in PM4_SOURCES:

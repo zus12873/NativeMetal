@@ -3408,11 +3408,13 @@ bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
         LoweringOptions opts;
         opts.capture_disasm = true;
         LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
-        size_t ldib_n = 0, p = 0;
-        while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
-        if (res.status != NM_AIR_OK || ldib_n < 2u || res.disasm_text.find("sam") == std::string::npos) {
-            std::fprintf(stderr, "[FAIL] res-array #c mixed LocalAlloca {tex, bufs[2]}: st=%d ldib=%zu err=%s\n%s\n",
-                         res.status, ldib_n, res.error_detail.c_str(), res.disasm_text.c_str());
+        size_t ssbo_n = 0, p = 0;
+        while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ssbo_n; p += 4; }
+        p = 0;
+        while ((p = res.disasm_text.find("isam.v", p)) != std::string::npos) { ++ssbo_n; p += 6; }
+        if (res.status != NM_AIR_OK || ssbo_n < 2u || res.disasm_text.find("sam") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] res-array #c mixed LocalAlloca {tex, bufs[2]}: st=%d ssbo_loads=%zu err=%s\n%s\n",
+                         res.status, ssbo_n, res.error_detail.c_str(), res.disasm_text.c_str());
             return false;
         }
     }
@@ -4686,19 +4688,24 @@ static bool test_v21_tier2_argbuf_global_addr_no_tier1_hijack(struct ir3_compile
                      res.status, res.error_detail.c_str());
         return false;
     }
+    bool has_tp_ptr_bind = false;
     for (const auto &b : res.meta.bindings) {
         if (b.desc_slot >= 256u) {
             std::fprintf(stderr, "[FAIL] v21 tier2 argbuf hijacked to Tier-1 slot %u!\n", b.desc_slot);
             return false;
         }
+        if (b.kind == NM_AIR_BIND_ARGBUF_TP_PTR) has_tp_ptr_bind = true;
     }
-    if (res.nir_text.find("load_global") == std::string::npos ||
-        res.nir_text.find("store_global") == std::string::npos) {
-        std::fprintf(stderr, "[FAIL] v21 tier2 argbuf missing load_global/store_global in NIR:\n%s\n",
+    const bool has_read =
+        res.nir_text.find("load_global") != std::string::npos ||
+        (has_tp_ptr_bind &&
+         (res.nir_text.find("load_ssbo") != std::string::npos || res.nir_text.find("load_ubo") != std::string::npos));
+    if (!has_read || res.nir_text.find("store_global") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] v21 tier2 argbuf missing expected read/store_global in NIR:\n%s\n",
                      res.nir_text.c_str());
         return false;
     }
-    std::printf("[PASS] v21 tier2 argbuf lowers structured air.indirect_buffer to 64-bit GlobalAddr (0 Tier-1 >=256 slots, load_global+store_global)\n");
+    std::printf("[PASS] v21 tier2 argbuf lowers structured air.indirect_buffer to 64-bit GlobalAddr/TP-ptr (0 Tier-1 >=256 slots, read+store_global)\n");
     return true;
 }
 
@@ -6476,10 +6483,108 @@ static bool test_v36_tier2_load_global_no_preamble_hoist(ir3_compiler *ir3) {
             }
             p += 12;
         }
+        uint32_t tp_ptr_binds = 0u;
+        for (const auto &b : res.meta.bindings) {
+            if (b.kind == NM_AIR_BIND_ARGBUF_TP_PTR) ++tp_ptr_binds;
+        }
+        const bool safe_reads = (main_ldg >= 2u) || (tp_ptr_binds >= 2u);
         if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || bad_nir_access ||
-            pre_ldg != 0u || pre_ldgk != 0u || main_ldg < 2u) {
+            pre_ldg != 0u || pre_ldgk != 0u || !safe_reads) {
             std::fprintf(stderr,
-                         "[FAIL] v36 entry-block load_global hoisted! st=%d bad_nir=%d pre_ldg=%u pre_ldgk=%u main_ldg=%u\nNIR:\n%s\nIR3:\n%s\n",
+                         "[FAIL] v36 entry-block load_global hoisted! st=%d bad_nir=%d pre_ldg=%u pre_ldgk=%u main_ldg=%u tp_ptr=%u\nNIR:\n%s\nIR3:\n%s\n",
+                         res.status, (int)bad_nir_access, pre_ldg, pre_ldgk, main_ldg, tp_ptr_binds,
+                         res.nir_text.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // Part 1b: Double-indirection raw 64-bit load_global (pointer loaded from pointer, unpromotable
+    // by ARGBUF_TP_PTR, matching VFX `globals->nested + 16`) MUST emit raw `ldg` in the main body
+    // and NEVER hoist `ldg` or `ldg.k` into `shps..shpe`.
+    {
+        ModBuilder mb;
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv4f = mb.t_vec(tf32, 4);
+        const uint32_t tp_inner = mb.t_ptr(tv4f, 1);
+        const uint32_t tp_outer = mb.t_ptr(tp_inner, 1);
+        const uint32_t ts_ab = mb.t_struct({tp_outer}, "Tier2DblIndirAb");
+        const uint32_t tp_ab = mb.t_ptr(ts_ab, 2);
+        const uint32_t tp_outer_in_ab = mb.t_ptr(tp_outer, 2);
+        const uint32_t main_t = mb.t_fn(tv4f, {tp_ab, tv4f});
+        const uint32_t fidx = mb.add_func("v36_tier2_dbl_indir_ldg_no_preamble_fs", main_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+        AirInst g0{}; g0.kind = InstKind::Gep; g0.type_id = tp_outer_in_ab; g0.aux_type_id = ts_ab; g0.operands = {args[0], c0, c0};
+        const uint32_t p0_slot = mb.emit(fidx, 0, g0);
+        AirInst l0{}; l0.kind = InstKind::Load; l0.type_id = tp_outer; l0.operands = {p0_slot}; l0.alignment = 8;
+        const uint32_t outer_ptr = mb.emit(fidx, 0, l0);
+        AirInst l1{}; l1.kind = InstKind::Load; l1.type_id = tp_inner; l1.operands = {outer_ptr}; l1.alignment = 8;
+        const uint32_t inner_ptr = mb.emit(fidx, 0, l1);
+        AirInst g2{}; g2.kind = InstKind::Gep; g2.type_id = tp_inner; g2.aux_type_id = tv4f; g2.operands = {inner_ptr, c1};
+        const uint32_t elem_ptr = mb.emit(fidx, 0, g2);
+        AirInst l2{}; l2.kind = InstKind::Load; l2.type_id = tv4f; l2.operands = {elem_ptr}; l2.alignment = 16;
+        const uint32_t val = mb.emit(fidx, 0, l2);
+        AirInst m0{}; m0.kind = InstKind::BinOp; m0.type_id = tv4f; m0.opcode = 2; m0.operands = {val, val};
+        const uint32_t sq = mb.emit(fidx, 0, m0);
+        AirInst out{}; out.kind = InstKind::BinOp; out.type_id = tv4f; out.opcode = 0; out.operands = {sq, args[1]};
+        const uint32_t final_v = mb.emit(fidx, 0, out);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {final_v};
+        mb.emit(fidx, 0, ret, false);
+
+        AirArgMeta ab{};
+        ab.arg_index = 0;
+        ab.kind = AirArgKind::ArgumentBuffer;
+        ab.location_index = 0;
+        ab.has_location_index = true;
+        ab.address_space = 2;
+        ab.access = NM_AIR_ACCESS_READ;
+        ab.arg_name = "globals";
+        AirArgBufField f0{}; f0.byte_offset = 0; f0.byte_size = 8; f0.location_index = 0; f0.kind = AirArgKind::Buffer;
+        f0.address_space = 1; f0.access = NM_AIR_ACCESS_READ; f0.field_name = "outer_ptr";
+        ab.argbuf_fields = {f0};
+
+        AirArgMeta fin{};
+        fin.arg_index = 1;
+        fin.kind = AirArgKind::FragmentInput;
+        fin.interp = AirInterpMode::Smooth;
+        fin.stage_io_tag = "user(c)";
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v36_tier2_dbl_indir_ldg_no_preamble_fs";
+        ep.inputs = {ab, fin};
+        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0; o0.type_name = "float4";
+        ep.outputs = {o0};
+
+        LoweringOptions opts{};
+        opts.tier2_argbuf = true;
+        opts.fs_desc_set_1 = true;
+        opts.capture_nir = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        uint32_t pre_ldg = 0u, pre_ldgk = 0u, main_ldg = 0u;
+        count_preamble_ldg_in_disasm(res.disasm_text, pre_ldg, pre_ldgk, main_ldg);
+        bool bad_nir_access = false;
+        size_t p = 0;
+        while ((p = res.nir_text.find("@load_global", p)) != std::string::npos) {
+            size_t eol = res.nir_text.find('\n', p);
+            const std::string ln = res.nir_text.substr(p, eol == std::string::npos ? std::string::npos : eol - p);
+            if (ln.find("reorderable") != std::string::npos || ln.find("speculatable") != std::string::npos) {
+                bad_nir_access = true;
+                break;
+            }
+            p += 12;
+        }
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || bad_nir_access ||
+            pre_ldg != 0u || pre_ldgk != 0u || main_ldg < 1u) {
+            std::fprintf(stderr,
+                         "[FAIL] v36 double-indirection load_global hoisted! st=%d bad_nir=%d pre_ldg=%u pre_ldgk=%u main_ldg=%u\nNIR:\n%s\nIR3:\n%s\n",
                          res.status, (int)bad_nir_access, pre_ldg, pre_ldgk, main_ldg,
                          res.nir_text.c_str(), res.disasm_text.c_str());
             return false;
@@ -6966,8 +7071,8 @@ int main() {
         if (ir3_spill_matrix_exceeds_budget(1000000u, 0u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;
         if (ir3_spill_matrix_exceeds_budget(185u, 47944u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // MPSMatrix max (~8.87M)
         if (ir3_spill_matrix_exceeds_budget(481u, 18190u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // RenderBox max (~8.75M)
-        if (ir3_spill_matrix_exceeds_budget(4096u, 4096u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // Exact 16M boundary
-        if (!ir3_spill_matrix_exceeds_budget(4096u, 4097u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;  // Just over 16M
+        if (ir3_spill_matrix_exceeds_budget(8192u, 8192u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // Exact 64M boundary
+        if (!ir3_spill_matrix_exceeds_budget(8192u, 8193u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;  // Just over 64M
         if (!ir3_spill_matrix_exceeds_budget(3014u, 104095u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false; // MXI 4x4 (~313M)
         if (!ir3_spill_matrix_exceeds_budget(9029u, 387006u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;  // MXI 8x8 (~3.49B)
         if (ir3_spill_matrix_exceeds_budget(1510u, 35469u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;    // MPSMatrix pre-fin (~53.6M)

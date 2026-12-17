@@ -18189,10 +18189,18 @@ int main(int argc, char **argv) {
             assert((sdw[3] & A6XX_TEX_MEMOBJ_3_ARRAY_PITCH__MASK) == A6XX_TEX_MEMOBJ_3_ARRAY_PITCH(32768u));
             assert(sdw[4] == static_cast<uint32_t>((base_va + 20480ULL) & 0xFFFFFFFFULL));
 
-            // Negative: color TILED_6_3 with mips > 1 MUST still fail.
+            // PR #74 supports color TILED_6_3 with mips > 1 (TILE_ALL + MIPLVLS), while
+            // MSAA depth/stencil TILED_6_3 with mips > 1 MUST still fail.
             NmA740TextureDescParams pc = p;
             pc.pixel_format = NM_FMT_RGBA8_UNORM;
-            assert(nm_a740_pack_texture_descriptor(&pc, dw) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            pc.array_pitch_bytes = 0u;
+            assert(nm_a740_pack_texture_descriptor(&pc, dw) == NM_EMIT_OK);
+            assert((dw[0] & A6XX_TEX_MEMOBJ_0_TILE_MODE__MASK) == A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_3));
+            assert((dw[0] & A6XX_TEX_MEMOBJ_0_MIPLVLS__MASK) == A6XX_TEX_MEMOBJ_0_MIPLVLS(3u));
+            assert((dw[3] & A6XX_TEX_MEMOBJ_3_TILE_ALL) != 0u);
+            NmA740TextureDescParams pmsaa = p;
+            pmsaa.sample_count = 4u;
+            assert(nm_a740_pack_texture_descriptor(&pmsaa, dw) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
 
         // 5. Render-pass emission (BOTH GMEM and SYSMEM) for mip levels 0..3 of 16x16 D32F_S8

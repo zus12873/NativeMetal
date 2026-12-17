@@ -13,9 +13,18 @@
 #include <unordered_set>
 
 #ifdef NM_AIR_HAS_MESA
+static std::atomic<bool> s_ir3_tight_sy_fallback_hit{false};
 extern "C" {
 #include "util/half_float.h"
-void ir3_sched_set_tight_sy_cap(int cap);
+// Weak no-op fallbacks for optional Mesa ir3 hooks absent from pinned upstream Mesa (85fda3b36405).
+// Strong definitions in libfreedreno_ir3 override these cleanly at link time.
+__attribute__((weak, noinline)) void ir3_sched_set_tight_sy_cap(int cap) {
+    (void)cap;
+    s_ir3_tight_sy_fallback_hit.store(true, std::memory_order_relaxed);
+}
+__attribute__((weak, noinline)) void ir3_nir_cap_icache_loop_unroll(nir_shader *nir) {
+    (void)nir;
+}
 }
 #endif
 
@@ -7803,7 +7812,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }();
     static const bool s_no_tight_sy_w128 = []() {
         const char *e = std::getenv("NM_AIR_NO_TIGHT_SY_W128");
-        return e && e[0] != '\0' && e[0] != '0';
+        if (e && e[0] != '\0' && e[0] != '0') return true;
+        ir3_sched_set_tight_sy_cap(0);
+        return s_ir3_tight_sy_fallback_hit.load(std::memory_order_relaxed);
     }();
     static const bool s_no_w8_occ_retry = []() {
         const char *e = std::getenv("NM_AIR_NO_W8_OCC_RETRY");

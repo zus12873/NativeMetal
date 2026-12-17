@@ -998,11 +998,13 @@ static inline void nm_v2_default_gpu_priorities_for_chip(bool isCompositor,
     if (outFg) *outFg = isCompositor ? 0u : ((chipId == NM_ADRENO750_CHIP_ID) ? 2u : 1u);
     if (outBg) *outBg = isCompositor ? 0u : 3u;
 }
+#ifdef NM_V2_HOST_TEST
 static inline void nm_v2_default_gpu_priorities(bool isCompositor,
                                                 uint32_t *outFg,
                                                 uint32_t *outBg) {
     nm_v2_default_gpu_priorities_for_chip(isCompositor, NM_ADRENO740_CHIP_ID, outFg, outBg);
 }
+#endif
 
 // Chip/platform-aware scheduled-time CAMetalDrawable presentation policy:
 // Explicit rollback via NATIVE_METAL_PRESENT_CPU_SYNC=1, NATIVE_METAL_POST_COMPLETE_PRESENT=1,
@@ -19683,6 +19685,7 @@ struct NMV2ReflectionObjectBuilder {
 - (id)reflectionWithOptions:(MTLPipelineOption)options {
     (void)options;
     NMV2FunctionReflection *refl = [[NMV2FunctionReflection alloc] init];
+    if (!refl) return nil;
     refl->_bindings = [self _airReflectionArguments];
     return refl;
 }
@@ -20343,6 +20346,8 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
     memcpy(fn->_fcHash, src->_fcHash, 32);
 #if NM_V2_HAS_AIR_COMPILER
+    fn->_binningVariant = src->_binningVariant;
+    fn->_binningVariantAttempted = src->_binningVariantAttempted;
     if (src->_hasAirCompiled) {
         fn->_airCompiled = src->_airCompiled;
         fn->_hasAirCompiled = YES;
@@ -40307,9 +40312,11 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
     return [cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.mtlb", hex]];
 }
 
+#ifdef NM_V2_HOST_TEST
 static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8) {
     return nm_v2_msl_cache_path_and_digest(cacheKeyArgs, sourceUtf8, nullptr, nullptr);
 }
+#endif
 #endif
 
 - (id<MTLLibrary>)_nmV2WrapAppleLibrary:(id)mtlLib sourceName:(const char *)srcName error:(NSError **)error {

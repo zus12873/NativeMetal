@@ -2556,6 +2556,10 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         return NM_AIR_ERR_OUT_OF_MEMORY;
     }
 
+    if (entry) {
+        maybe_log_fc_harvest(req, arc, entry->func_name);
+    }
+
     return NM_AIR_OK;
 }
 
