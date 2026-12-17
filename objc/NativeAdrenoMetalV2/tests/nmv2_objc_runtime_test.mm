@@ -132,6 +132,10 @@ extern "C" void nm_v2_host_test_tier2_set_next_slots(id<MTLDevice> device,
                                                      uint32_t *outPrevTexNext,
                                                      uint32_t *outPrevSmpNext);
 extern "C" void nm_v2_host_test_texture_force_pack_fail(id<MTLTexture> tex);
+extern "C" BOOL nm_v2_host_test_ubwc_companion_pin_range(uint64_t compAddr,
+                                                         size_t compAlloc,
+                                                         uint64_t minBytes,
+                                                         uint64_t *outPinBytes);
 
 static bool nmv2_test_selected(const char *name) {
     const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
@@ -6010,6 +6014,45 @@ static void test_tier2_bindless_always_bound_and_safe_fallback(void) {
     printf("PASS: Tier-2 SP_{GFX,CS}_BINDLESS_BASE[2]/[3] eagerly bound before gpuResourceID, slot 0 reserved with valid null descriptors, and failed gpuResourceID returns 0\n");
 }
 
+static void test_host_page_size_nocopy_and_ubwc_companion_pin(id<MTLDevice> dev) {
+    const uint64_t hostPg = (uint64_t)vm_page_size;
+    assert(hostPg >= 4096ULL && (hostPg & (hostPg - 1ULL)) == 0ULL);
+
+    // 1. minBufferNoCopyAlignmentBytes must match host vm_page_size (16 KiB on 16K XNU, 4 KiB on 4K XNU).
+    const NSUInteger align = ((NSUInteger (*)(id, SEL))objc_msgSend)(dev, @selector(minBufferNoCopyAlignmentBytes));
+    assert((uint64_t)align == hostPg);
+
+    // 2. UBWC4 companion pin range helper uses host vm_page_size alignment and rounding.
+    uint64_t pinBytes = 0ULL;
+    assert(nm_v2_host_test_ubwc_companion_pin_range(0x100000000ULL, 4096u, 4096ULL, &pinBytes));
+    assert(pinBytes == hostPg);
+    assert(nm_v2_host_test_ubwc_companion_pin_range(0x100000000ULL, (size_t)hostPg + 4096u, hostPg, &pinBytes));
+    assert(pinBytes == 2ULL * hostPg);
+    assert(!nm_v2_host_test_ubwc_companion_pin_range(0ULL, (size_t)hostPg, hostPg, &pinBytes));
+    assert(!nm_v2_host_test_ubwc_companion_pin_range(0x100000000ULL, (size_t)hostPg - 1u, hostPg, &pinBytes));
+    assert(!nm_v2_host_test_ubwc_companion_pin_range(0x100000000ULL, (size_t)SIZE_MAX, 4096ULL, &pinBytes));
+    if (hostPg > 4096ULL) {
+        assert(!nm_v2_host_test_ubwc_companion_pin_range(0x100001000ULL, (size_t)hostPg, 4096ULL, &pinBytes));
+    }
+
+    // 3. NoCopy buffer aligned to minBufferNoCopyAlignmentBytes imports cleanly.
+    void *mem = nullptr;
+    assert(posix_memalign(&mem, (size_t)align, (size_t)align) == 0 && mem != nullptr);
+    memset(mem, 0x5A, (size_t)align);
+    id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:mem
+                                               length:(NSUInteger)align
+                                              options:MTLResourceStorageModeShared
+                                          deallocator:^(void *ptr, NSUInteger len) {
+                                              (void)len;
+                                              free(ptr);
+                                          }];
+    assert(buf != nil && buf.length == align && buf.contents == mem);
+    assert(((const uint8_t *)buf.contents)[0] == 0x5Au);
+
+    printf("PASS: minBufferNoCopyAlignmentBytes (%llu B) and UBWC4 companion pin alignment match host vm_page_size\n",
+           (unsigned long long)hostPg);
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -6074,6 +6117,7 @@ int main() {
         NMV2_RUN_TEST(test_tiled63_mipmapped_depth_stencil_weather_vfx, dev);
         NMV2_RUN_TEST(test_heap_cs_only_tiled63_mps_aliasing_and_opt_in, dev);
         NMV2_RUN_TEST(test_tier2_bindless_always_bound_and_safe_fallback);
+        NMV2_RUN_TEST(test_host_page_size_nocopy_and_ubwc_companion_pin, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

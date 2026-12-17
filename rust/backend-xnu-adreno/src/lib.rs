@@ -2282,16 +2282,33 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         )
     }
 
+    fn host_page_bytes() -> u64 {
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn getpagesize() -> i32;
+            }
+            let ps = unsafe { getpagesize() };
+            if ps >= ADRENO740_PAGE_BYTES as i32 {
+                let u = ps as u64;
+                if u.is_power_of_two() {
+                    return u;
+                }
+            }
+        }
+        u64::from(ADRENO740_PAGE_BYTES)
+    }
+
     /// Identify an IOSurface before a Metal root exists. The display needs
-    /// only the physical key of its first page. Pin it for the metadata
-    /// call without mapping an overlapping subrange into the GPU VM.
+    /// only the physical key of its first page. Pin one host page for the
+    /// metadata call without mapping an overlapping subrange into the GPU VM.
     pub fn link_scanout_address(
         &mut self,
         address: u64,
         companion: Option<NmResourceToken>,
         layout: [u32; 4],
     ) -> Result<(), XnuAdrenoError> {
-        let bytes = u64::from(ADRENO740_PAGE_BYTES);
+        let bytes = Self::host_page_bytes();
         if address == 0 || address % bytes != 0 || address.checked_add(bytes).is_none() {
             return Err(XnuAdrenoError::InvalidArgument("scanout anchor"));
         }
@@ -5267,6 +5284,9 @@ mod tests {
         b.link_scanout_address(0x4000, None, [0; 4]).unwrap();
         assert_eq!(b.transport().live_bo_count(), bos);
         assert!(b.link_scanout_address(0x4001, None, [0; 4]).is_err());
+        if XnuAdrenoBackend::<MockXnuTransport>::host_page_bytes() > u64::from(ADRENO740_PAGE_BYTES) {
+            assert!(b.link_scanout_address(0x5000, None, [0; 4]).is_err());
+        }
         b.transport_mut().fail_method = Some(method::SET_METADATA);
         assert!(b.link_scanout_address(0x4000, None, [0; 4]).is_err());
         assert_eq!(b.transport().live_bo_count(), bos);

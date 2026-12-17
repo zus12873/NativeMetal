@@ -1706,6 +1706,25 @@ static inline uint64_t nm_v2_import_page_size(void) {
     return (ps >= 4096ULL && (ps & (ps - 1ULL)) == 0ULL) ? ps : 4096ULL;
 }
 
+static inline BOOL nm_v2_ubwc_companion_pin_range(uint64_t compAddr,
+                                                  size_t compAlloc,
+                                                  uint64_t minBytes,
+                                                  uint64_t *outPinBytes) {
+    const uint64_t pageSz = nm_v2_import_page_size();
+    const uint64_t pageMask = pageSz - 1ULL;
+    if (compAddr == 0ULL || (compAddr & pageMask) != 0ULL ||
+        (uint64_t)compAlloc < minBytes ||
+        (uint64_t)compAlloc > UINT64_MAX - pageMask) {
+        return NO;
+    }
+    const uint64_t pinBytes = ((uint64_t)compAlloc + pageMask) & ~pageMask;
+    if (pinBytes == 0ULL || pinBytes > UINT64_MAX - compAddr) {
+        return NO;
+    }
+    if (outPinBytes) *outPinBytes = pinBytes;
+    return YES;
+}
+
 // nm03 P0-2: Full-range VM object identity for `NMV2NoCopyImportRoot` deduplication.
 // Walks `mach_vm_region_recurse` across the entire `[startVa, startVa + byteLen)` span so
 // multi-region host ranges, VA holes, or remapped VM objects NEVER alias stale physical pages.
@@ -26074,9 +26093,8 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                     const size_t compAlloc = IOSurfaceGetAllocSize(compSurf);
                     IOSurfaceUnlock(compSurf, kIOSurfaceLockReadOnly, nullptr);
                     compAddr = (uint64_t)(uintptr_t)compBase;
-                    if (compAddr != 0ULL && (compAddr & 4095ULL) == 0ULL &&
-                        compAlloc >= ubwcLayout.total_bo_bytes) {
-                        const uint64_t compPinBytes = ((uint64_t)compAlloc + 4095ULL) & ~4095ULL;
+                    uint64_t compPinBytes = 0ULL;
+                    if (nm_v2_ubwc_companion_pin_range(compAddr, compAlloc, ubwcLayout.total_bo_bytes, &compPinBytes)) {
                         compRoot = [st _acquireIoSurfaceRootForDevice:baseTex->_device
                                                             iosurface:compSurf
                                                       pageAlignedBase:compAddr
@@ -26122,9 +26140,8 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                         }
                         IOSurfaceUnlock(compSurf, 0, nullptr);
                     }
-                    if (compAddr != 0ULL && (compAddr & 4095ULL) == 0ULL &&
-                        compAlloc >= ubwcLayout.total_bo_bytes) {
-                        const uint64_t compPinBytes = ((uint64_t)compAlloc + 4095ULL) & ~4095ULL;
+                    uint64_t compPinBytes = 0ULL;
+                    if (nm_v2_ubwc_companion_pin_range(compAddr, compAlloc, ubwcLayout.total_bo_bytes, &compPinBytes)) {
                         compRoot = [st _acquireIoSurfaceRootForDevice:baseTex->_device
                                                             iosurface:compSurf
                                                       pageAlignedBase:compAddr
@@ -36298,7 +36315,7 @@ static inline Class nm_v2_device_superclass(void) {
 - (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes { return 64; }
 - (NSUInteger)linearTextureArrayAlignmentBytes { return 64; }
 - (NSUInteger)linearTextureArrayAlignmentSlice { return 64; }
-- (NSUInteger)minBufferNoCopyAlignmentBytes { return 4096; }
+- (NSUInteger)minBufferNoCopyAlignmentBytes { return (NSUInteger)nm_v2_import_page_size(); }
 - (NSUInteger)minConstantBufferAlignmentBytes { return 64; }
 - (NSUInteger)minLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
     return [self minimumLinearTextureAlignmentForPixelFormat:format];
@@ -38351,9 +38368,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                     const size_t compAlloc = IOSurfaceGetAllocSize(compSurf);
                     IOSurfaceUnlock(compSurf, kIOSurfaceLockReadOnly, nullptr);
                     const uint64_t compAddr = (uint64_t)(uintptr_t)compBase;
-                    if (compAddr != 0ULL && (compAddr & 4095ULL) == 0ULL &&
-                        compAlloc >= ubwcScanoutLayout.total_bo_bytes) {
-                        const uint64_t compPinBytes = ((uint64_t)compAlloc + 4095ULL) & ~4095ULL;
+                    uint64_t compPinBytes = 0ULL;
+                    if (nm_v2_ubwc_companion_pin_range(compAddr, compAlloc, ubwcScanoutLayout.total_bo_bytes, &compPinBytes)) {
                         root = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
                                                         iosurface:compSurf
                                                   pageAlignedBase:compAddr
@@ -38455,9 +38471,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                         }
                         IOSurfaceUnlock(compSurf, 0, nullptr);
                     }
-                    if (compAddr != 0ULL && (compAddr & 4095ULL) == 0ULL &&
-                        compAlloc >= ubwcScanoutLayout.total_bo_bytes) {
-                        const uint64_t compPinBytes = ((uint64_t)compAlloc + 4095ULL) & ~4095ULL;
+                    uint64_t compPinBytes = 0ULL;
+                    if (nm_v2_ubwc_companion_pin_range(compAddr, compAlloc, ubwcScanoutLayout.total_bo_bytes, &compPinBytes)) {
                         NMV2IoSurfaceRoot *compRoot =
                             [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
                                                      iosurface:compSurf
@@ -44560,6 +44575,13 @@ extern "C" void nm_v2_host_test_texture_force_pack_fail(id<MTLTexture> tex) {
     t->_swizzle[0] = 0xFFu;
     t->_cachedA740DescGpuVa = 0ULL;
     t->_cachedA740DescState.store(0u, std::memory_order_release);
+}
+
+extern "C" BOOL nm_v2_host_test_ubwc_companion_pin_range(uint64_t compAddr,
+                                                         size_t compAlloc,
+                                                         uint64_t minBytes,
+                                                         uint64_t *outPinBytes) {
+    return nm_v2_ubwc_companion_pin_range(compAddr, compAlloc, minBytes, outPinBytes);
 }
 #endif
 
