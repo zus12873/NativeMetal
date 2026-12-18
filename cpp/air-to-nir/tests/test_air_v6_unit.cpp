@@ -77,6 +77,18 @@ struct ModBuilder {
         return vid;
     }
 
+    uint32_t add_const_half_bits(uint32_t tid, uint16_t hbits) {
+        AirConstant c;
+        c.kind = ValueKind::ConstFloat;
+        c.type_id = tid;
+        c.int_val = hbits;
+        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
+        mod.constants.push_back(std::move(c));
+        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+        mod.values.push_back(AirValueRef{ValueKind::ConstFloat, tid, cidx});
+        return vid;
+    }
+
     uint32_t add_const_null(uint32_t tid) {
         AirConstant c;
         c.kind = ValueKind::ConstNull;
@@ -5744,10 +5756,10 @@ bool test_v24_mtlb_v22_without_mdsz() {
 }
 
 static bool test_pr71_v34_undef_phi_cycles(ir3_compiler *ir3) {
-    // 1. Verify current v117 AIR cache revision string prefix (A740 & A750).
+    // 1. Verify current v118 AIR cache revision string prefix (A740 & A750).
     const char *rev = nm_air_compiler_revision();
-    if (!rev || std::strncmp(rev, "air-to-nir-v117-", 16) != 0) {
-        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v117-* revision, got '%s'\n", rev ? rev : "<null>");
+    if (!rev || std::strncmp(rev, "air-to-nir-v118-", 16) != 0) {
+        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v118-* revision, got '%s'\n", rev ? rev : "<null>");
         return false;
     }
 
@@ -6374,11 +6386,11 @@ static void count_preamble_ldg_in_disasm(const std::string &disasm,
 }
 
 static bool test_v36_tier2_load_global_no_preamble_hoist(ir3_compiler *ir3) {
-    // Compiler revision MUST be >= v117 so
-    // stale on-disk .nmir3 caches (with hoisted preamble ldg) are automatically invalidated.
+    // Compiler revision MUST be >= v118 so
+    // stale on-disk .nmir3 caches (with hoisted preamble ldg or FP16 FTZ rcp) are automatically invalidated.
     const char *rev = nm_air_compiler_revision();
-    if (!rev || std::strncmp(rev, "air-to-nir-v117-", 16) != 0) {
-        std::fprintf(stderr, "[FAIL] v117 expected air-to-nir-v117-* revision, got '%s'\n",
+    if (!rev || std::strncmp(rev, "air-to-nir-v118-", 16) != 0) {
+        std::fprintf(stderr, "[FAIL] v118 expected air-to-nir-v118-* revision, got '%s'\n",
                      rev ? rev : "<null>");
         return false;
     }
@@ -6776,6 +6788,177 @@ static bool test_v36_tier2_load_global_no_preamble_hoist(ir3_compiler *ir3) {
         }
     }
     std::printf("[PASS] v36 tier2 load_global no-preamble-hoist (synthetic entry+guarded green; VFX metallib not present)\n");
+    return true;
+}
+
+static bool test_v118_fp16_ftz_div_widening(ir3_compiler *ir3) {
+    // Part 1: Reproduce WeatherUI RainDropsNotMoving FP16 FTZ division underflow:
+    //   scale = (age < 0.1h) ? 0.0001h : 0.7h;
+    //   outer = (R + 0.08h) * scale;
+    //   inner = (R + 0.04h) * scale;
+    //   t     = clamp((d - outer) / (inner - outer), 0.0h, 1.0h);
+    // On Adreno gen < 8 (FP16 FTZ), 0.14h * 0.0001h and 0.10h * 0.0001h flush to +0.0h, turning
+    // inner - outer = -4e-6h into +0.0h and rcp(+0.0h) into +inf (saturating t to 1.0 across
+    // the entire grid cell). Verify widen_fp16_div_for_ftz promotes the division and its
+    // producer arithmetic chain to FP32 (0 `rcp hr`, >= 1 `rcp r`), while NM_AIR_NO_WIDEN_F16_DIV=1
+    // restores the legacy `rcp hr` path and changes the cache revision tag.
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t tp_f16 = mb.t_ptr(tf16, 1);
+        const uint32_t clamp_t = mb.t_fn(tf16, {tf16, tf16, tf16});
+        const uint32_t clamp_f = mb.add_func("air.clamp.f16", clamp_t, true);
+        const uint32_t main_t = mb.t_fn(tv, {tp_f16, tp_f16, ti32});
+        const uint32_t fidx = mb.add_func("v118_fp16_ftz_smoothstep_cs", main_t, false);
+
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c2 = mb.add_const_int(ti32, 2);
+        const uint32_t h_zero   = mb.add_const_half_bits(tf16, 0x0000u); // 0.0h
+        const uint32_t h_one    = mb.add_const_half_bits(tf16, 0x3c00u); // 1.0h
+        const uint32_t h_0p1    = mb.add_const_half_bits(tf16, 0x2e66u); // 0.1h
+        const uint32_t h_0p0001 = mb.add_const_half_bits(tf16, 0x068eu); // 0.0001h
+        const uint32_t h_0p7    = mb.add_const_half_bits(tf16, 0x399au); // 0.7h
+        const uint32_t h_0p08   = mb.add_const_half_bits(tf16, 0x2d1fu); // 0.08h
+        const uint32_t h_0p04   = mb.add_const_half_bits(tf16, 0x291fu); // 0.04h
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        auto load_in = [&](uint32_t idx_c) -> uint32_t {
+            AirInst off{}; off.kind = InstKind::BinOp; off.type_id = ti32; off.opcode = 0; off.operands = {args[2], idx_c};
+            const uint32_t i = mb.emit(fidx, 0, off);
+            AirInst g{}; g.kind = InstKind::Gep; g.type_id = tp_f16; g.aux_type_id = tf16; g.operands = {args[0], i};
+            const uint32_t p = mb.emit(fidx, 0, g);
+            AirInst l{}; l.kind = InstKind::Load; l.type_id = tf16; l.operands = {p}; l.alignment = 2;
+            return mb.emit(fidx, 0, l);
+        };
+        const uint32_t age = load_in(c0);
+        const uint32_t rad = load_in(c1);
+        const uint32_t dist = load_in(c2);
+
+        AirInst lt{}; lt.kind = InstKind::Cmp; lt.type_id = ti1; lt.opcode = 4; lt.operands = {age, h_0p1};
+        const uint32_t is_small = mb.emit(fidx, 0, lt);
+        AirInst sel{}; sel.kind = InstKind::Select; sel.type_id = tf16; sel.operands = {is_small, h_0p0001, h_0p7};
+        const uint32_t scale = mb.emit(fidx, 0, sel);
+
+        AirInst a_out{}; a_out.kind = InstKind::BinOp; a_out.type_id = tf16; a_out.opcode = 0; a_out.operands = {rad, h_0p08};
+        const uint32_t r_out = mb.emit(fidx, 0, a_out);
+        AirInst m_out{}; m_out.kind = InstKind::BinOp; m_out.type_id = tf16; m_out.opcode = 2; m_out.operands = {r_out, scale};
+        const uint32_t outer = mb.emit(fidx, 0, m_out);
+
+        AirInst a_in{}; a_in.kind = InstKind::BinOp; a_in.type_id = tf16; a_in.opcode = 0; a_in.operands = {rad, h_0p04};
+        const uint32_t r_in = mb.emit(fidx, 0, a_in);
+        AirInst m_in{}; m_in.kind = InstKind::BinOp; m_in.type_id = tf16; m_in.opcode = 2; m_in.operands = {r_in, scale};
+        const uint32_t inner = mb.emit(fidx, 0, m_in);
+
+        AirInst sub_n{}; sub_n.kind = InstKind::BinOp; sub_n.type_id = tf16; sub_n.opcode = 1; sub_n.operands = {dist, outer};
+        const uint32_t num = mb.emit(fidx, 0, sub_n);
+        AirInst sub_d{}; sub_d.kind = InstKind::BinOp; sub_d.type_id = tf16; sub_d.opcode = 1; sub_d.operands = {inner, outer};
+        const uint32_t den = mb.emit(fidx, 0, sub_d);
+        AirInst div{}; div.kind = InstKind::BinOp; div.type_id = tf16; div.opcode = 4; div.operands = {num, den};
+        const uint32_t q = mb.emit(fidx, 0, div);
+
+        AirInst cl{}; cl.kind = InstKind::Call; cl.type_id = tf16; cl.callee_val_id = mb.mod.functions[clamp_f].value_id;
+        cl.operands = {q, h_zero, h_one};
+        const uint32_t sat = mb.emit(fidx, 0, cl);
+
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_f16; go.aux_type_id = tf16; go.operands = {args[1], args[2]};
+        const uint32_t po = mb.emit(fidx, 0, go);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, sat}; st.alignment = 2;
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v118_fp16_ftz_smoothstep_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_buf_arg(0, 0, 1, 0, 2),
+            make_buf_arg(1, 1, 1, 0, 2),
+            make_sys_arg(2, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts{};
+        opts.allow_fp16 = true;
+        opts.bindless = true;
+        opts.capture_disasm = true;
+
+        unsetenv("NM_AIR_NO_WIDEN_F16_DIV");
+        LoweringResult res_on = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res_on.status != NM_AIR_OK || res_on.disasm_text.empty() ||
+            res_on.disasm_text.find("rcp hr") != std::string::npos ||
+            res_on.disasm_text.find("rcp r") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v118 part1 expected FP32 rcp r and zero rcp hr: st=%d err=%s\n%s\n",
+                         res_on.status, res_on.error_detail.c_str(), res_on.disasm_text.c_str());
+            return false;
+        }
+
+        setenv("NM_AIR_NO_WIDEN_F16_DIV", "1", 1);
+        LoweringResult res_off = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        unsetenv("NM_AIR_NO_WIDEN_F16_DIV");
+        if (res_off.status != NM_AIR_OK ||
+            res_off.disasm_text.find("rcp hr") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v118 part1 opt-out expected rcp hr:\n%s\n",
+                         res_off.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    // Part 2: Constant normal FP16 divisor (`x / 2.0h`) must stay native FP16 (`mul.f hr`, 0 `rcp`).
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t tp_f16 = mb.t_ptr(tf16, 1);
+        const uint32_t main_t = mb.t_fn(tv, {tp_f16, tp_f16, ti32});
+        const uint32_t fidx = mb.add_func("v118_fp16_const_div_cs", main_t, false);
+        const uint32_t h_two = mb.add_const_half_bits(tf16, 0x4000u); // 2.0h
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst gi{}; gi.kind = InstKind::Gep; gi.type_id = tp_f16; gi.aux_type_id = tf16; gi.operands = {args[0], args[2]};
+        const uint32_t pi = mb.emit(fidx, 0, gi);
+        AirInst li{}; li.kind = InstKind::Load; li.type_id = tf16; li.operands = {pi}; li.alignment = 2;
+        const uint32_t x = mb.emit(fidx, 0, li);
+        AirInst div{}; div.kind = InstKind::BinOp; div.type_id = tf16; div.opcode = 4; div.operands = {x, h_two};
+        const uint32_t y = mb.emit(fidx, 0, div);
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_f16; go.aux_type_id = tf16; go.operands = {args[1], args[2]};
+        const uint32_t po = mb.emit(fidx, 0, go);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, y}; st.alignment = 2;
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v118_fp16_const_div_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_buf_arg(0, 0, 1, 0, 2),
+            make_buf_arg(1, 1, 1, 0, 2),
+            make_sys_arg(2, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts{};
+        opts.allow_fp16 = true;
+        opts.bindless = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK ||
+            res.disasm_text.find("rcp ") != std::string::npos ||
+            res.disasm_text.find("mul.f hr") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v118 part2 const div expected native FP16 mul.f hr (0 rcp):\n%s\n",
+                         res.disasm_text.c_str());
+            return false;
+        }
+    }
+
+    std::printf("[PASS] v118 fp16 FTZ div widening: RainDropsNotMoving smoothstep widened to FP32 (0 rcp hr), opt-out works, const div stays FP16\n");
     return true;
 }
 
@@ -7234,6 +7417,7 @@ int main() {
     if (!test_v35_amplification_and_vfx_weather_fixes(ir3)) ++failures;
     if (!test_v36_tier2_load_global_no_preamble_hoist(ir3)) ++failures;
     if (!test_v39_tier2_bindless_slot_bounds_clamp(ir3)) ++failures;
+    if (!test_v118_fp16_ftz_div_widening(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
