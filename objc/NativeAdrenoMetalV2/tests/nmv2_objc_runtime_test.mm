@@ -6118,6 +6118,228 @@ static void test_tier2_bindless_always_bound_and_safe_fallback(void) {
     printf("PASS: Tier-2 SP_{GFX,CS}_BINDLESS_BASE[2]/[3] eagerly bound before gpuResourceID, slot 0 initialized to null descriptor, and failed gpuResourceID returns 0\n");
 }
 
+static void test_weather_open_render_pass_commit_and_wait_mps_cache_safety(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:32
+                                                                                 height:32
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> rt = [dev newTextureWithDescriptor:td];
+    id<MTLBuffer> buf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    assert(rt != nil && buf != nil);
+
+    auto makeRpd = ^MTLRenderPassDescriptor *() {
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.1, 0.2, 0.3, 1.0);
+        return rpd;
+    };
+    auto attachMockMpsCache = ^(id<MTLCommandBuffer> cb,
+                                std::atomic<bool> *aliveFlag,
+                                std::atomic<bool> *handlerFired,
+                                std::atomic<uint64_t> *handlerNs) {
+        aliveFlag->store(true, std::memory_order_release);
+        handlerFired->store(false, std::memory_order_release);
+        handlerNs->store(0ULL, std::memory_order_release);
+        NMV2TestMockMpsImageCache *cache = [[NMV2TestMockMpsImageCache alloc] init];
+        cache->_aliveFlag = aliveFlag;
+        cache->_device = dev;
+        NSMutableDictionary *ud = ((NSMutableDictionary *(*)(id, SEL))objc_msgSend)(
+            cb, sel_registerName("userDictionary"));
+        assert(ud != nil);
+        ud[@"MPSCommandBufferImageCache"] = cache;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> completedCb) {
+            handlerNs->store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_release);
+            handlerFired->store(true, std::memory_order_release);
+            NSMutableDictionary *cud = ((NSMutableDictionary *(*)(id, SEL))objc_msgSend)(
+                completedCb, sel_registerName("userDictionary"));
+            [cud removeObjectForKey:@"MPSCommandBufferImageCache"];
+        }];
+    };
+
+    // Scenario A: Cross-thread waitUntilCompleted while VFX worker holds an open render pass
+    // + MPSCommandBufferImageCache, then encodes a post-render pass before committing.
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        assert(cb != nil);
+        std::atomic<bool> cacheAlive{false};
+        std::atomic<bool> handlerFired{false};
+        std::atomic<uint64_t> handlerNs{0};
+        std::atomic<bool> workerFinishedAllPasses{false};
+        attachMockMpsCache(cb, &cacheAlive, &handlerFired, &handlerNs);
+
+        std::atomic<bool> *pCacheAlive = &cacheAlive;
+        std::atomic<bool> *pHandlerFired = &handlerFired;
+        std::atomic<bool> *pWorkerFinished = &workerFinishedAllPasses;
+        dispatch_semaphore_t encOpen = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makeRpd()];
+                assert(enc != nil);
+                dispatch_semaphore_signal(encOpen);
+                usleep(30000);
+                // Main thread is blocked in waitUntilCompleted; CB must NOT have auto-committed!
+                assert(pCacheAlive->load(std::memory_order_acquire));
+                assert(!pHandlerFired->load(std::memory_order_acquire));
+                assert(cb.status < MTLCommandBufferStatusCommitted);
+                [enc endEncoding];
+                assert(cb.error == nil);
+                // Simulate Weather's 4 ms later MPSAutoCache::GetCompressedTempTexture after endEncoding:
+                usleep(5000);
+                assert(pCacheAlive->load(std::memory_order_acquire));
+                assert(!pHandlerFired->load(std::memory_order_acquire));
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                assert(blit != nil);
+                [blit fillBuffer:buf range:NSMakeRange(0, 64) value:0x42];
+                [blit endEncoding];
+                pWorkerFinished->store(true, std::memory_order_release);
+                [cb commit];
+            }
+        });
+        assert(dispatch_semaphore_wait(encOpen, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+        [cb waitUntilCompleted];
+        assert(workerFinishedAllPasses.load(std::memory_order_acquire));
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+        assert(cb.error == nil);
+        assert(handlerFired.load(std::memory_order_acquire));
+        assert(!cacheAlive.load(std::memory_order_acquire));
+    }
+
+    // Scenario B1: Cross-thread direct [cb commit] while another thread holds an open render pass
+    // + MPSCommandBufferImageCache; must defer cleanly without PassAlreadyOpen(1) or early cache free.
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        assert(cb != nil);
+        std::atomic<bool> cacheAlive{false};
+        std::atomic<bool> handlerFired{false};
+        std::atomic<uint64_t> handlerNs{0};
+        std::atomic<uint64_t> endEncDoneNs{0};
+        attachMockMpsCache(cb, &cacheAlive, &handlerFired, &handlerNs);
+
+        std::atomic<bool> *pCacheAlive = &cacheAlive;
+        std::atomic<bool> *pHandlerFired = &handlerFired;
+        std::atomic<uint64_t> *pEndEncDoneNs = &endEncDoneNs;
+        dispatch_semaphore_t encOpen = dispatch_semaphore_create(0);
+        dispatch_semaphore_t allowEnd = dispatch_semaphore_create(0);
+        dispatch_semaphore_t workerDone = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makeRpd()];
+                assert(enc != nil);
+                dispatch_semaphore_signal(encOpen);
+                assert(dispatch_semaphore_wait(allowEnd, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+                assert(pCacheAlive->load(std::memory_order_acquire));
+                assert(!pHandlerFired->load(std::memory_order_acquire));
+                assert(cb.error == nil);
+                pEndEncDoneNs->store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_release);
+                [enc endEncoding];
+                dispatch_semaphore_signal(workerDone);
+            }
+        });
+        assert(dispatch_semaphore_wait(encOpen, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+        [cb commit];
+        usleep(25000);
+        // Must NOT have errored with PassAlreadyOpen(1) or fired completedHandler prematurely!
+        assert(cb.error == nil);
+        assert(cb.status != MTLCommandBufferStatusError);
+        assert(!handlerFired.load(std::memory_order_acquire));
+        assert(cacheAlive.load(std::memory_order_acquire));
+        dispatch_semaphore_signal(allowEnd);
+        assert(dispatch_semaphore_wait(workerDone, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+        assert(cb.error == nil);
+        assert(handlerFired.load(std::memory_order_acquire));
+        assert(handlerNs.load(std::memory_order_acquire) >= endEncDoneNs.load(std::memory_order_acquire));
+        assert(!cacheAlive.load(std::memory_order_acquire));
+    }
+
+    // Scenario B2: Cross-thread commitAndWaitUntilSubmitted while another thread holds an open render pass.
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        assert(cb != nil);
+        std::atomic<bool> workerEnded{false};
+        std::atomic<bool> *pWorkerEnded = &workerEnded;
+        dispatch_semaphore_t encOpen = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makeRpd()];
+                assert(enc != nil);
+                dispatch_semaphore_signal(encOpen);
+                usleep(25000);
+                pWorkerEnded->store(true, std::memory_order_release);
+                [enc endEncoding];
+            }
+        });
+        assert(dispatch_semaphore_wait(encOpen, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+        const BOOL submitted = ((BOOL (*)(id, SEL))objc_msgSend)(cb, sel_registerName("commitAndWaitUntilSubmitted"));
+        assert(submitted);
+        assert(workerEnded.load(std::memory_order_acquire));
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+        assert(cb.error == nil);
+    }
+
+    // Scenario C: Cross-thread [cb commit] while worker drops NMV2RenderCommandEncoder via ARC dealloc
+    // without calling endEncoding; dealloc must end the pass cleanly and trigger the deferred commit.
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        assert(cb != nil);
+        std::atomic<bool> cacheAlive{false};
+        std::atomic<bool> handlerFired{false};
+        std::atomic<uint64_t> handlerNs{0};
+        attachMockMpsCache(cb, &cacheAlive, &handlerFired, &handlerNs);
+
+        dispatch_semaphore_t encOpen = dispatch_semaphore_create(0);
+        dispatch_semaphore_t allowDrop = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                __attribute__((objc_precise_lifetime)) id<MTLRenderCommandEncoder> enc =
+                    [cb renderCommandEncoderWithDescriptor:makeRpd()];
+                assert(enc != nil);
+                dispatch_semaphore_signal(encOpen);
+                assert(dispatch_semaphore_wait(allowDrop, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+                (void)enc; // released at end of autoreleasepool without explicit endEncoding
+            }
+        });
+        assert(dispatch_semaphore_wait(encOpen, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+        [cb commit];
+        usleep(20000);
+        assert(cb.error == nil);
+        assert(!handlerFired.load(std::memory_order_acquire));
+        assert(cacheAlive.load(std::memory_order_acquire));
+        dispatch_semaphore_signal(allowDrop);
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+        assert(cb.error == nil);
+        assert(handlerFired.load(std::memory_order_acquire));
+        assert(!cacheAlive.load(std::memory_order_acquire));
+    }
+
+    // Scenario D: Same-thread [cb commit] + [cb waitUntilCompleted] with unclosed render encoder
+    // must auto-close cleanly with zero deadlock, and late [enc endEncoding] must be an idempotent no-op.
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        assert(cb != nil);
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makeRpd()];
+        assert(enc != nil);
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+        assert(cb.error == nil);
+        [enc endEncoding];
+        assert(cb.error == nil);
+    }
+
+    printf("PASS: Weather PassAlreadyOpen / MPSCommandBufferImageCache open-pass wait/commit/dealloc safety\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -6185,6 +6407,7 @@ int main() {
         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
         NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);
         NMV2_RUN_TEST(test_tier2_bindless_always_bound_and_safe_fallback);
+        NMV2_RUN_TEST(test_weather_open_render_pass_commit_and_wait_mps_cache_safety, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

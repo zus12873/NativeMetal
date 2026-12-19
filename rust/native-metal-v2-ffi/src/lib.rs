@@ -10615,7 +10615,11 @@ fn batch_commit_impl(
             let Ok(mut p) = b.plan.lock() else {
                 return NM_V2_ERR_FAULT;
             };
-            if p.active_pass_id() != 0 {
+            if let Some(open_pass_id) = p.active_render_pass_id() {
+                drop(p);
+                if let Ok(mut g) = d.inner.lock() {
+                    g.last_error = format!("batch_commit: PassAlreadyOpen({open_pass_id})");
+                }
                 return NM_V2_ERR_PLAN;
             }
             core::mem::replace(&mut *p, replacement)
@@ -21062,6 +21066,86 @@ mod tests {
         assert!(!status_page_can_spin(FLAG_IRQ_RETIRE, 9, 10));
         assert!(status_page_can_spin(FLAG_IRQ_RETIRE, 2, u32::MAX));
         assert!(!status_page_can_spin(FLAG_IRQ_RETIRE, u32::MAX, 2));
+    }
+
+    #[test]
+    fn batch_commit_preserves_plan_when_render_pass_open() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+
+        let mut rt = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Texture2D as u16,
+                64 * 64 * 4,
+                4096,
+                70, // BGRA8Unorm
+                64,
+                64,
+                64 * 4,
+                0,
+                &mut rt,
+            ),
+            NM_V2_OK
+        );
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.render_width = 64;
+        rp.render_height = 64;
+        rp.sample_count = 1;
+        rp.color_count = 1;
+        rp.colors[0].token_id = rt.token_id;
+        rp.colors[0].token_generation = rt.token_generation;
+        rp.colors[0].token_kind = rt.token_kind;
+        rp.colors[0].token_flags = rt.token_flags;
+        rp.colors[0].load_action = 2; // Clear
+        rp.colors[0].store_action = 1; // Store
+        assert_eq!(
+            nm_v2_batch_begin_render_pass_mrt_ex(batch, &rp, core::ptr::null(), 0, 1),
+            NM_V2_OK
+        );
+
+        // Committing while a render pass is still open MUST fail with NM_V2_ERR_PLAN
+        // and leave `b.plan` intact so a subsequent end_render_pass + commit succeeds.
+        let mut fence = 99u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_ERR_PLAN);
+        assert_eq!(fence, 0);
+        let mut err_buf = [0i8; 128];
+        let err_len = nm_v2_device_copy_last_error(dev, err_buf.as_mut_ptr(), err_buf.len() as u32) as usize;
+        let err_str = unsafe {
+            core::str::from_utf8(core::slice::from_raw_parts(
+                err_buf.as_ptr() as *const u8,
+                err_len,
+            ))
+            .unwrap()
+        };
+        assert!(
+            err_str.contains("PassAlreadyOpen(1)"),
+            "expected PassAlreadyOpen(1) in last_error, got: {err_str}"
+        );
+
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert!(fence > 0);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
+
+        nm_v2_batch_destroy(batch);
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                rt.token_id,
+                rt.token_generation,
+                rt.token_kind,
+                rt.token_flags,
+            ),
+            NM_V2_OK
+        );
+        nm_v2_device_destroy(dev);
     }
 }
 

@@ -932,6 +932,12 @@ impl CommandPlan {
         self.ops.len()
     }
 
+    /// Active render pass ID if a render pass is currently open on this batch.
+    #[inline]
+    pub fn active_render_pass_id(&self) -> Option<u32> {
+        (self.active_pass_id != 0).then_some(self.active_pass_id)
+    }
+
     /// Coalesce all recorded commands, arenas, leases, and pass metadata from `other` onto the
     /// end of `self` in strict program order, inserting one cross-CB memory visibility barrier
     /// whenever both plans contain ops so untracked bindless/device-pointer writes remain strictly
