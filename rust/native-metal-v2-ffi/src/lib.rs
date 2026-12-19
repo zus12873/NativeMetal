@@ -1718,6 +1718,10 @@ impl NmV2Device {
 
 pub struct NmV2CommandBatch {
     owner_device_id: u64,
+    pools: std::sync::Weak<Mutex<BatchPools>>,
+    batch_write_filter: Arc<AtomicBloom128K>,
+    imported_token_filter: Arc<AtomicBloom128K>,
+    retired_to_pool: std::sync::atomic::AtomicBool,
     plan: FastMutex<CommandPlan>,
 }
 
@@ -5107,6 +5111,10 @@ pub extern "C" fn nm_v2_batch_create(
         let plan = d.checkout_plan(bid);
         let batch = Box::new(NmV2CommandBatch {
             owner_device_id: d.device_id,
+            pools: Arc::downgrade(&d.pools),
+            batch_write_filter: Arc::clone(&d.batch_write_filter),
+            imported_token_filter: Arc::clone(&d.imported_token_filter),
+            retired_to_pool: std::sync::atomic::AtomicBool::new(false),
             plan: FastMutex::new(plan),
         });
         unsafe {
@@ -5120,9 +5128,42 @@ pub extern "C" fn nm_v2_batch_create(
 pub extern "C" fn nm_v2_batch_destroy(batch: *mut NmV2CommandBatch) {
     let _ = guard_ffi(|| {
         if !batch.is_null() {
-            unsafe {
-                drop(Box::from_raw(batch));
+            let batch_box = unsafe { Box::from_raw(batch) };
+            // Recycle any live uncommitted plan (e.g. aborted CB or failed PassAlreadyOpen commit
+            // that preserved `b.plan` for a late end_render_pass) back into the device's pool.
+            if !batch_box.retired_to_pool.swap(true, Ordering::AcqRel) {
+                if let Some(pools) = batch_box.pools.upgrade() {
+                    if let Ok(mut guard) = batch_box.plan.lock() {
+                        if guard.batch_id() != 0 && guard.ops_capacity() > 0 {
+                            let mut plan = core::mem::replace(
+                                &mut *guard,
+                                CommandPlan::empty_for_retired(0, BackendKind::XnuAdreno, 0, 0),
+                            );
+                            drop(guard);
+                            plan.reset_for_reuse(0, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
+                            plan.set_ib_limits(
+                                DESKTOP_MAX_DWORDS_PER_IB,
+                                DESKTOP_MAX_BO_REFS_PER_IB,
+                                DESKTOP_MAX_RELOCS_PER_IB,
+                            );
+                            plan.set_global_write_filter(Some(Arc::clone(&batch_box.batch_write_filter)));
+                            plan.set_global_import_filter(Some(Arc::clone(&batch_box.imported_token_filter)));
+                            let overflow = if let Ok(mut p) = pools.lock() {
+                                if p.plan_pool.len() < MAX_POOLED_PLANS {
+                                    p.plan_pool.push(plan);
+                                    None
+                                } else {
+                                    Some(plan)
+                                }
+                            } else {
+                                Some(plan)
+                            };
+                            drop(overflow);
+                        }
+                    }
+                }
             }
+            drop(batch_box);
         }
         NM_V2_OK
     });
@@ -10622,6 +10663,7 @@ fn batch_commit_impl(
                 }
                 return NM_V2_ERR_PLAN;
             }
+            b.retired_to_pool.store(true, Ordering::Release);
             core::mem::replace(&mut *p, replacement)
         };
 

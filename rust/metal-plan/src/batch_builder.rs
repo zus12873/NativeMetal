@@ -938,6 +938,12 @@ impl CommandPlan {
         (self.active_pass_id != 0).then_some(self.active_pass_id)
     }
 
+    /// Logical batch identifier stamped on this plan (`0` for unpooled scratch placeholders).
+    #[inline]
+    pub fn batch_id(&self) -> u64 {
+        self.batch_id
+    }
+
     /// Coalesce all recorded commands, arenas, leases, and pass metadata from `other` onto the
     /// end of `self` in strict program order, inserting one cross-CB memory visibility barrier
     /// whenever both plans contain ops so untracked bindless/device-pointer writes remain strictly
