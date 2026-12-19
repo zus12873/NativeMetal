@@ -6337,7 +6337,48 @@ static void test_weather_open_render_pass_commit_and_wait_mps_cache_safety(id<MT
         assert(cb.error == nil);
     }
 
-    printf("PASS: Weather PassAlreadyOpen / MPSCommandBufferImageCache open-pass wait/commit/dealloc safety\n");
+    // Scenario E: Concurrent stress race between Thread W calling renderCommandEncoderWithDescriptor:
+    // and Thread M calling [cb commit] (closing the TOCTOU window between _prepareCommit and _commitBuffer:).
+    // Every iteration MUST either reject renderCommandEncoderWithDescriptor: cleanly (nil) OR defer commit
+    // until endEncoding finishes — NEVER PassAlreadyOpen(1), NEVER premature cache free, NEVER hang.
+    for (int iter = 0; iter < 64; ++iter) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        assert(cb != nil);
+        std::atomic<bool> cacheAlive{false};
+        std::atomic<bool> handlerFired{false};
+        std::atomic<uint64_t> handlerNs{0};
+        attachMockMpsCache(cb, &cacheAlive, &handlerFired, &handlerNs);
+
+        std::atomic<bool> *pCacheAlive = &cacheAlive;
+        std::atomic<bool> *pHandlerFired = &handlerFired;
+        dispatch_semaphore_t startSig = dispatch_semaphore_create(0);
+        dispatch_semaphore_t workerDone = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                dispatch_semaphore_signal(startSig);
+                if (iter & 1) usleep(50);
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makeRpd()];
+                if (enc != nil) {
+                    assert(pCacheAlive->load(std::memory_order_acquire));
+                    assert(!pHandlerFired->load(std::memory_order_acquire));
+                    if (iter & 2) usleep(50);
+                    [enc endEncoding];
+                }
+                dispatch_semaphore_signal(workerDone);
+            }
+        });
+        assert(dispatch_semaphore_wait(startSig, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+        if ((iter & 1) == 0) usleep(50);
+        [cb commit];
+        assert(dispatch_semaphore_wait(workerDone, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+        assert(cb.error == nil);
+        assert(handlerFired.load(std::memory_order_acquire));
+        assert(!cacheAlive.load(std::memory_order_acquire));
+    }
+
+    printf("PASS: Weather PassAlreadyOpen / MPSCommandBufferImageCache open-pass wait/commit/dealloc/race safety\n");
 }
 
 int main() {

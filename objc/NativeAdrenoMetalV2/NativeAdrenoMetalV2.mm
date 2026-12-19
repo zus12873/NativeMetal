@@ -24516,64 +24516,83 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     }
 
     [_queueCond lock];
-    if (!cb->_enqueuedInQueue) {
-        cb->_enqueuedInQueue = YES;
-        [_enqueuedOrder addObject:cb];
-    }
+    BOOL deferredForOpenPass = NO;
     BOOL newlyCommitted = NO;
     if (!cb->_committedFlag) {
         NMV2_LOCK(cb) {
-            if (cb->_status < MTLCommandBufferStatusCommitted) {
-                cb->_status = MTLCommandBufferStatusCommitted;
-            }
-            cb->_waitFlagAtCommit = cb->_hasEventWaits;
-            cb->_hasSegmentsAtCommit = (cb->_segments.count > 0);
-            BOOL hasShadow = (cb->_curBatchShadowSyncs.count > 0) ||
-                             (cb->_committedShadowWriteRoots.count > 0) ||
-                             (cb->_curBatchDeferredUboCopies.count > 0) ||
-                             hasDirectShadowOverlap;
-            if (!hasShadow) {
-                for (NMV2CmdSegment *seg in cb->_segments) {
-                    if (seg && (seg->_shadowSyncs.count > 0 || seg->_deferredUboCopies.count > 0)) {
-                        hasShadow = YES;
-                        break;
+            if (!cb->_committedFlag && cb->_status < MTLCommandBufferStatusCommitted &&
+                (cb->_inRenderPass || cb->_renderEncoderBusy)) {
+                // Close TOCTOU window between `_prepareCommitForOpenRenderPassOutDeferred:` and
+                // `_commitBuffer:`: another thread opened a render pass in between. Defer commit
+                // cleanly under strict `_queueCond -> NMV2_LOCK(cb)` order without enqueuing.
+                cb->_deferredCommitPending = YES;
+                deferredForOpenPass = YES;
+            } else if (!cb->_committedFlag) {
+                if (cb->_status < MTLCommandBufferStatusCommitted) {
+                    cb->_status = MTLCommandBufferStatusCommitted;
+                }
+                cb->_committedFlag = YES;
+                cb->_committedAtomic.store(true, std::memory_order_seq_cst);
+                cb->_waitFlagAtCommit = cb->_hasEventWaits;
+                cb->_hasSegmentsAtCommit = (cb->_segments.count > 0);
+                BOOL hasShadow = (cb->_curBatchShadowSyncs.count > 0) ||
+                                 (cb->_committedShadowWriteRoots.count > 0) ||
+                                 (cb->_curBatchDeferredUboCopies.count > 0) ||
+                                 hasDirectShadowOverlap;
+                if (!hasShadow) {
+                    for (NMV2CmdSegment *seg in cb->_segments) {
+                        if (seg && (seg->_shadowSyncs.count > 0 || seg->_deferredUboCopies.count > 0)) {
+                            hasShadow = YES;
+                            break;
+                        }
                     }
                 }
-            }
-            if (!hasShadow) {
-                for (NMV2PendingPresent *p in cb->_presentedDrawables) {
-                    if (p && p->_texture && (p->_texture->_iosurfaceShadowRoot || p->_texture->_plane1ShadowRoot)) {
-                        hasShadow = YES;
-                        break;
+                if (!hasShadow) {
+                    for (NMV2PendingPresent *p in cb->_presentedDrawables) {
+                        if (p && p->_texture && (p->_texture->_iosurfaceShadowRoot || p->_texture->_plane1ShadowRoot)) {
+                            hasShadow = YES;
+                            break;
+                        }
                     }
                 }
+                cb->_hasShadowAtCommit = hasShadow;
+                cb->_inlineSafeWaitsAtCommit = (cbInlineSafeWaits && !hasShadow);
+                cb->_hasTailSignalsAtCommit = (cb->_pendingEventSignals.count > 0);
+                cb->_opCountAtCommit = preCommitOpCount;
+                cb->_drawsAtCommit = cb->_diagDrawCount;
+                cb->_dispatchesAtCommit = cb->_diagDispatchCount;
+                const BOOL baseCoalesce = (cb->_batch != nullptr &&
+                                           cb->_error == nil &&
+                                           !cb->_waitFlagAtCommit &&
+                                           !cb->_hasSegmentsAtCommit &&
+                                           !hasShadow &&
+                                           !cb->_hasDirectCaptureWrite &&
+                                           cb->_oqScratchBo == nil &&
+                                           cb->_segments.count == 0 &&
+                                           cb->_curBatchShadowSyncs.count == 0 &&
+                                           cb->_curBatchDeferredUboCopies.count == 0 &&
+                                           cb->_pendingEventWaits.count == 0 &&
+                                           cb->_presentedDrawables.count == 0 &&
+                                           cb->_scheduledHandlers.count == 0);
+                cb->_canCoalesceFollowerAtCommit = baseCoalesce;
+                cb->_canCoalesceLeaderAtCommit = baseCoalesce && !cb->_hasTailSignalsAtCommit;
+                newlyCommitted = YES;
             }
-            cb->_hasShadowAtCommit = hasShadow;
-            cb->_inlineSafeWaitsAtCommit = (cbInlineSafeWaits && !hasShadow);
-            cb->_hasTailSignalsAtCommit = (cb->_pendingEventSignals.count > 0);
-            cb->_opCountAtCommit = preCommitOpCount;
-            cb->_drawsAtCommit = cb->_diagDrawCount;
-            cb->_dispatchesAtCommit = cb->_diagDispatchCount;
-            const BOOL baseCoalesce = (cb->_batch != nullptr &&
-                                       cb->_error == nil &&
-                                       !cb->_waitFlagAtCommit &&
-                                       !cb->_hasSegmentsAtCommit &&
-                                       !hasShadow &&
-                                       !cb->_hasDirectCaptureWrite &&
-                                       cb->_oqScratchBo == nil &&
-                                       cb->_segments.count == 0 &&
-                                       cb->_curBatchShadowSyncs.count == 0 &&
-                                       cb->_curBatchDeferredUboCopies.count == 0 &&
-                                       cb->_pendingEventWaits.count == 0 &&
-                                       cb->_presentedDrawables.count == 0 &&
-                                       cb->_scheduledHandlers.count == 0);
-            cb->_canCoalesceFollowerAtCommit = baseCoalesce;
-            cb->_canCoalesceLeaderAtCommit = baseCoalesce && !cb->_hasTailSignalsAtCommit;
         }
-        cb->_committedFlag = YES;
-        cb->_committedAtomic.store(true, std::memory_order_seq_cst);
-        newlyCommitted = YES;
-        [_inFlightCommitted addObject:cb];
+        if (deferredForOpenPass) {
+            [_queueCond unlock];
+            return;
+        }
+        if (!cb->_enqueuedInQueue) {
+            cb->_enqueuedInQueue = YES;
+            [_enqueuedOrder addObject:cb];
+        }
+        if (newlyCommitted) {
+            [_inFlightCommitted addObject:cb];
+        }
+    } else if (!cb->_enqueuedInQueue) {
+        cb->_enqueuedInQueue = YES;
+        [_enqueuedOrder addObject:cb];
     }
 
     // Move continuous committed prefix from `_enqueuedOrder` into `_readyToSubmit`
@@ -28425,7 +28444,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         BOOL needFallbackEndPass = NO;
         BOOL defer = NO;
         NMV2_LOCK(self) {
-            if (_status >= MTLCommandBufferStatusCommitted || _committedFlag) {
+            if (_status >= MTLCommandBufferStatusCommitted || _committedFlag ||
+                _committedAtomic.load(std::memory_order_acquire)) {
                 return;
             }
             if (!_inRenderPass && !_renderEncoderBusy) {
@@ -28610,8 +28630,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             else gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
         }
         [_queue _commitBuffer:self preferInline:preferInline];
-        if (__builtin_expect((hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit) ||
-                             (isWs && !sWsInlineCommit && hasExtIosWrite && !wsAsyncOk && !_hasShadowAtCommit), 0)) {
+        if (__builtin_expect(_committedAtomic.load(std::memory_order_acquire) &&
+                             ((hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit) ||
+                              (isWs && !sWsInlineCommit && hasExtIosWrite && !wsAsyncOk && !_hasShadowAtCommit)), 0)) {
             [self waitUntilScheduled];
         }
         nm_v2_cpuprof_on_commit();
@@ -28622,11 +28643,15 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     [self _registerCommittedShadowWritesIfNeeded];
     BOOL shouldRun = NO;
     NMV2_LOCK(self) {
-        if (_status < MTLCommandBufferStatusCommitted) {
-            _status = MTLCommandBufferStatusCommitted;
-            _committedFlag = YES;
-            _committedAtomic.store(true, std::memory_order_seq_cst);
-            shouldRun = YES;
+        if (_status < MTLCommandBufferStatusCommitted && !_committedFlag) {
+            if (_inRenderPass || _renderEncoderBusy) {
+                _deferredCommitPending = YES;
+            } else {
+                _status = MTLCommandBufferStatusCommitted;
+                _committedFlag = YES;
+                _committedAtomic.store(true, std::memory_order_seq_cst);
+                shouldRun = YES;
+            }
         }
     }
     if (shouldRun) {
@@ -28681,6 +28706,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 BOOL canAsync = NO;
                 NMV2_LOCK(self) {
                     canAsync = (!_hasDirectCaptureWrite &&
+                                !_inRenderPass &&
+                                !_renderEncoderBusy &&
                                 _presentedDrawables.count == 0 &&
                                 !_hasEventWaits &&
                                 _curBatchShadowSyncs.count == 0 &&
@@ -30501,10 +30528,19 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         }
     }
 
+    BOOL alreadyCommitted = NO;
     NMV2_LOCK(self) {
-        _renderEncoderBusy = YES;
-        _renderPassOwnerThread = pthread_self();
-        _hasRenderPassOwnerThread = YES;
+        if (_status >= MTLCommandBufferStatusCommitted || _committedFlag ||
+            _committedAtomic.load(std::memory_order_acquire)) {
+            alreadyCommitted = YES;
+        } else {
+            _renderEncoderBusy = YES;
+            _renderPassOwnerThread = pthread_self();
+            _hasRenderPassOwnerThread = YES;
+        }
+    }
+    if (alreadyCommitted) {
+        return nil;
     }
     const int32_t rc = (hasVisDesc || hasSepStencil)
         ? nm_v2_batch_begin_render_pass_mrt_full(
@@ -30529,6 +30565,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
             _activeRenderEncoderPtr = 0u;
             _hasRenderPassOwnerThread = NO;
             if (_deferredCommitPending && !_committedFlag &&
+                !_committedAtomic.load(std::memory_order_acquire) &&
                 _status < MTLCommandBufferStatusCommitted) {
                 _deferredCommitPending = NO;
                 triggerDeferred = YES;
@@ -38985,6 +39022,7 @@ regularIndexed:
                 cb->_activeRenderEncoderPtr = 0u;
                 cb->_hasRenderPassOwnerThread = NO;
                 if (cb->_deferredCommitPending && !cb->_committedFlag &&
+                    !cb->_committedAtomic.load(std::memory_order_acquire) &&
                     cb->_status < MTLCommandBufferStatusCommitted) {
                     cb->_deferredCommitPending = NO;
                     triggerDeferredCommit = YES;
