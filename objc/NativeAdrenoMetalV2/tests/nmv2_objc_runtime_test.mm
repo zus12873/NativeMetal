@@ -6118,6 +6118,20 @@ static void test_tier2_bindless_always_bound_and_safe_fallback(void) {
     printf("PASS: Tier-2 SP_{GFX,CS}_BINDLESS_BASE[2]/[3] eagerly bound before gpuResourceID, slot 0 initialized to null descriptor, and failed gpuResourceID returns 0\n");
 }
 
+@interface NMV2TestMockMpsImageCache : NSObject {
+@public
+    std::atomic<bool> *_aliveFlag;
+    id<MTLDevice> _device;
+}
+@end
+@implementation NMV2TestMockMpsImageCache
+- (void)dealloc {
+    if (_aliveFlag) {
+        _aliveFlag->store(false, std::memory_order_release);
+    }
+}
+@end
+
 static void test_weather_open_render_pass_commit_and_wait_mps_cache_safety(id<MTLDevice> dev) {
     id<MTLCommandQueue> q = [dev newCommandQueue];
     assert(q != nil);
