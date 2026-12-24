@@ -9436,13 +9436,18 @@ nmv2_ios_root_unlocked:
 - (void)_registerQuarantineObjects:(NSArray *)objects fence:(uint64_t)fenceValue permanent:(BOOL)permanent {
     if (!objects || objects.count == 0) return;
     NMV2QuarantineRecord *rec = [[NMV2QuarantineRecord alloc] init];
-    if (!rec) return;
-    rec->_fenceValue = fenceValue;
-    rec->_objects = objects;
-    rec->_permanent = (permanent || fenceValue == 0ULL);
+    if (rec) {
+        rec->_fenceValue = fenceValue;
+        rec->_objects = objects;
+        rec->_permanent = (permanent || fenceValue == 0ULL);
+    }
+    // R13-14: Even if NMV2QuarantineRecord alloc fails, still retain objects directly in _timedOutRetained!
     NMV2_LOCK(self) {
         if (!_timedOutRetained) _timedOutRetained = [[NSMutableArray alloc] init];
-        [_timedOutRetained addObject:rec];
+        if (_timedOutRetained) {
+            if (rec) [_timedOutRetained addObject:rec];
+            else [_timedOutRetained addObjectsFromArray:objects];
+        }
     }
 }
 
@@ -9452,18 +9457,22 @@ nmv2_ios_root_unlocked:
     NMV2_LOCK(self) {
         if (_timedOutRetained.count > 0) {
             NSMutableArray *kept = [[NSMutableArray alloc] initWithCapacity:_timedOutRetained.count];
-            for (id item in _timedOutRetained) {
-                if ([item isKindOfClass:[NMV2QuarantineRecord class]]) {
-                    NMV2QuarantineRecord *rec = (NMV2QuarantineRecord *)item;
-                    if (!rec->_permanent && rec->_fenceValue != 0ULL && rec->_fenceValue <= retiredFence) {
-                        if (!reaped) reaped = [[NSMutableArray alloc] init];
-                        [reaped addObject:rec];
-                        continue;
+            if (kept) {
+                for (id item in _timedOutRetained) {
+                    if ([item isKindOfClass:[NMV2QuarantineRecord class]]) {
+                        NMV2QuarantineRecord *rec = (NMV2QuarantineRecord *)item;
+                        if (!rec->_permanent && rec->_fenceValue != 0ULL && rec->_fenceValue <= retiredFence) {
+                            if (!reaped) reaped = [[NSMutableArray alloc] init];
+                            if (reaped) {
+                                [reaped addObject:rec];
+                                continue;
+                            }
+                        }
                     }
+                    [kept addObject:item];
                 }
-                [kept addObject:item];
+                _timedOutRetained = kept;
             }
-            _timedOutRetained = kept;
         }
     }
     reaped = nil;
@@ -9487,7 +9496,12 @@ nmv2_ios_root_unlocked:
             NmV2Device *d = box ? box->_dev : nullptr;
             int32_t reapRc = NM_V2_ERR_FAULT;
             if (d) {
-                reapRc = nm_v2_wait_fence(d, fenceValue, nm_v2_fence_wait_timeout_ns());
+                // R13-04: Bounded follow-up retries on bare timeout so a transient slow fence does not
+                // permanently strand quarantine records after a single timeout.
+                for (int attempt = 0; attempt < 4; ++attempt) {
+                    reapRc = nm_v2_wait_fence(d, fenceValue, nm_v2_fence_wait_timeout_ns());
+                    if (reapRc != NM_V2_ERR_TIMEOUT) break;
+                }
             }
             if (strongSelf) {
                 if (leaseId != 0ULL) {
@@ -10961,6 +10975,7 @@ static void nm_v2_register_spi_protocols(void);
     // while holding _argbufTargetLock; live targets are snapshotted into CB _preretainedIndirectObjects!
     os_unfair_lock _argbufTargetLock;
     std::atomic<bool> _hasArgbufBoundTargets;
+    std::atomic<uint64_t> _argbufTargetVersion; // R13-07/R13-16: monotonic version for ordered snapshots & cache reuse
     NSMapTable<NSNumber *, NMV2Buffer *> *_argbufBoundTargets;
     std::atomic<uint64_t> _purgeGen;
     BOOL _backingPurged;
@@ -12991,6 +13006,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     std::unordered_set<uintptr_t> _preretainedSet;
     NSMutableArray *_preretainedIndirectObjects;
     NSMutableDictionary<NSValue *, NSMutableDictionary<NSNumber *, id> *> *_argbufSlotRetains; // R12-05: replaceable per-slot snapshots
+    std::unordered_map<uintptr_t, uint64_t> _argbufSlotVersions; // R13-07/R13-16: snapshot version monotonicity
     NSMutableArray<NMV2Buffer *> *_deferredArgbufCandidates;
     std::unordered_set<uintptr_t> _deferredArgbufCandidateSet; // R12-13: O(1) dedup
     std::unordered_set<uintptr_t> _leasedMultiPlaneSet;        // R12-08: track incremental video lease per target
@@ -13021,6 +13037,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     NSCondition *_waitCond;
     dispatch_queue_t _resolvedCallbackQueue;
     const void *_resolvedCallbackQueuePtr;
+    BOOL _callbackQueueResolved; // R13-05: 3-state (unresolved vs resolved serial vs resolved concurrent/null)
     BOOL _submitDone;
     std::atomic<bool> _submitDoneAtomic;
     std::atomic<bool> _committedAtomic;
@@ -22798,6 +22815,7 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
                 [_argBuffer->_argbufBoundTargets setObject:nb forKey:slotKey];
                 _argBuffer->_hasArgbufBoundTargets.store(true, std::memory_order_release);
             }
+            _argBuffer->_argbufTargetVersion.fetch_add(1ULL, std::memory_order_release);
             os_unfair_lock_unlock(&_argBuffer->_argbufTargetLock);
         }
     }
@@ -24455,15 +24473,31 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     if (dispatch_get_specific(&kNMV2SubmitQueueKey) == (__bridge void *)self) return YES;
     return (_rtSubmitExecutor && _rtSubmitExecutor->isCurrentThread()) ? YES : NO;
 }
+- (void)_finishExecutedSubmitLocked:(NMV2CommandBuffer *)item restoreExec:(NMV2CommandBuffer *)prevExec {
+    _currentExecutingCB = prevExec;
+    if (item) {
+        [_inFlightCommitted removeObject:item];
+        if (_pendingSubmitCount > 0u) _pendingSubmitCount -= 1u;
+        if (item->_waitFlagAtCommit && _pendingEventWaitSubmitCount > 0u) {
+            _pendingEventWaitSubmitCount -= 1u;
+        }
+        if (item->_submitSeq > _finishedSubmitSeq) {
+            _finishedSubmitSeq = item->_submitSeq;
+        }
+    }
+    if (_queueCondWaiters > 0u) [_queueCond broadcast];
+}
 - (BOOL)_driveReadyInlineReentrantUpTo:(NMV2CommandBuffer *)targetCb {
     if (!targetCb || tNMV2ActiveSubmitQueue != (__bridge const void *)self) return NO;
     BOOL progressed = NO;
     for (;;) {
         NMV2CommandBuffer *item = nil;
+        NMV2CommandBuffer *prevExec = nil;
         [_queueCond lock];
-        if (!targetCb->_submitDone && _readyToSubmit.count > 0) {
+        if (!targetCb->_submitDone && [_readyToSubmit containsObject:targetCb] && _readyToSubmit.count > 0) {
             item = _readyToSubmit[0];
             [_readyToSubmit removeObjectAtIndex:0];
+            prevExec = _currentExecutingCB;
             _currentExecutingCB = item;
         }
         [_queueCond unlock];
@@ -24471,7 +24505,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
         progressed = YES;
         [item _executeCommitOnSubmitQueue];
         [_queueCond lock];
-        if (_currentExecutingCB == item) _currentExecutingCB = nil;
+        [self _finishExecutedSubmitLocked:item restoreExec:prevExec];
         [_queueCond unlock];
         if (item == targetCb) break;
     }
@@ -24480,14 +24514,28 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
 - (BOOL)_hasOpenParallelOwnerOnCurrentThreadAtOrBeforeCB:(NMV2CommandBuffer *)targetCb {
     if (!targetCb) return NO;
     const pthread_t curTid = pthread_self();
+    // R13-13: Check ALL open encoder types (render pass, parallel, non-render) on target and true FIFO predecessors!
     auto cbHasCurOwner = [&](NMV2CommandBuffer *cand) -> BOOL {
         if (!cand) return NO;
         BOOL owned = NO;
         NMV2_LOCK(cand) {
-            for (const auto &rec : cand->_openParallelOwners) {
-                if (pthread_equal(rec.second, curTid)) {
-                    owned = YES;
-                    break;
+            if (cand->_hasRenderPassOwnerThread && pthread_equal(cand->_renderPassOwnerThread, curTid)) {
+                owned = YES;
+            }
+            if (!owned && cand->_openParallelEncCount > 0u) {
+                for (const auto &rec : cand->_openParallelOwners) {
+                    if (pthread_equal(rec.second, curTid)) {
+                        owned = YES;
+                        break;
+                    }
+                }
+            }
+            if (!owned && cand->_openNonRenderEncBoxes) {
+                for (NMV2OpenNonRenderEncBox *box in cand->_openNonRenderEncBoxes) {
+                    if (pthread_equal(box->_ownerThread, curTid)) {
+                        owned = YES;
+                        break;
+                    }
                 }
             }
         }
@@ -24496,11 +24544,11 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     if (cbHasCurOwner(targetCb)) return YES;
     NSArray<NMV2CommandBuffer *> *preds = nil;
     [_queueCond lock];
-    if (_enqueuedOrder.count > 0) {
-        NSMutableArray<NMV2CommandBuffer *> *list = [[NSMutableArray alloc] initWithCapacity:_enqueuedOrder.count];
-        for (NMV2CommandBuffer *item in _enqueuedOrder) {
-            if (item == targetCb) break;
-            [list addObject:item];
+    const NSUInteger targetIdx = [_enqueuedOrder indexOfObjectIdenticalTo:targetCb];
+    if (targetIdx != NSNotFound && targetIdx > 0) {
+        NSMutableArray<NMV2CommandBuffer *> *list = [[NSMutableArray alloc] initWithCapacity:targetIdx];
+        for (NSUInteger i = 0; i < targetIdx; ++i) {
+            [list addObject:_enqueuedOrder[i]];
         }
         preds = list;
     }
@@ -25697,6 +25745,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
         : nullptr;
     [_waitCond lock];
     _resolvedCallbackQueuePtr = qPtr;
+    _callbackQueueResolved = YES;
     _submitDone = YES;
     _submitDoneAtomic.store(true, std::memory_order_release);
     if (_waitCondWaiters > 0u) [_waitCond broadcast];
@@ -25718,6 +25767,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
         : nullptr;
     [_waitCond lock];
     _resolvedCallbackQueuePtr = qPtr;
+    _callbackQueueResolved = YES;
     _submitDone = YES;
     _scheduledHandlersDone = YES;
     _submitDoneAtomic.store(true, std::memory_order_release);
@@ -27009,6 +27059,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         if (![self _sealCurrentBatchSegment]) return NO;
     }
     NMV2CmdSegment *seg = [[NMV2CmdSegment alloc] init];
+    if (!seg) {
+        NMV2_LOCK(self) { if (!_error) _error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate CPU blit segment"); }
+        return NO;
+    }
     seg->_kind = kNMV2SegCpuBlit;
     seg->_cpuAction = [block copy];
     seg->_cpuWriteRootToken = dstRootToken;
@@ -27125,6 +27179,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             if (![self _sealCurrentBatchSegment]) return;
         }
         NMV2CmdSegment *wseg = [[NMV2CmdSegment alloc] init];
+        if (!wseg) {
+            NMV2_LOCK(self) { if (!_error) _error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate wait-event segment"); }
+            return;
+        }
         wseg->_kind = kNMV2SegWaitEvent;
         wseg->_waitEvent = ev;
         wseg->_waitValue = value;
@@ -27482,6 +27540,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             _deferredArgbufCandidates = nil;
         }
         _deferredArgbufCandidateSet.clear();
+        _argbufSlotVersions.clear();
         _leasedMultiPlaneSet.clear();
         if (_argbufSlotRetains.count > 0) {
             if (!preRetained) preRetained = [[NSMutableArray alloc] init];
@@ -27560,10 +27619,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                                 fenceRetired:NO
                                        fence:_fenceValue];
     }
-    // `objc_precise_lifetime` guarantees ARC releases `toQuarantine` strictly AFTER `@synchronized(self)`.
-    // Keep `droppedRetained` alive until after `_markCompletionStatePublished` (R3-02) so user
-    // bytesNoCopy deallocators that synchronously call `[cb waitUntilCompleted]` cannot deadlock.
-    toQuarantine = nil;
+    // R13-04: Keep `toQuarantine` alive until STRICTLY AFTER `_markCompletionStatePublished` so even if
+    // the async fence retry reaps the quarantine record immediately, releasing the last local reference
+    // can NEVER run a user noCopy deallocator before `_completionStatePublished == YES`!
     if (wrc != NM_V2_OK && recycleSt) {
         const BOOL confirmedDeviceFault = (wrc == NM_V2_ERR_FAULT);
         const BOOL isUnretiredOrFaulted = (confirmedDeviceFault || !fenceRetired);
@@ -27609,6 +27667,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     // completedHandlers (for normal retirement this happens strictly after `nm_v2_wait_fence == NM_V2_OK`;
     // on 5s timeout/error, resources are quarantined above and callers observe `MTLCommandBufferStatusError`).
     [self _markCompletionStatePublished];
+    toQuarantine = nil;
     BOOL deferUntilSchedFinishes = NO;
     dispatch_queue_t cbQ = nil;
     NMV2_LOCK(self) {
@@ -27875,16 +27934,26 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                             if (segWaitRc != NM_V2_OK) {
                                 segRetired = NO;
                                 allSubmittedFencesRetired = NO;
+                                // R13-03: Record unretired sync segment fence so quarantine uses this fence
+                                // (never an earlier async fence F1 or 0)!
+                                if (segFence > lastAsyncSegFence) {
+                                    lastAsyncSegFence = segFence;
+                                }
                             }
                         } else if (segFence > lastAsyncSegFence) {
                             lastAsyncSegFence = segFence;
                         }
                     }
                     if (segLeaseId != 0ULL) {
-                        [st _retireOrDeferDirectLease:segLeaseId
-                                             waitCode:segWaitRc
-                                         fenceRetired:segRetired
-                                                fence:segFence];
+                        if (!segRetired && segWaitRc == NM_V2_ERR_TIMEOUT && segFence != 0ULL) {
+                            // R13-03: Defer async lease retry until AFTER quarantine registration in completion!
+                            if (tailDirectLeaseId == 0ULL) tailDirectLeaseId = segLeaseId;
+                        } else {
+                            [st _retireOrDeferDirectLease:segLeaseId
+                                                 waitCode:segWaitRc
+                                             fenceRetired:segRetired
+                                                    fence:segFence];
+                        }
                     }
                     NSError *wbErr = nil;
                     BOOL wbOk = YES;
@@ -28321,6 +28390,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             }
             if (f->_fpTracked) {
                 if (const NMV2FramePacingAPI *fpApi = nm_v2_fp_api()) {
+                    NMV2ThreadPtrScope fpSchedScope(&tNMV2ActiveScheduledCB, (__bridge const void *)f);
                     const double fpKEnd = (leaderKEnd >= leaderKStart) ? leaderKEnd : leaderKStart;
                     fpApi->cbScheduled(fpApi->svc, fpApi->selScheduled, (__bridge void *)f, leaderKStart, fpKEnd);
                 }
@@ -28334,6 +28404,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 fpKStart = _kernelStartTime;
                 fpKEnd = (_kernelEndTime >= fpKStart) ? _kernelEndTime : fpKStart;
             }
+            NMV2ThreadPtrScope fpSchedScope(&tNMV2ActiveScheduledCB, (__bridge const void *)self);
             fpApi->cbScheduled(fpApi->svc, fpApi->selScheduled, (__bridge void *)self, fpKStart, fpKEnd);
         }
     }
@@ -28732,6 +28803,25 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 // Fill the unaligned-UBO staging slices reserved while encoding with the source bytes as they are now,
 // so CPU writes made after the draw was encoded but before -commit reach the GPU (Metal shared-storage
 // semantics). Runs on the committing thread before the command buffer can be submitted.
+static inline BOOL nm_v2_obj_is_multiplane_iosurface(__unsafe_unretained id obj) noexcept {
+    if (!obj) return NO;
+    static Class const sTexCls = [NMV2Texture class];
+    static Class const sBufCls = [NMV2Buffer class];
+    IOSurfaceRef srf = nullptr;
+    const Class cls = object_getClass(obj);
+    if (cls == sTexCls) {
+        __unsafe_unretained NMV2Texture *t = (NMV2Texture *)obj;
+        for (unsigned d = 0; t && d < 8; ++d) {
+            srf = t->_iosurface;
+            if (!srf && t->_parentBuffer) srf = t->_parentBuffer->_iosurface;
+            if (srf) break;
+            t = t->_parentTexture;
+        }
+    } else if (cls == sBufCls) {
+        srf = ((NMV2Buffer *)obj)->_iosurface;
+    }
+    return (srf && IOSurfaceGetPlaneCount(srf) >= 2) ? YES : NO;
+}
 - (void)_ensureIncrementalVideoLeaseForMultiPlane:(id)obj {
     if (!obj || !nm_v2_video_lease_enabled()) return;
     const uintptr_t p = (uintptr_t)(__bridge const void *)obj;
@@ -28747,19 +28837,23 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
     os_unfair_lock_unlock(&_preretainLock);
     if (!needLease) return;
-    id extraLease = nm_v2_create_video_lease(@[obj]);
+    __attribute__((objc_precise_lifetime)) id extraLease = nm_v2_create_video_lease(@[obj]);
     if (extraLease) {
         os_unfair_lock_lock(&_preretainLock);
-        if (!_preretainClosed) {
+        // R13-11: Re-check _leasedMultiPlaneSet under lock to avoid duplicate concurrent leases!
+        if (!_preretainClosed && _leasedMultiPlaneSet.find(p) == _leasedMultiPlaneSet.end()) {
             if (!_extraVideoLeases) {
                 _extraVideoLeases = [[NSMutableArray alloc] init];
             }
             if (_extraVideoLeases) {
                 [_extraVideoLeases addObject:extraLease];
                 _leasedMultiPlaneSet.insert(p);
+                extraLease = nil;
             }
         }
         os_unfair_lock_unlock(&_preretainLock);
+        // Any duplicate lease releases strictly outside _preretainLock.
+        extraLease = nil;
     }
 }
 - (void)_preretainIndirectObject:(id)obj {
@@ -28802,9 +28896,24 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     static Class const sBufClsArg2 = [NMV2Buffer class];
     if (object_getClass(bufObj) != sBufClsArg2) return;
     NMV2Buffer *ab = (NMV2Buffer *)bufObj;
+    const uintptr_t abPtr = (uintptr_t)(__bridge const void *)ab;
+    // R13-07 & R13-16: Fast version check skips redundant scans and prevents out-of-order snapshot overwrite!
+    const uint64_t curVer = ab->_argbufTargetVersion.load(std::memory_order_acquire);
+    {
+        BOOL alreadyCurrent = NO;
+        os_unfair_lock_lock(&_preretainLock);
+        auto vit = _argbufSlotVersions.find(abPtr);
+        if (vit != _argbufSlotVersions.end() && vit->second >= curVer) {
+            alreadyCurrent = YES;
+        }
+        os_unfair_lock_unlock(&_preretainLock);
+        if (alreadyCurrent) return;
+    }
     NSMutableDictionary<NSNumber *, id> *newSlots = nil;
+    uint64_t snapVer = 0ULL;
     if (ab->_hasArgbufBoundTargets.load(std::memory_order_acquire)) {
         os_unfair_lock_lock(&ab->_argbufTargetLock);
+        snapVer = ab->_argbufTargetVersion.load(std::memory_order_acquire);
         if (ab->_argbufBoundTargets.count > 0) {
             newSlots = [[NSMutableDictionary alloc] initWithCapacity:ab->_argbufBoundTargets.count];
             for (NSNumber *k in ab->_argbufBoundTargets) {
@@ -28813,40 +28922,49 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             }
         }
         os_unfair_lock_unlock(&ab->_argbufTargetLock);
+    } else {
+        snapVer = curVer;
     }
     NSValue *abKey = [NSValue valueWithPointer:(__bridge const void *)ab];
     NSMutableArray *retiredTargets = nil;
     NSMutableArray *multiPlaneNew = nil;
+    BOOL publishedNew = NO;
+    // R13-08: Pre-register async op release BEFORE publishing replacement so concurrent completion
+    // can never observe zero pending async releases while retiredTargets is being detached!
+    [self _beginAsyncOpRelease];
     os_unfair_lock_lock(&_preretainLock);
     if (!_preretainClosed) {
-        NSMutableDictionary<NSNumber *, id> *oldSlots = _argbufSlotRetains ? _argbufSlotRetains[abKey] : nil;
-        if (oldSlots.count > 0) {
-            for (NSNumber *k in oldSlots) {
-                id oldT = oldSlots[k];
-                id newT = newSlots ? newSlots[k] : nil;
-                if (oldT && oldT != newT) {
-                    if (!retiredTargets) retiredTargets = [[NSMutableArray alloc] init];
-                    [retiredTargets addObject:oldT];
+        auto vit = _argbufSlotVersions.find(abPtr);
+        if (vit == _argbufSlotVersions.end() || snapVer > vit->second) {
+            _argbufSlotVersions[abPtr] = snapVer;
+            publishedNew = YES;
+            NSMutableDictionary<NSNumber *, id> *oldSlots = _argbufSlotRetains ? _argbufSlotRetains[abKey] : nil;
+            if (oldSlots.count > 0) {
+                for (NSNumber *k in oldSlots) {
+                    id oldT = oldSlots[k];
+                    id newT = newSlots ? newSlots[k] : nil;
+                    if (oldT && oldT != newT) {
+                        if (!retiredTargets) retiredTargets = [[NSMutableArray alloc] init];
+                        [retiredTargets addObject:oldT];
+                    }
                 }
             }
-        }
-        if (newSlots.count > 0) {
-            if (!_argbufSlotRetains) _argbufSlotRetains = [[NSMutableDictionary alloc] init];
-            _argbufSlotRetains[abKey] = newSlots;
-        } else if (_argbufSlotRetains && oldSlots) {
-            [_argbufSlotRetains removeObjectForKey:abKey];
+            if (newSlots.count > 0) {
+                if (!_argbufSlotRetains) _argbufSlotRetains = [[NSMutableDictionary alloc] init];
+                _argbufSlotRetains[abKey] = newSlots;
+            } else if (_argbufSlotRetains && oldSlots) {
+                [_argbufSlotRetains removeObjectForKey:abKey];
+            }
         }
     }
     os_unfair_lock_unlock(&_preretainLock);
-    if (newSlots.count > 0) {
+    if (publishedNew && newSlots.count > 0) {
+        // R13-11: Check BOTH NMV2Buffer and NMV2Texture via nm_v2_obj_is_multiplane_iosurface!
         for (id t in newSlots.allValues) {
-            if ([t isKindOfClass:[NMV2Texture class]]) {
-                IOSurfaceRef srf = ((NMV2Texture *)t)->_iosurface;
-                if (srf && IOSurfaceGetPlaneCount(srf) >= 2) {
-                    _hasMultiPlaneSurfaceAtomic.store(true, std::memory_order_release);
-                    if (!multiPlaneNew) multiPlaneNew = [[NSMutableArray alloc] init];
-                    [multiPlaneNew addObject:t];
-                }
+            if (nm_v2_obj_is_multiplane_iosurface(t)) {
+                _hasMultiPlaneSurfaceAtomic.store(true, std::memory_order_release);
+                if (!multiPlaneNew) multiPlaneNew = [[NSMutableArray alloc] init];
+                [multiPlaneNew addObject:t];
             }
         }
         for (id mp in multiPlaneNew) {
@@ -28854,15 +28972,19 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
     if (retiredTargets.count > 0) {
-        [self _beginAsyncOpRelease];
         NMV2CommandBuffer *cbRef = self;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             const BOOL prevRel = tNMV2InRetainedReleaseWorker;
             tNMV2InRetainedReleaseWorker = YES;
-            (void)retiredTargets;
+            // R13-08: Explicitly drain retiredTargets inside @autoreleasepool BEFORE restoring TLS and calling _endAsyncOpRelease!
+            @autoreleasepool {
+                [retiredTargets removeAllObjects];
+            }
             tNMV2InRetainedReleaseWorker = prevRel;
             [cbRef _endAsyncOpRelease];
         });
+    } else {
+        [self _endAsyncOpRelease];
     }
 }
 - (void)_registerDeferredArgbufCandidate:(id)bufObj {
@@ -28873,12 +28995,14 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     const uintptr_t p = (uintptr_t)(__bridge const void *)ab;
     BOOL inserted = NO;
     os_unfair_lock_lock(&_preretainLock);
-    if (!_preretainClosed && _deferredArgbufCandidateSet.insert(p).second) {
+    // R13-14: Allocate _deferredArgbufCandidates BEFORE inserting into _deferredArgbufCandidateSet!
+    if (!_preretainClosed && _deferredArgbufCandidateSet.find(p) == _deferredArgbufCandidateSet.end()) {
         if (!_deferredArgbufCandidates) {
             _deferredArgbufCandidates = [[NSMutableArray alloc] init];
         }
         if (_deferredArgbufCandidates) {
             [_deferredArgbufCandidates addObject:ab];
+            _deferredArgbufCandidateSet.insert(p);
             inserted = YES;
         }
     }
@@ -28892,6 +29016,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     if (!tpSt) return;
     std::vector<uint64_t> candidateVas;
     std::unordered_set<uint64_t> seenCandidateVas;
+    std::unordered_set<uintptr_t> seenPatchArgBufs;
     NSMutableArray<NMV2Buffer *> *patchArgBufs = nil;
     // R11-01: Re-snapshot any argbufs bound on deferred parallel sub-encoders (covers targets
     // written/replaced via MTLArgumentEncoder AFTER sub-encoder bind and BEFORE commit!).
@@ -28933,9 +29058,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     auto collectFromPatch = [&](NMV2Buffer *argBuf, NMV2TransientBO *argTBuf, uint64_t bufOff, uint64_t srcSliceLen, uint32_t fieldOff,
                                 uint8_t hasDyn, NMV2Buffer *dynBuf, NMV2TransientBO *dynTBuf, uint64_t dynBufOff, uint64_t dynSliceLen, uint32_t dynFieldOff) {
         if (argBuf && argBuf->_hasArgbufBoundTargets.load(std::memory_order_acquire)) {
-            if (!patchArgBufs) patchArgBufs = [[NSMutableArray alloc] init];
-            if ([patchArgBufs indexOfObjectIdenticalTo:argBuf] == NSNotFound) {
-                [patchArgBufs addObject:argBuf];
+            if (seenPatchArgBufs.insert((uintptr_t)(__bridge const void *)argBuf).second) {
+                if (!patchArgBufs) patchArgBufs = [[NSMutableArray alloc] init];
+                if (patchArgBufs) [patchArgBufs addObject:argBuf];
             }
         }
         if (skipRawByteScan) return;
@@ -29184,7 +29309,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 const uint64_t pStart = preferredBuf->_res.gpu_va;
                 const uint64_t pLen = std::min<uint64_t>((uint64_t)preferredBuf->_length, preferredBuf->_res.size_bytes);
                 const uint64_t pEnd = pStart + pLen;
-                if (baseVa >= pStart && baseVa < pEnd && (uint64_t)dynOff < (pEnd - baseVa)) {
+                if (baseVa >= pStart && baseVa < pEnd) {
+                    // R13-09: Exact bound view matched baseVa; if dynOff exceeds this view, return NOT FOUND
+                    // immediately instead of falling through to a longer sibling view at the same VA!
+                    if ((uint64_t)dynOff >= (pEnd - baseVa)) {
+                        return it->second;
+                    }
                     it->second.found = YES;
                     it->second.hasCpu = (preferredBuf->_res.cpu_ptr != nullptr);
                     it->second.remain = pEnd - effVa;
@@ -29238,9 +29368,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             }
             return it->second;
         };
-        auto lookupLiveBuffer = [&](uint64_t va) -> const NMV2LiveBufLookup & {
-            return lookupLiveBufferPref(va, 0u, nil);
-        };
+
         // Cache staged 16B-aligned copies for 4B/8B-aligned Metal constant sub-allocations
         // (`va -> {stageVa, actualCopyBytes, satisfiedReqBytes, stageBo}`) so repeated draws sharing
         // a VA copy only ONCE per CB while still leasing `stageBo` on each owning batch segment.
@@ -29250,17 +29378,36 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             uint64_t reqBytes;
             __unsafe_unretained NMV2TransientBO *stageBo;
         };
-        std::unordered_map<uint64_t, NMV2StagedUnaligned> unalignedStageCache;
+        struct NMV2StageCacheKey {
+            uint64_t tokenId;
+            uint32_t tokenGen;
+            uint64_t srcOff;
+            uint64_t remain;
+            bool operator==(const NMV2StageCacheKey &o) const noexcept {
+                return tokenId == o.tokenId && tokenGen == o.tokenGen && srcOff == o.srcOff && remain == o.remain;
+            }
+        };
+        struct NMV2StageCacheKeyHash {
+            size_t operator()(const NMV2StageCacheKey &k) const noexcept {
+                return std::hash<uint64_t>{}(k.tokenId) ^ (std::hash<uint32_t>{}(k.tokenGen) * 0x9e3779b97f4a7c15ULL) ^
+                       (std::hash<uint64_t>{}(k.srcOff) * 0x9e3779b97f4a7c15ULL) ^
+                       (std::hash<uint64_t>{}(k.remain) * 0x517cc1b727220a95ULL);
+            }
+        };
+        std::unordered_map<NMV2StageCacheKey, NMV2StagedUnaligned, NMV2StageCacheKeyHash> unalignedStageCache;
         NMV2TransientBO *lastCpuWrittenStage = nil;
         auto stageUnalignedUbo = [&](NmV2CommandBatch *targetBatch, uint64_t va, uint32_t maxBytes,
                                      const NMV2LiveBufLookup &live,
                                      uint64_t &outStageVa, uint64_t &outSize,
                                      NmV2ResourceInfo *outStageRes = nullptr,
                                      uint64_t *outStageOff = nullptr) -> BOOL {
+            (void)va;
             if (!live.found || !live.hasCpu || live.remain == 0ULL) return NO;
             const uint64_t reqBytes = (maxBytes > 0u) ? (uint64_t)maxBytes : 65536ULL;
-            if (auto cit = unalignedStageCache.find(va); cit != unalignedStageCache.end() &&
-                cit->second.reqBytes >= reqBytes) {
+            const uint64_t needBytes = std::min<uint64_t>(reqBytes, live.remain);
+            const NMV2StageCacheKey skey{live.res.token_id, live.res.token_generation, live.srcOff, live.remain};
+            if (auto cit = unalignedStageCache.find(skey); cit != unalignedStageCache.end() &&
+                cit->second.reqBytes >= reqBytes && cit->second.actualBytes >= needBytes) {
                 if (cit->second.stageBo) {
                     leaseTargetInBatch(targetBatch, cit->second.stageBo->_res);
                     if (outStageRes) *outStageRes = cit->second.stageBo->_res;
@@ -29325,7 +29472,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             outSize = copyBytes;
             if (outStageRes) *outStageRes = staged->_res;
             if (outStageOff) *outStageOff = stageOff;
-            unalignedStageCache[va] = NMV2StagedUnaligned{outStageVa, copyBytes, reqBytes, staged};
+            unalignedStageCache[skey] = NMV2StagedUnaligned{outStageVa, copyBytes, reqBytes, staged};
             return YES;
         };
         constexpr uint64_t kMaxSsboBytes = 0x0FFFFFC0ULL; // 256 MiB - 64B (fits A7xx 27-bit FMT6_16_UINT)
@@ -29418,7 +29565,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
                 continue;
             }
-            const NMV2LiveBufLookup &live = lookupLiveBuffer(va);
+            NMV2Buffer *prefTpTarget = findRecordedArgbufTarget(p.buf, p.bufOff + (uint64_t)p.fieldOff);
+            const uint64_t tpBaseVa = (va >= (uint64_t)tpDynOff) ? (va - (uint64_t)tpDynOff) : va;
+            const NMV2LiveBufLookup &live = lookupLiveBufferPref(tpBaseVa, tpDynOff, prefTpTarget);
             if (!live.found || live.remain == 0ULL) {
                 static std::atomic<uint32_t> sUnmappedArgbufWarns{0u};
                 if (sUnmappedArgbufWarns.fetch_add(1u, std::memory_order_relaxed) < 16u) {
@@ -30294,8 +30443,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
 caw_wait_submitted:
-    if (hasDeadline && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadlineNs &&
-        !_submitDoneAtomic.load(std::memory_order_acquire)) {
+    if (hasDeadline && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadlineNs) {
         return NO;
     }
     if (!_submitDoneAtomic.load(std::memory_order_acquire)) {
@@ -30423,8 +30571,7 @@ caw_wait_submitted:
         if (hasDeadline && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadlineNs) return;
 
         [q->_queueCond lock];
-        if ((!hasDeadline || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadlineNs) &&
-            [q->_readyToSubmit containsObject:self]) {
+        if (!hasDeadline && [q->_readyToSubmit containsObject:self]) {
             [q->_queueCond unlock];
             [q _takeOverReadyOnSubmitQueueUpTo:self];
             continue;
@@ -30549,10 +30696,19 @@ static bool nm_v2_wait_graph_register_or_break(const void *waiterCb, const void 
     const bool formsCycle = nm_v2_wait_graph_find_path_locked(targetCb, targetQ, waiterCb, waiterQ, cycleEdges);
     const uint64_t eid = gNmV2NextWaitEdgeId++;
     if (formsCycle) {
+        // R13-05: If ANY edge on the cycle path has an unresolved/predicted target queue, mark ALL
+        // newly broken edges on the path as predictiveBreak so switching that queue revokes the break!
+        bool anyPredictiveOnPath = !targetResolved;
+        for (size_t ei : cycleEdges) {
+            if (ei < gNmV2WaitEdges.size() && !gNmV2WaitEdges[ei].targetResolved) {
+                anyPredictiveOnPath = true;
+                break;
+            }
+        }
         for (size_t ei : cycleEdges) {
             if (ei < gNmV2WaitEdges.size() && !gNmV2WaitEdges[ei].cycleBroken) {
                 gNmV2WaitEdges[ei].cycleBroken = true;
-                if (!targetResolved) gNmV2WaitEdges[ei].predictiveBreak = true;
+                if (anyPredictiveOnPath) gNmV2WaitEdges[ei].predictiveBreak = true;
                 if (gNmV2WaitEdges[ei].waiterCond && wakeConds) {
                     [wakeConds addObject:gNmV2WaitEdges[ei].waiterCond];
                 }
@@ -30560,7 +30716,7 @@ static bool nm_v2_wait_graph_register_or_break(const void *waiterCb, const void 
         }
         gNmV2WaitEdges.push_back(NMV2WaitEdge{
             eid, waiterCb, waiterQ, targetCb, targetCmdQueue, targetQ, phase, targetCond,
-            true, !targetResolved, targetResolved
+            true, anyPredictiveOnPath, targetResolved
         });
         if (outEdgeId) *outEdgeId = eid;
         os_unfair_lock_unlock(&gNmV2WaitGraphLock);
@@ -30670,8 +30826,10 @@ static void nm_v2_wait_graph_update_cmd_queue(const void *targetCmdQueue, const 
     os_unfair_lock_lock(&gNmV2WaitGraphLock);
     for (size_t i = 0; i < gNmV2WaitEdges.size(); ++i) {
         auto &e = gNmV2WaitEdges[i];
-        if (e.targetCmdQueue != targetCmdQueue || e.targetResolved) continue;
-        e.targetQ = newTargetQ;
+        if (e.targetCmdQueue == targetCmdQueue && !e.targetResolved) {
+            e.targetQ = newTargetQ;
+        }
+        if (!(e.targetCmdQueue == targetCmdQueue && !e.targetResolved) && !(e.cycleBroken && e.predictiveBreak)) continue;
         std::vector<size_t> cycleEdges;
         if (e.cycleBroken && e.predictiveBreak) {
             e.cycleBroken = false;
@@ -30737,10 +30895,12 @@ extern "C" int nm_v2_test_wait_graph_has_edge(const void *waiterCb, const void *
 #endif
 
 - (const void *)_effectiveCallbackQueuePtrLocked {
-    if (_resolvedCallbackQueuePtr) return _resolvedCallbackQueuePtr;
+    // R13-05: Respect 3-state resolution! If already resolved (including concurrent -> nullptr),
+    // never fall back to raw queue pointer; if unresolved, filter out concurrent/global queues!
+    if (_callbackQueueResolved) return _resolvedCallbackQueuePtr;
     if (_queue) {
         dispatch_queue_t q = [_queue completionQueue] ?: _queue->_callbackQueue;
-        if (q) return (__bridge const void *)q;
+        if (q && nm_v2_is_serial_dispatch_queue(q)) return (__bridge const void *)q;
     }
     return nullptr;
 }
@@ -30790,13 +30950,9 @@ extern "C" int nm_v2_test_wait_graph_has_edge(const void *waiterCb, const void *
                 [_waitCond lock];
                 if (drove || _submitDone) continue;
             }
+            // R13-02: Do NOT mutate _status = Error on a deferred/in-progress CB (would strand parallel encoders
+            // and block FIFO successors). Exit wait cleanly without corrupting CB lifecycle!
             [_waitCond unlock];
-            NMV2_LOCK(self) {
-                if (!_error) {
-                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"reentrant waitUntilScheduled on uncommitted command buffer from submit executor");
-                    _status = MTLCommandBufferStatusError;
-                }
-            }
             return;
         }
         if (edgeId == 0ULL && !cycleDetected && (activeCb || activeQ) && (!activeCb || activeCb != selfPtr) && !tNMV2InRetainedReleaseWorker) {
@@ -30892,7 +31048,11 @@ extern "C" int nm_v2_test_wait_graph_has_edge(const void *waiterCb, const void *
     } compEdgeGuard{&edgeId};
     [_waitCond lock];
     for (;;) {
-        const BOOL reentrant = [self _isOccupyingCallbackQueueLocked] || (tNMV2ActiveCompletionCB == selfPtr);
+        // R13-06: Once completed handlers are finished, self no longer depends on its callback queue;
+        // only direct self-completion/release-worker reentrancy bypasses the resource-release barrier!
+        const BOOL reentrant = _completedHandlersDone
+            ? (tNMV2ActiveCompletedCB == selfPtr || tNMV2ActiveCompletionCB == selfPtr)
+            : ([self _isOccupyingCallbackQueueLocked] || (tNMV2ActiveCompletionCB == selfPtr));
         const BOOL broken = (edgeId != 0ULL) ? nm_v2_wait_graph_is_broken(edgeId) : cycleDetected;
         if (tNMV2ActiveCompletionCB == selfPtr) {
             break;
@@ -30915,13 +31075,8 @@ extern "C" int nm_v2_test_wait_graph_has_edge(const void *waiterCb, const void *
                 [_waitCond lock];
                 if (drove || _submitDone) continue;
             }
+            // R13-02: Never corrupt a deferred/in-progress CB into Error state from a reentrant wait.
             [_waitCond unlock];
-            NMV2_LOCK(self) {
-                if (!_error) {
-                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"reentrant waitUntilCompleted on uncommitted command buffer from submit executor");
-                    _status = MTLCommandBufferStatusError;
-                }
-            }
             return;
         }
         if (!inReleaseWorker && edgeId == 0ULL && !cycleDetected && (activeCb || activeQ) && (!activeCb || activeCb != selfPtr)) {
@@ -41337,6 +41492,8 @@ regularIndexed:
     _cullMode = NM_CULL_NONE;
     _frontFacingCw = 1u;
     _fillMode = 0u;
+    _blendColor[0] = 0.0f; _blendColor[1] = 0.0f; _blendColor[2] = 0.0f; _blendColor[3] = 0.0f;
+    _blendColorDirty = YES;
     _stencilFrontRef = 0;
     _stencilBackRef = 0;
     _depthBias = 0.0f;
@@ -41651,15 +41808,21 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
         attributeStrides:(const NSUInteger [__nonnull])strides
                withRange:(NSRange)range {
     if (!buffers || !offsets || range.length == 0) return;
-    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:range.length];
     if (_ended) return;
-    if (!arr) return;
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:range.length];
+    NSData *offData = [NSData dataWithBytes:offsets length:range.length * sizeof(NSUInteger)];
+    if (!arr || !offData) {
+        if (_cmdBuf) {
+            NMV2_LOCK(_cmdBuf) {
+                if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to copy deferred vertex buffer bindings");
+            }
+        }
+        return;
+    }
     for (NSUInteger i = 0; i < range.length; ++i) {
         if (buffers[i]) [_cmdBuf _registerDeferredArgbufCandidate:buffers[i]];
         [arr addObject:(buffers[i] ? (id)buffers[i] : [NSNull null])];
     }
-    NSData *offData = [NSData dataWithBytes:offsets length:range.length * sizeof(NSUInteger)];
-    if (!offData) return;
     NSData *strData = strides ? [NSData dataWithBytes:strides length:range.length * sizeof(NSUInteger)] : nil;
     if (strides && !strData) return;
     [self _push:^(NMV2RenderCommandEncoder *e) {
@@ -41684,15 +41847,21 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
                  offsets:(const NSUInteger [__nonnull])offsets
                withRange:(NSRange)range {
     if (!buffers || !offsets || range.length == 0) return;
-    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:range.length];
     if (_ended) return;
-    if (!arr) return;
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:range.length];
+    NSData *offData = [NSData dataWithBytes:offsets length:range.length * sizeof(NSUInteger)];
+    if (!arr || !offData) {
+        if (_cmdBuf) {
+            NMV2_LOCK(_cmdBuf) {
+                if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to copy deferred vertex buffer bindings");
+            }
+        }
+        return;
+    }
     for (NSUInteger i = 0; i < range.length; ++i) {
         if (buffers[i]) [_cmdBuf _registerDeferredArgbufCandidate:buffers[i]];
         [arr addObject:(buffers[i] ? (id)buffers[i] : [NSNull null])];
     }
-    NSData *offData = [NSData dataWithBytes:offsets length:range.length * sizeof(NSUInteger)];
-    if (!offData) return;
     [self _push:^(NMV2RenderCommandEncoder *e) {
         const NSUInteger *offs = (const NSUInteger *)offData.bytes;
         for (NSUInteger i = 0; i < range.length; ++i) {
@@ -41776,15 +41945,21 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
                    offsets:(const NSUInteger [__nonnull])offsets
                  withRange:(NSRange)range {
     if (!buffers || !offsets || range.length == 0) return;
-    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:range.length];
     if (_ended) return;
-    if (!arr) return;
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:range.length];
+    NSData *offData = [NSData dataWithBytes:offsets length:range.length * sizeof(NSUInteger)];
+    if (!arr || !offData) {
+        if (_cmdBuf) {
+            NMV2_LOCK(_cmdBuf) {
+                if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to copy deferred vertex buffer bindings");
+            }
+        }
+        return;
+    }
     for (NSUInteger i = 0; i < range.length; ++i) {
         if (buffers[i]) [_cmdBuf _registerDeferredArgbufCandidate:buffers[i]];
         [arr addObject:(buffers[i] ? (id)buffers[i] : [NSNull null])];
     }
-    NSData *offData = [NSData dataWithBytes:offsets length:range.length * sizeof(NSUInteger)];
-    if (!offData) return;
     [self _push:^(NMV2RenderCommandEncoder *e) {
         const NSUInteger *offs = (const NSUInteger *)offData.bytes;
         for (NSUInteger i = 0; i < range.length; ++i) {
