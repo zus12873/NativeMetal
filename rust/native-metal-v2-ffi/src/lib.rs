@@ -7438,7 +7438,10 @@ pub extern "C" fn nm_v2_batch_patch_shader_ubos(
         let Ok(mut plan) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        let _ = plan.patch_shader_ubos(&parsed);
+        let patched = plan.patch_shader_ubos(&parsed);
+        if (patched as usize) != parsed.len() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
         NM_V2_OK
     })
 }

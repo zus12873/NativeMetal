@@ -7360,10 +7360,10 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                                                       deallocator:^(void *ptr, NSUInteger len) {
                                                           (void)len;
                                                           free(ptr);
-                                                          // Autoreleased helper whose dealloc runs during pool pop!
+                                                          // Autoreleased helper whose dealloc is guaranteed to run during pool pop even at -O2!
                                                           void *arPages = nullptr;
                                                           assert(posix_memalign(&arPages, 16384, 4096) == 0);
-                                                          __autoreleasing id<MTLBuffer> arBuf =
+                                                          id<MTLBuffer> arBuf =
                                                               [dev newBufferWithBytesNoCopy:arPages
                                                                                      length:4096
                                                                                     options:MTLResourceStorageModeShared
@@ -7372,7 +7372,9 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                                                                                     free(p2);
                                                                                     [cbA waitUntilCompleted];
                                                                                 }];
-                                                          (void)arBuf;
+                                                          NSArray *arHolder = [NSArray arrayWithObject:arBuf];
+                                                          (void)arHolder;
+                                                          arBuf = nil;
                                                           [cbB waitUntilCompleted];
                                                           dispatch_semaphore_signal(h6DoneA);
                                                       }];
@@ -7408,6 +7410,66 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             assert(dispatch_semaphore_wait(h6DoneA, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
             assert(dispatch_semaphore_wait(h6DoneB, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
             assert(cbA.status == MTLCommandBufferStatusCompleted && cbB.status == MTLCommandBufferStatusCompleted);
+        }
+        {
+            // Scenario H7 (R6-07): Cross-CB cycle between A's retired-resource release worker
+            // and B's completed handler on DIFFERENT callback queues MUST NOT deadlock!
+            id<MTLCommandQueue> q7A = [dev newCommandQueue];
+            id<MTLCommandQueue> q7B = [dev newCommandQueue];
+            dispatch_queue_t cbQ7A = dispatch_queue_create("nm.test.h7.cbA", DISPATCH_QUEUE_SERIAL);
+            dispatch_queue_t cbQ7B = dispatch_queue_create("nm.test.h7.cbB", DISPATCH_QUEUE_SERIAL);
+            ((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(q7A, sel_registerName("setCompletionQueue:"), cbQ7A);
+            ((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(q7B, sel_registerName("setCompletionQueue:"), cbQ7B);
+            id<MTLCommandBuffer> cb7A = [q7A commandBuffer];
+            id<MTLCommandBuffer> cb7B = [q7B commandBuffer];
+            dispatch_semaphore_t h7DeallocEntered = dispatch_semaphore_create(0);
+            dispatch_semaphore_t h7HandlerEntered = dispatch_semaphore_create(0);
+            dispatch_semaphore_t h7DeallocDone = dispatch_semaphore_create(0);
+            dispatch_semaphore_t h7HandlerDone = dispatch_semaphore_create(0);
+            [cb7B addCompletedHandler:^(id<MTLCommandBuffer> b) {
+                (void)b;
+                dispatch_semaphore_signal(h7HandlerEntered);
+                assert(dispatch_semaphore_wait(h7DeallocEntered, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+                // B's completed handler (on cbQ7B) waits on A while A's release worker is waiting on B!
+                [cb7A waitUntilCompleted];
+                dispatch_semaphore_signal(h7HandlerDone);
+            }];
+            @autoreleasepool {
+                void *p7 = nullptr;
+                assert(posix_memalign(&p7, 16384, 4096) == 0 && p7 != nullptr);
+                memset(p7, 0, 4096);
+                id<MTLBuffer> ib7 = [dev newBufferWithBytesNoCopy:p7
+                                                           length:4096
+                                                          options:MTLResourceStorageModeShared
+                                                      deallocator:^(void *ptr, NSUInteger len) {
+                                                          (void)len;
+                                                          free(ptr);
+                                                          dispatch_semaphore_signal(h7DeallocEntered);
+                                                          assert(dispatch_semaphore_wait(h7HandlerEntered, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+                                                          [cb7B waitUntilCompleted];
+                                                          dispatch_semaphore_signal(h7DeallocDone);
+                                                      }];
+                id<MTLRenderCommandEncoder> enc7A = [cb7A renderCommandEncoderWithDescriptor:makeRpd()];
+                [enc7A setRenderPipelineState:p];
+                [enc7A drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                                 indexBuffer:ib7 indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+                [enc7A endEncoding];
+                id<MTLRenderCommandEncoder> enc7B = [cb7B renderCommandEncoderWithDescriptor:makeRpd()];
+                [enc7B setRenderPipelineState:p];
+                [enc7B drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                                 indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+                [enc7B endEncoding];
+                ib7 = nil;
+            }
+            runBounded(5, ^{
+                [cb7A commit];
+                [cb7B commit];
+            });
+            waitCompletedBounded(cb7A, 5);
+            waitCompletedBounded(cb7B, 5);
+            assert(cb7A.status == MTLCommandBufferStatusCompleted && cb7B.status == MTLCommandBufferStatusCompleted);
+            assert(dispatch_semaphore_wait(h7DeallocDone, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+            assert(dispatch_semaphore_wait(h7HandlerDone, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
         }
 
         // Scenario I1 (R3-03 + R2-04): Late-enqueued FIFO predecessor A with open parallel encoder + actual
@@ -7621,6 +7683,62 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                 const uint8_t *stagedEv = (const uint8_t *)dstResEv.cpu_ptr + dstOffEv;
                 for (size_t bi = 0; bi < 60; ++bi) assert(stagedEv[bi] == 0x5C);
             }
+            // Scenario I1d (R6-03): Normal unaligned UBO (offset:4) encoded BEFORE a mid-CB
+            // encodeWaitForEvent MUST be moved onto segment 0 at seal time and staged BEFORE
+            // segment 0 submits (never skipped until tail after the event wait!).
+            {
+                id<MTLCommandQueue> qSeg = [dev newCommandQueue];
+                id<MTLSharedEvent> evMid = [dev newSharedEvent];
+                uint8_t rawSeg[128];
+                memset(rawSeg, 0x22, sizeof(rawSeg));
+                id<MTLBuffer> uboSeg = [dev newBufferWithBytes:rawSeg length:sizeof(rawSeg) options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> cbSeg = [qSeg commandBuffer];
+                {
+                    id<MTLRenderCommandEncoder> enc0 = [cbSeg renderCommandEncoderWithDescriptor:makeRpd()];
+                    [enc0 setRenderPipelineState:pUbo];
+                    [enc0 setVertexBuffer:uboSeg offset:4 atIndex:0];
+                    [enc0 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                                    indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+                    [enc0 endEncoding];
+                }
+                [cbSeg encodeWaitForEvent:evMid value:1];
+                {
+                    id<MTLRenderCommandEncoder> enc1 = [cbSeg renderCommandEncoderWithDescriptor:makeRpd()];
+                    [enc1 setRenderPipelineState:p];
+                    [enc1 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                                    indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+                    [enc1 endEncoding];
+                }
+                Ivar ivSegs = class_getInstanceVariable(object_getClass(cbSeg), "_segments");
+                NSArray *segs = (NSArray *)object_getIvar(cbSeg, ivSegs);
+                assert(segs != nil && segs.count >= 2);
+                id seg0 = segs[0];
+                Ivar ivSegCom = class_getInstanceVariable(object_getClass(seg0), "_commitTimeUboCopies");
+                NSArray *seg0Com = (NSArray *)object_getIvar(seg0, ivSegCom);
+                assert(seg0Com != nil && seg0Com.count == 1);
+                id rec0 = seg0Com[0];
+                id dstBo0 = object_getIvar(rec0, class_getInstanceVariable(object_getClass(rec0), "_dstBo"));
+                uint64_t dstOff0 = 0ULL;
+                get_ivar_bytes(rec0, "_dstOff", &dstOff0, sizeof(dstOff0));
+                NmV2ResourceInfo dstRes0{};
+                get_ivar_bytes(dstBo0, "_res", &dstRes0, sizeof(dstRes0));
+                memset(uboSeg.contents, 0x6A, 64);
+                runBounded(5, ^{ [cbSeg commit]; });
+                // Segment 0's UBO staging bytes MUST ALREADY contain 0x6A BEFORE evMid is signaled!
+                BOOL seg0CopiedBeforeEvent = NO;
+                const uint8_t *staged0 = (const uint8_t *)dstRes0.cpu_ptr + dstOff0;
+                for (int tries = 0; tries < 200; ++tries) {
+                    if (staged0[0] == 0x6A && staged0[59] == 0x6A) {
+                        seg0CopiedBeforeEvent = YES;
+                        break;
+                    }
+                    usleep(5000);
+                }
+                assert(seg0CopiedBeforeEvent == YES);
+                evMid.signaledValue = 1;
+                waitCompletedBounded(cbSeg, 5);
+                assert(cbSeg.status == MTLCommandBufferStatusCompleted && cbSeg.error == nil);
+            }
             // Scenario I2 (R3-04 / R4-06): Uncommitted predecessor A (merely enqueued, _commitRequested == NO) ahead of
             // committed B MUST NOT hang _waitForPendingSubmissions, AND drain must explicitly report NO (not drained)!
             const uint64_t prevSubmits = getSubmitCount();
@@ -7723,11 +7841,14 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             }
             BOOL capFlag3 = YES;
             set_ivar_bytes(cbB3, "_hasDirectCaptureWrite", &capFlag3, sizeof(capFlag3));
+            dispatch_semaphore_t capCommitEntered3 = dispatch_semaphore_create(0);
             dispatch_semaphore_t capCommitDone3 = dispatch_semaphore_create(0);
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                dispatch_semaphore_signal(capCommitEntered3);
                 [cbB3 commit];
                 dispatch_semaphore_signal(capCommitDone3);
             });
+            assert(dispatch_semaphore_wait(capCommitEntered3, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
             assert(dispatch_semaphore_wait(capCommitDone3, dispatch_time(DISPATCH_TIME_NOW, 40LL * NSEC_PER_MSEC)) != 0);
             dispatch_semaphore_signal(allowBgEnd);
             assert(dispatch_semaphore_wait(bgDone, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
@@ -7735,6 +7856,80 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             waitCompletedBounded(cbA3, 5);
             waitCompletedBounded(cbB3, 5);
             assert(cbA3.status == MTLCommandBufferStatusCompleted && cbB3.status == MTLCommandBufferStatusCompleted);
+
+            // Scenario I2c (R6-01): Single deferred WindowServer frame CB (_wsExternalUpdatePending == YES,
+            // NO committed CB behind it!) MUST make _waitForPendingSubmissions return NO until completed!
+            {
+                id<MTLCommandQueue> qWs = [dev newCommandQueue];
+                id<MTLCommandBuffer> cbWs = [qWs commandBuffer];
+                id<MTLParallelRenderCommandEncoder> pencWs = [cbWs parallelRenderCommandEncoderWithDescriptor:makeRpd()];
+                encodeDraw(pencWs, 1u);
+                BOOL wsPend = YES;
+                set_ivar_bytes(cbWs, "_wsExternalUpdatePending", &wsPend, sizeof(wsPend));
+                runBounded(5, ^{ [cbWs commit]; });
+                std::atomic<BOOL> wsDrainSingle{YES};
+                std::atomic<BOOL> *pWsDrainSingle = &wsDrainSingle;
+                runBounded(5, ^{
+                    const BOOL r = ((BOOL (*)(id, SEL))objc_msgSend)(qWs, sel_registerName("_waitForPendingSubmissions"));
+                    pWsDrainSingle->store(r, std::memory_order_release);
+                });
+                assert(wsDrainSingle.load(std::memory_order_acquire) == NO);
+                [pencWs endEncoding];
+                waitCompletedBounded(cbWs, 5);
+                assert(cbWs.status == MTLCommandBufferStatusCompleted && cbWs.error == nil);
+                BOOL wsPendAfter = YES;
+                get_ivar_bytes(cbWs, "_wsExternalUpdatePending", &wsPendAfter, sizeof(wsPendAfter));
+                assert(wsPendAfter == NO);
+                const BOOL rAfter = ((BOOL (*)(id, SEL))objc_msgSend)(qWs, sel_registerName("_waitForPendingSubmissions"));
+                assert(rAfter == YES);
+            }
+
+            // Scenario I2d + I3c (R6-02): Cross-thread handoff — background thread creates parallel
+            // encoder P and hands it to the calling thread. Calling thread defers [cbH commit],
+            // then calls _waitForPendingSubmissions (must time out bounded and return NO, never hang!),
+            // then commits capture CB B (must time out bounded, never hang!), then ends P and both complete!
+            {
+                id<MTLCommandQueue> qH = [dev newCommandQueue];
+                id<MTLCommandBuffer> cbH = [qH commandBuffer];
+                id<MTLCommandBuffer> cbHCap = [qH commandBuffer];
+                __block id<MTLParallelRenderCommandEncoder> handoffPenc = nil;
+                dispatch_semaphore_t handoffReady = dispatch_semaphore_create(0);
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    handoffPenc = [cbH parallelRenderCommandEncoderWithDescriptor:makeRpd()];
+                    encodeDraw(handoffPenc, 1u);
+                    dispatch_semaphore_signal(handoffReady);
+                });
+                assert(dispatch_semaphore_wait(handoffReady, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+                assert(handoffPenc != nil);
+                BOOL wsPendH = YES;
+                set_ivar_bytes(cbH, "_wsExternalUpdatePending", &wsPendH, sizeof(wsPendH));
+                runBounded(5, ^{ [cbH commit]; });
+                std::atomic<BOOL> handoffDrain{YES};
+                std::atomic<BOOL> *pHandoffDrain = &handoffDrain;
+                runBounded(5, ^{
+                    const BOOL r = ((BOOL (*)(id, SEL))objc_msgSend)(qH, sel_registerName("_waitForPendingSubmissions"));
+                    pHandoffDrain->store(r, std::memory_order_release);
+                });
+                assert(handoffDrain.load(std::memory_order_acquire) == NO);
+                {
+                    id<MTLRenderCommandEncoder> encCap = [cbHCap renderCommandEncoderWithDescriptor:makeRpd()];
+                    [encCap endEncoding];
+                }
+                BOOL capFlagH = YES;
+                set_ivar_bytes(cbHCap, "_hasDirectCaptureWrite", &capFlagH, sizeof(capFlagH));
+                runBounded(5, ^{ [cbHCap commit]; });
+                [handoffPenc endEncoding];
+                handoffPenc = nil;
+                waitCompletedBounded(cbH, 5);
+                waitCompletedBounded(cbHCap, 5);
+                assert(cbH.status == MTLCommandBufferStatusCompleted && cbH.error == nil);
+                assert(cbHCap.status == MTLCommandBufferStatusCompleted && cbHCap.error == nil);
+                uint32_t openPar = 99u, actPar = 99u, pendAsync = 99u;
+                get_ivar_bytes(cbH, "_openParallelEncCount", &openPar, sizeof(openPar));
+                get_ivar_bytes(cbH, "_activeParallelEncCount", &actPar, sizeof(actPar));
+                get_ivar_bytes(cbH, "_pendingAsyncOpReleases", &pendAsync, sizeof(pendAsync));
+                assert(openPar == 0u && actPar == 0u && pendAsync == 0u);
+            }
         }
         {
             // Scenario K (R3-06 + R4-07): Cross-thread open blit AND compute encoders defer commit cleanly
