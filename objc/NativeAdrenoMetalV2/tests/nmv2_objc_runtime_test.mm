@@ -29,8 +29,19 @@
 #include <dlfcn.h>
 #include <pthread.h>
 extern "C" void nm_v2_test_set_ws_external_update(int active);
+extern "C" void nm_v2_test_watch_staging_on_submit_for_batch(const void *targetBatch, const void *srcPtr, size_t len, uint8_t *dstSnap);
 extern "C" void nm_v2_test_watch_staging_on_submit(const void *srcPtr, size_t len, uint8_t *dstSnap);
 extern "C" uint32_t nm_v2_test_watch_staging_captured(void);
+extern "C" int nm_v2_test_wait_graph_has_edge(const void *waiterCb, const void *targetCb);
+extern "C" void nm_v2_test_set_mid_replay_hook(void (*hook)(void));
+static dispatch_semaphore_t gTestMidReplayEntered = nil;
+static dispatch_semaphore_t gTestMidReplayRelease = nil;
+static void nm_test_mid_replay_pause_cb(void) {
+    if (gTestMidReplayEntered) dispatch_semaphore_signal(gTestMidReplayEntered);
+    if (gTestMidReplayRelease) {
+        assert(dispatch_semaphore_wait(gTestMidReplayRelease, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+    }
+}
 
 #include "NativeMetalV2FFI.h"
 #include "pm4_a740/descriptors_a740.h"
@@ -7789,7 +7800,10 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                 assert(staged0[0] != 0x6A);
                 uint8_t submitSnap0[60];
                 memset(submitSnap0, 0, sizeof(submitSnap0));
-                nm_v2_test_watch_staging_on_submit(staged0, sizeof(submitSnap0), submitSnap0);
+                // Bind staging observer specifically to segment 0's batch pointer!
+                Ivar batchIvar = class_getInstanceVariable([seg0 class], "_batch");
+                void *seg0Batch = batchIvar ? *(void **)((uint8_t *)(__bridge void *)seg0 + ivar_getOffset(batchIvar)) : nullptr;
+                nm_v2_test_watch_staging_on_submit_for_batch(seg0Batch, staged0, sizeof(submitSnap0), submitSnap0);
                 memset(uboSeg.contents, 0x6A, 64);
                 runBounded(5, ^{ [cbSeg commit]; });
                 // Wait via happens-before semaphore fired strictly AFTER segment 0 submits (zero data race!),
@@ -8179,7 +8193,11 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                 [cbOneA commit];
                 assert(dispatch_semaphore_wait(bInSched, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) == 0);
                 assert(dispatch_semaphore_wait(aInSched, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) == 0);
-                usleep(20000);
+                // Deterministic wait until A->B wait-graph edge is actually registered (no sleep race!).
+                for (int w = 0; w < 500 && !nm_v2_test_wait_graph_has_edge((__bridge const void *)cbOneA, (__bridge const void *)cbOneB); ++w) {
+                    usleep(1000);
+                }
+                assert(nm_v2_test_wait_graph_has_edge((__bridge const void *)cbOneA, (__bridge const void *)cbOneB) == 1);
                 assert(aReturnedFromWait.load(std::memory_order_acquire) == 0u);
                 dispatch_semaphore_signal(allowBFinish);
                 waitCompletedBounded(cbOneA, 5);
@@ -8284,8 +8302,11 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                         (void)b;
                         dispatch_semaphore_signal(b5Entered);
                         assert(dispatch_semaphore_wait(a5Entered, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) == 0);
+                        // Deterministically wait until A->B edge is registered before calling already-satisfied waitUntilScheduled!
+                        for (int w = 0; w < 500 && !nm_v2_test_wait_graph_has_edge((__bridge const void *)cb5A, (__bridge const void *)cb5B); ++w) {
+                            usleep(1000);
+                        }
                         [cb5A waitUntilScheduled]; // already satisfied! must NOT break A->B!
-                        usleep(20000);
                         pB5Done->store(1u, std::memory_order_release);
                     }];
                     [cb5A commit];
@@ -8295,13 +8316,89 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                     waitCompletedBounded(cb5B, 5);
                     assert(a5SawB5Done.load(std::memory_order_acquire) == 1u);
                 }
+
+                // (f) R11-02: External non-CB task on sq1 waits on cbExtA (sq2) whose handler waits on cbExtB (sq1)
+                //     -> queue-only waiter MUST be registered and break cycle without deadlock!
+                {
+                    id<MTLCommandBuffer> cbExtA = [qS2 commandBuffer];
+                    id<MTLCommandBuffer> cbExtB = [qS1 commandBuffer];
+                    dispatch_semaphore_t extInSq1 = dispatch_semaphore_create(0);
+                    dispatch_semaphore_t extDone = dispatch_semaphore_create(0);
+                    [cbExtA addCompletedHandler:^(id<MTLCommandBuffer> b) {
+                        (void)b;
+                        [cbExtB waitUntilCompleted];
+                    }];
+                    [cbExtB addCompletedHandler:^(id<MTLCommandBuffer> b) { (void)b; }];
+                    dispatch_async(sq1, ^{
+                        dispatch_semaphore_signal(extInSq1);
+                        [cbExtA waitUntilCompleted];
+                        dispatch_semaphore_signal(extDone);
+                    });
+                    assert(dispatch_semaphore_wait(extInSq1, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) == 0);
+                    [cbExtB commit];
+                    [cbExtA commit];
+                    assert(dispatch_semaphore_wait(extDone, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+                    waitCompletedBounded(cbExtA, 5);
+                    waitCompletedBounded(cbExtB, 5);
+                }
+
+                // (g) R11-03: Exact cycle-path breaking! A->B, X->B, B->A:
+                //     Breaking A<->B MUST NOT prematurely wake unrelated waiter X on sq3!
+                {
+                    dispatch_queue_t sq3 = dispatch_queue_create("org.unixnu.test.r11.sq3", DISPATCH_QUEUE_SERIAL);
+                    id<MTLCommandQueue> qS3 = [dev newCommandQueue];
+                    ((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(qS3, sel_registerName("setCompletionQueue:"), sq3);
+                    id<MTLCommandBuffer> cbGA = [qS1 commandBuffer];
+                    id<MTLCommandBuffer> cbGB = [qS2 commandBuffer];
+                    id<MTLCommandBuffer> cbGX = [qS3 commandBuffer];
+                    dispatch_semaphore_t aIn = dispatch_semaphore_create(0);
+                    dispatch_semaphore_t xIn = dispatch_semaphore_create(0);
+                    dispatch_semaphore_t allowBEnd = dispatch_semaphore_create(0);
+                    std::atomic<uint32_t> bBodyDone{0u};
+                    std::atomic<uint32_t> xSawBDone{0u};
+                    std::atomic<uint32_t> *pBBodyDone = &bBodyDone;
+                    std::atomic<uint32_t> *pXSawBDone = &xSawBDone;
+                    [cbGA addCompletedHandler:^(id<MTLCommandBuffer> b) {
+                        (void)b;
+                        dispatch_semaphore_signal(aIn);
+                        [cbGB waitUntilCompleted];
+                    }];
+                    [cbGX addCompletedHandler:^(id<MTLCommandBuffer> b) {
+                        (void)b;
+                        dispatch_semaphore_signal(xIn);
+                        [cbGB waitUntilCompleted];
+                        pXSawBDone->store(pBBodyDone->load(std::memory_order_acquire), std::memory_order_release);
+                    }];
+                    [cbGB addCompletedHandler:^(id<MTLCommandBuffer> b) {
+                        (void)b;
+                        assert(dispatch_semaphore_wait(aIn, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) == 0);
+                        assert(dispatch_semaphore_wait(xIn, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) == 0);
+                        for (int w = 0; w < 500 &&
+                                        !(nm_v2_test_wait_graph_has_edge((__bridge const void *)cbGA, (__bridge const void *)cbGB) &&
+                                          nm_v2_test_wait_graph_has_edge((__bridge const void *)cbGX, (__bridge const void *)cbGB)); ++w) {
+                            usleep(1000);
+                        }
+                        [cbGA waitUntilCompleted]; // breaks ONLY A<->B, NOT X->B!
+                        assert(dispatch_semaphore_wait(allowBEnd, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) == 0);
+                        pBBodyDone->store(1u, std::memory_order_release);
+                    }];
+                    [cbGA commit];
+                    [cbGX commit];
+                    [cbGB commit];
+                    waitCompletedBounded(cbGA, 5);
+                    dispatch_semaphore_signal(allowBEnd);
+                    waitCompletedBounded(cbGB, 5);
+                    waitCompletedBounded(cbGX, 5);
+                    assert(xSawBDone.load(std::memory_order_acquire) == 1u);
+                }
             }
 
-            // Scenario I6 (R9-02 + R10-01):
+            // Scenario I6 (R9-02 + R10-01 + R11-01):
             // (a) Mutual argument-buffer references A <-> B via MTLArgumentEncoder MUST NOT form a retain cycle!
-            // (b) Deferred parallel commit MUST keep an indirect target buffer T (bound solely via
-            //     MTLArgumentEncoder into argbuf A on a deferred sub-encoder, with NO useResource:) ALIVE
-            //     after deferred commit returns and caller releases T, and release T cleanly after CB completes!
+            // (b) Bind-then-mutate-before-commit: sub-encoder binds argBuf FIRST, THEN app writes targetT into
+            //     argBuf via MTLArgumentEncoder BEFORE deferred commit, drops targetT (with
+            //     objc_precise_lifetime), verifies targetT survives deferred commit, AND verifies targetT is
+            //     released upon CB completion WHILE cbDefArg is STILL strongly held!
             {
                 MTLArgumentDescriptor *ad0 = [MTLArgumentDescriptor argumentDescriptor];
                 ad0.index = 0;
@@ -8324,37 +8421,102 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                 }
                 assert(weakA == nil && weakB == nil);
 
-                // (b) R10-01 positive deferred-commit target survival + post-completion release!
+                // (b) R11-01: bind argBuf FIRST, mutate targetT into argBuf AFTER bind and BEFORE deferred commit!
                 __weak id<MTLBuffer> weakTarget = nil;
                 id<MTLCommandQueue> qDefArg = [dev newCommandQueue];
-                id<MTLCommandBuffer> cbDefArg = nil;
+                id<MTLCommandBuffer> cbDefArg = [qDefArg commandBuffer];
                 @autoreleasepool {
-                    cbDefArg = [qDefArg commandBuffer];
                     id<MTLBuffer> argBuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
                     id<MTLParallelRenderCommandEncoder> pDef = [cbDefArg parallelRenderCommandEncoderWithDescriptor:makeRpd()];
                     id<MTLRenderCommandEncoder> subDef = [pDef renderCommandEncoder];
+                    [subDef setRenderPipelineState:p];
+                    [subDef setVertexBuffer:argBuf offset:0 atIndex:0];
+                    [subDef drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                                      indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+                    [subDef endEncoding];
                     @autoreleasepool {
-                        id<MTLBuffer> targetT = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+                        __attribute__((objc_precise_lifetime)) id<MTLBuffer> targetT =
+                            [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
                         weakTarget = targetT;
+                        // Mutate argBuf AFTER subDef bound it and ended, BEFORE deferred commit!
                         [ae setArgumentBuffer:argBuf offset:0];
                         [ae setBuffer:targetT offset:0 atIndex:0];
                         [ae setArgumentBuffer:nil offset:0];
-                        [subDef setRenderPipelineState:p];
-                        [subDef setVertexBuffer:argBuf offset:0 atIndex:0];
-                        [subDef drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
-                                          indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
-                        [subDef endEncoding];
-                        // Deferred commit while pDef is still open, then drop caller's last ref to targetT!
                         runBounded(5, ^{ [cbDefArg commit]; });
                     }
-                    // Target T MUST still be alive while deferred commit awaits pDef endEncoding!
+                    // Target T MUST survive while deferred commit awaits pDef endEncoding!
                     assert(weakTarget != nil);
                     runBounded(5, ^{ [pDef endEncoding]; });
                     waitCompletedBounded(cbDefArg, 5);
                     assert(cbDefArg.status == MTLCommandBufferStatusCompleted && cbDefArg.error == nil);
-                    cbDefArg = nil;
                 }
+                // Target T MUST be released upon CB completion even while cbDefArg is still alive!
                 assert(weakTarget == nil);
+                cbDefArg = nil;
+            }
+
+            // Scenario I7 (Round 11 recommended mid-replay pause test):
+            // Pause parallel replay AFTER sub-encoder 0 replays and BEFORE realEnc endEncoding.
+            // Fire concurrent commit + bounded CAW + unbounded CAW for >250ms and verify:
+            //   - 0 scheduled/completed callbacks while replay is paused
+            //   - bounded CAW returns NO within budget; unbounded CAW stays blocked
+            //   - resuming replay produces exactly 1 commit, 1 scheduled callback, 1 completed callback!
+            {
+                id<MTLCommandQueue> qMid = [dev newCommandQueue];
+                id<MTLCommandBuffer> cbMid = [qMid commandBuffer];
+                std::atomic<uint32_t> midSched{0u}, midComp{0u}, midUnboundedDone{0u};
+                std::atomic<uint32_t> *pMidSched = &midSched, *pMidComp = &midComp, *pMidUnb = &midUnboundedDone;
+                [cbMid addScheduledHandler:^(id<MTLCommandBuffer> b) { (void)b; pMidSched->fetch_add(1u, std::memory_order_acq_rel); }];
+                [cbMid addCompletedHandler:^(id<MTLCommandBuffer> b) { (void)b; pMidComp->fetch_add(1u, std::memory_order_acq_rel); }];
+                id<MTLParallelRenderCommandEncoder> pMid = [cbMid parallelRenderCommandEncoderWithDescriptor:makeRpd()];
+                id<MTLRenderCommandEncoder> s0 = [pMid renderCommandEncoder];
+                [s0 setRenderPipelineState:p];
+                [s0 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                              indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+                [s0 endEncoding];
+                id<MTLRenderCommandEncoder> s1 = [pMid renderCommandEncoder];
+                [s1 setRenderPipelineState:p];
+                [s1 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                              indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+                [s1 endEncoding];
+
+                gTestMidReplayEntered = dispatch_semaphore_create(0);
+                gTestMidReplayRelease = dispatch_semaphore_create(0);
+                nm_v2_test_set_mid_replay_hook(nm_test_mid_replay_pause_cb);
+
+                dispatch_semaphore_t endDone = dispatch_semaphore_create(0);
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    [pMid endEncoding];
+                    dispatch_semaphore_signal(endDone);
+                });
+                assert(dispatch_semaphore_wait(gTestMidReplayEntered, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) == 0);
+
+                // While paused MID-REPLAY: concurrent commit + bounded CAW (80ms) + unbounded CAW!
+                dispatch_semaphore_t unbDone = dispatch_semaphore_create(0);
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    BOOL ok = ((BOOL (*)(id, SEL))objc_msgSend)(cbMid, sel_registerName("commitAndWaitUntilSubmitted"));
+                    assert(ok);
+                    pMidUnb->store(1u, std::memory_order_release);
+                    dispatch_semaphore_signal(unbDone);
+                });
+                runBounded(5, ^{ [cbMid commit]; }); // must defer cleanly past 250ms!
+                const uint64_t dl = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 80ULL * 1000ULL * 1000ULL;
+                BOOL boundedOk = ((BOOL (*)(id, SEL, uint64_t))objc_msgSend)(cbMid, sel_registerName("commitAndWaitUntilSubmittedWithDeadline:"), dl);
+                assert(!boundedOk);
+                assert(midSched.load(std::memory_order_acquire) == 0u);
+                assert(midComp.load(std::memory_order_acquire) == 0u);
+                assert(midUnboundedDone.load(std::memory_order_acquire) == 0u);
+
+                // Resume replay -> unique submit + callbacks fire exactly once!
+                dispatch_semaphore_signal(gTestMidReplayRelease);
+                assert(dispatch_semaphore_wait(endDone, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+                assert(dispatch_semaphore_wait(unbDone, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+                waitCompletedBounded(cbMid, 5);
+                assert(cbMid.status == MTLCommandBufferStatusCompleted && cbMid.error == nil);
+                assert(midSched.load(std::memory_order_acquire) == 1u);
+                assert(midComp.load(std::memory_order_acquire) == 1u);
+                gTestMidReplayEntered = nil;
+                gTestMidReplayRelease = nil;
             }
         }
         {
