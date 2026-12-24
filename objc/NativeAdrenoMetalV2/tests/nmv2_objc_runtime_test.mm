@@ -6446,6 +6446,17 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             [sub endEncoding];
         };
 
+        auto waitCompletedBounded = ^(id<MTLCommandBuffer> cb, int64_t timeoutSec) {
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                @autoreleasepool {
+                    [cb waitUntilCompleted];
+                    dispatch_semaphore_signal(done);
+                }
+            });
+            assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, timeoutSec * NSEC_PER_SEC)) == 0);
+        };
+
         auto verifyLastBatch = [&](uint64_t prevBatchId, uint32_t expectedPasses, uint32_t expectedDraws) -> uint64_t {
             std::vector<uint8_t> batchBuf(262144);
             size_t batchLen = 0;
@@ -6483,28 +6494,28 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
         }
 
         // Scenario A: [cb commit] waits >250 ms and times out while a parallel encoder is still open.
-        // Commit MUST defer rather than submit before subcommand replay; callbacks MUST NOT fire early;
-        // once the parallel encoder ends after timeout, all replayed draws MUST land in the submitted batch.
+        // Commit MUST defer rather than submit before subcommand replay; callbacks MUST fire exactly once
+        // after replay; all replayed draws MUST land in the submitted batch.
         {
             id<MTLCommandBuffer> cb = [q commandBuffer];
             assert(cb != nil);
-            std::atomic<bool> schedFired{false};
-            std::atomic<bool> compFired{false};
+            std::atomic<uint32_t> schedCount{0};
+            std::atomic<uint32_t> compCount{0};
             std::atomic<uint64_t> compNs{0};
             std::atomic<uint64_t> replayStartNs{0};
-            std::atomic<bool> *pSched = &schedFired;
-            std::atomic<bool> *pComp = &compFired;
+            std::atomic<uint32_t> *pSched = &schedCount;
+            std::atomic<uint32_t> *pComp = &compCount;
             std::atomic<uint64_t> *pCompNs = &compNs;
             std::atomic<uint64_t> *pReplayStartNs = &replayStartNs;
 
             [cb addScheduledHandler:^(id<MTLCommandBuffer> b) {
                 (void)b;
-                pSched->store(true, std::memory_order_release);
+                pSched->fetch_add(1u, std::memory_order_acq_rel);
             }];
             [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
                 (void)b;
                 pCompNs->store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_release);
-                pComp->store(true, std::memory_order_release);
+                pComp->fetch_add(1u, std::memory_order_acq_rel);
             }];
 
             id<MTLParallelRenderCommandEncoder> penc = [cb parallelRenderCommandEncoderWithDescriptor:makeRpd()];
@@ -6522,7 +6533,6 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                 }
             });
 
-            // [cb commit] hits the 250 ms wait timeout and must return deferred without committing.
             const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             [cb commit];
             const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -6530,17 +6540,17 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             usleep(30000);
             assert(cb.status < MTLCommandBufferStatusCommitted);
             assert(cb.error == nil);
-            assert(!schedFired.load(std::memory_order_acquire));
-            assert(!compFired.load(std::memory_order_acquire));
+            assert(schedCount.load(std::memory_order_acquire) == 0u);
+            assert(compCount.load(std::memory_order_acquire) == 0u);
 
-            // Now let the parallel encoder finish and replay its sub-encoders.
             dispatch_semaphore_signal(allowEnd);
             assert(dispatch_semaphore_wait(workerDone, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
-            [cb waitUntilCompleted];
+            waitCompletedBounded(cb, 5);
             assert(cb.status == MTLCommandBufferStatusCompleted);
             assert(cb.error == nil);
-            assert(schedFired.load(std::memory_order_acquire));
-            assert(compFired.load(std::memory_order_acquire));
+            assert(schedCount.load(std::memory_order_acquire) == 1u);
+            assert(compCount.load(std::memory_order_acquire) == 1u);
+            assert(replayStartNs.load(std::memory_order_acquire) > 0ULL);
             assert(compNs.load(std::memory_order_acquire) >= replayStartNs.load(std::memory_order_acquire));
             lastGen = verifyLastBatch(lastGen, 1u, 2u);
         }
@@ -6550,38 +6560,72 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
         {
             id<MTLCommandBuffer> cb = [q commandBuffer];
             assert(cb != nil);
-            std::atomic<bool> compFired{false};
+            std::atomic<uint32_t> schedCount{0};
+            std::atomic<uint32_t> compCount{0};
+            std::atomic<bool> replayStarted{false};
             std::atomic<uint64_t> replayStartNs{0};
-            std::atomic<bool> *pComp = &compFired;
+            std::atomic<BOOL> cawOk{NO};
+            std::atomic<uint64_t> cawDoneNs{0};
+            std::atomic<uint32_t> *pSched = &schedCount;
+            std::atomic<uint32_t> *pComp = &compCount;
+            std::atomic<bool> *pReplayStarted = &replayStarted;
             std::atomic<uint64_t> *pReplayStartNs = &replayStartNs;
+            std::atomic<BOOL> *pCawOk = &cawOk;
+            std::atomic<uint64_t> *pCawDoneNs = &cawDoneNs;
+            [cb addScheduledHandler:^(id<MTLCommandBuffer> b) {
+                (void)b;
+                pSched->fetch_add(1u, std::memory_order_acq_rel);
+            }];
             [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
                 (void)b;
-                pComp->store(true, std::memory_order_release);
+                pComp->fetch_add(1u, std::memory_order_acq_rel);
             }];
 
             id<MTLParallelRenderCommandEncoder> penc = [cb parallelRenderCommandEncoderWithDescriptor:makeRpd()];
             assert(penc != nil);
+            dispatch_semaphore_t allowReplay = dispatch_semaphore_create(0);
             dispatch_semaphore_t workerDone = dispatch_semaphore_create(0);
+            dispatch_semaphore_t cawDone = dispatch_semaphore_create(0);
+
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 @autoreleasepool {
                     encodeDraw(penc, 2u);
-                    usleep(320000); // > 250 ms wait timeout
-                    assert(!pComp->load(std::memory_order_acquire));
+                    assert(dispatch_semaphore_wait(allowReplay, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+                    assert(pSched->load(std::memory_order_acquire) == 0u);
+                    assert(pComp->load(std::memory_order_acquire) == 0u);
                     pReplayStartNs->store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_release);
+                    pReplayStarted->store(true, std::memory_order_release);
                     [penc endEncoding];
                     dispatch_semaphore_signal(workerDone);
                 }
             });
 
-            const BOOL ok = ((BOOL (*)(id, SEL))objc_msgSend)(cb, sel_registerName("commitAndWaitUntilSubmitted"));
-            const uint64_t cawDoneNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            assert(ok == YES);
-            assert(cawDoneNs >= replayStartNs.load(std::memory_order_acquire));
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                @autoreleasepool {
+                    const BOOL ok = ((BOOL (*)(id, SEL))objc_msgSend)(cb, sel_registerName("commitAndWaitUntilSubmitted"));
+                    pCawDoneNs->store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_release);
+                    pCawOk->store(ok, std::memory_order_release);
+                    dispatch_semaphore_signal(cawDone);
+                }
+            });
+
+            // Wait 320 ms (> 250 ms wait timeout): CAW MUST still be blocked waiting for replay + submit.
+            assert(dispatch_semaphore_wait(cawDone, dispatch_time(DISPATCH_TIME_NOW, 320LL * NSEC_PER_MSEC)) != 0);
+            assert(schedCount.load(std::memory_order_acquire) == 0u);
+            assert(compCount.load(std::memory_order_acquire) == 0u);
+
+            dispatch_semaphore_signal(allowReplay);
+            assert(dispatch_semaphore_wait(cawDone, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
             assert(dispatch_semaphore_wait(workerDone, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
-            [cb waitUntilCompleted];
+            assert(cawOk.load(std::memory_order_acquire) == YES);
+            assert(replayStarted.load(std::memory_order_acquire));
+            assert(replayStartNs.load(std::memory_order_acquire) > 0ULL);
+            assert(cawDoneNs.load(std::memory_order_acquire) >= replayStartNs.load(std::memory_order_acquire));
+            waitCompletedBounded(cb, 5);
             assert(cb.status == MTLCommandBufferStatusCompleted);
             assert(cb.error == nil);
-            assert(compFired.load(std::memory_order_acquire));
+            assert(schedCount.load(std::memory_order_acquire) == 1u);
+            assert(compCount.load(std::memory_order_acquire) == 1u);
             lastGen = verifyLastBatch(lastGen, 1u, 2u);
         }
 
@@ -6590,11 +6634,17 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
         {
             id<MTLCommandBuffer> cb = [q commandBuffer];
             assert(cb != nil);
-            std::atomic<bool> compFired{false};
-            std::atomic<bool> *pComp = &compFired;
+            std::atomic<uint32_t> schedCount{0};
+            std::atomic<uint32_t> compCount{0};
+            std::atomic<uint32_t> *pSched = &schedCount;
+            std::atomic<uint32_t> *pComp = &compCount;
+            [cb addScheduledHandler:^(id<MTLCommandBuffer> b) {
+                (void)b;
+                pSched->fetch_add(1u, std::memory_order_acq_rel);
+            }];
             [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
                 (void)b;
-                pComp->store(true, std::memory_order_release);
+                pComp->fetch_add(1u, std::memory_order_acq_rel);
             }];
 
             id<MTLParallelRenderCommandEncoder> penc1 = [cb parallelRenderCommandEncoderWithDescriptor:makeRpd()];
@@ -6603,7 +6653,6 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             encodeDraw(penc1, 1u);
             encodeDraw(penc2, 2u);
 
-            // Commit from another thread (times out at 250 ms and defers).
             dispatch_semaphore_t commitReturned = dispatch_semaphore_create(0);
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 @autoreleasepool {
@@ -6613,21 +6662,22 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             });
             assert(dispatch_semaphore_wait(commitReturned, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
             assert(cb.status < MTLCommandBufferStatusCommitted);
-            assert(!compFired.load(std::memory_order_acquire));
+            assert(schedCount.load(std::memory_order_acquire) == 0u);
+            assert(compCount.load(std::memory_order_acquire) == 0u);
 
-            // End first parallel encoder: second is still open, so commit MUST remain deferred.
             [penc1 endEncoding];
             usleep(30000);
             assert(cb.status < MTLCommandBufferStatusCommitted);
             assert(cb.error == nil);
-            assert(!compFired.load(std::memory_order_acquire));
+            assert(schedCount.load(std::memory_order_acquire) == 0u);
+            assert(compCount.load(std::memory_order_acquire) == 0u);
 
-            // End last parallel encoder: MUST trigger deferred commit with all 3 draws across 2 passes.
             [penc2 endEncoding];
-            [cb waitUntilCompleted];
+            waitCompletedBounded(cb, 5);
             assert(cb.status == MTLCommandBufferStatusCompleted);
             assert(cb.error == nil);
-            assert(compFired.load(std::memory_order_acquire));
+            assert(schedCount.load(std::memory_order_acquire) == 1u);
+            assert(compCount.load(std::memory_order_acquire) == 1u);
             lastGen = verifyLastBatch(lastGen, 2u, 3u);
         }
 
@@ -6637,13 +6687,19 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
         for (int iter = 0; iter < 64; ++iter) {
             id<MTLCommandBuffer> cb = [q commandBuffer];
             assert(cb != nil);
-            std::atomic<bool> compFired{false};
+            std::atomic<uint32_t> schedCount{0};
+            std::atomic<uint32_t> compCount{0};
             std::atomic<bool> createdPenc{false};
-            std::atomic<bool> *pComp = &compFired;
+            std::atomic<uint32_t> *pSched = &schedCount;
+            std::atomic<uint32_t> *pComp = &compCount;
             std::atomic<bool> *pCreated = &createdPenc;
+            [cb addScheduledHandler:^(id<MTLCommandBuffer> b) {
+                (void)b;
+                pSched->fetch_add(1u, std::memory_order_acq_rel);
+            }];
             [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
                 (void)b;
-                pComp->store(true, std::memory_order_release);
+                pComp->fetch_add(1u, std::memory_order_acq_rel);
             }];
 
             dispatch_semaphore_t startSig = dispatch_semaphore_create(0);
@@ -6656,7 +6712,7 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                         [cb parallelRenderCommandEncoderWithDescriptor:makeRpd()];
                     if (penc != nil) {
                         pCreated->store(true, std::memory_order_release);
-                        assert(!pComp->load(std::memory_order_acquire));
+                        assert(pComp->load(std::memory_order_acquire) == 0u);
                         encodeDraw(penc, 1u);
                         if (iter & 2) usleep(50);
                         [penc endEncoding];
@@ -6668,10 +6724,11 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             if ((iter & 1) == 0) usleep(50);
             [cb commit];
             assert(dispatch_semaphore_wait(workerDone, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
-            [cb waitUntilCompleted];
+            waitCompletedBounded(cb, 5);
             assert(cb.status == MTLCommandBufferStatusCompleted);
             assert(cb.error == nil);
-            assert(compFired.load(std::memory_order_acquire));
+            assert(schedCount.load(std::memory_order_acquire) == 1u);
+            assert(compCount.load(std::memory_order_acquire) == 1u);
             if (createdPenc.load(std::memory_order_acquire)) {
                 lastGen = verifyLastBatch(lastGen, 1u, 1u);
             }
@@ -6682,11 +6739,17 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
         for (int iter = 0; iter < 32; ++iter) {
             id<MTLCommandBuffer> cb = [q commandBuffer];
             assert(cb != nil);
-            std::atomic<bool> compFired{false};
-            std::atomic<bool> *pComp = &compFired;
+            std::atomic<uint32_t> schedCount{0};
+            std::atomic<uint32_t> compCount{0};
+            std::atomic<uint32_t> *pSched = &schedCount;
+            std::atomic<uint32_t> *pComp = &compCount;
+            [cb addScheduledHandler:^(id<MTLCommandBuffer> b) {
+                (void)b;
+                pSched->fetch_add(1u, std::memory_order_acq_rel);
+            }];
             [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
                 (void)b;
-                pComp->store(true, std::memory_order_release);
+                pComp->fetch_add(1u, std::memory_order_acq_rel);
             }];
 
             id<MTLParallelRenderCommandEncoder> penc1 = [cb parallelRenderCommandEncoderWithDescriptor:makeRpd()];
@@ -6723,16 +6786,344 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             [cb commit];
             assert(dispatch_semaphore_wait(done1, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
             assert(dispatch_semaphore_wait(done2, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
-            [cb waitUntilCompleted];
+            waitCompletedBounded(cb, 5);
             assert(cb.status == MTLCommandBufferStatusCompleted);
             assert(cb.error == nil);
-            assert(compFired.load(std::memory_order_acquire));
+            assert(schedCount.load(std::memory_order_acquire) == 1u);
+            assert(compCount.load(std::memory_order_acquire) == 1u);
             lastGen = verifyLastBatch(lastGen, 2u, 2u);
         }
 
-        printf("PASS: parallel render encoder commit protection (timeout, last-encoder end, and concurrent races)\n");
+        // Scenario F: Multi-committer concurrency — concurrent [cb commit], second [cb commit], and
+        // [cb commitAndWaitUntilSubmitted] racing with the last parallel encoder finishing (including
+        // commit-time unaligned UBO staging). Strictly one committer executes prep+submit; callbacks fire once.
+        {
+            uint8_t uboRaw[128];
+            for (size_t i = 0; i < sizeof(uboRaw); ++i) uboRaw[i] = (uint8_t)(i ^ 0x5Au);
+            id<MTLBuffer> uboBuf = [dev newBufferWithBytes:uboRaw length:sizeof(uboRaw) options:MTLResourceStorageModeShared];
+            assert(uboBuf != nil);
+
+            for (int iter = 0; iter < 32; ++iter) {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                assert(cb != nil);
+                std::atomic<uint32_t> schedCount{0};
+                std::atomic<uint32_t> compCount{0};
+                std::atomic<BOOL> cawOk{NO};
+                std::atomic<uint32_t> *pSched = &schedCount;
+                std::atomic<uint32_t> *pComp = &compCount;
+                std::atomic<BOOL> *pCawOk = &cawOk;
+                [cb addScheduledHandler:^(id<MTLCommandBuffer> b) {
+                    (void)b;
+                    pSched->fetch_add(1u, std::memory_order_acq_rel);
+                }];
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+                    (void)b;
+                    pComp->fetch_add(1u, std::memory_order_acq_rel);
+                }];
+
+                id<MTLParallelRenderCommandEncoder> penc = [cb parallelRenderCommandEncoderWithDescriptor:makeRpd()];
+                assert(penc != nil);
+                id<MTLRenderCommandEncoder> sub = [penc renderCommandEncoder];
+                assert(sub != nil);
+                [sub setRenderPipelineState:p];
+                [sub setVertexBuffer:uboBuf offset:16 atIndex:0];
+                [sub drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                indexCount:3
+                                 indexType:MTLIndexTypeUInt16
+                               indexBuffer:ib
+                         indexBufferOffset:0
+                             instanceCount:1
+                                baseVertex:0
+                              baseInstance:0];
+                [sub endEncoding];
+
+                dispatch_semaphore_t dCommit1 = dispatch_semaphore_create(0);
+                dispatch_semaphore_t dCommit2 = dispatch_semaphore_create(0);
+                dispatch_semaphore_t dCaw = dispatch_semaphore_create(0);
+                dispatch_semaphore_t dEnd = dispatch_semaphore_create(0);
+
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    @autoreleasepool {
+                        [cb commit];
+                        dispatch_semaphore_signal(dCommit1);
+                    }
+                });
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    @autoreleasepool {
+                        if (iter & 1) usleep(30);
+                        [cb commit];
+                        dispatch_semaphore_signal(dCommit2);
+                    }
+                });
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    @autoreleasepool {
+                        if (iter & 2) usleep(30);
+                        const BOOL ok = ((BOOL (*)(id, SEL))objc_msgSend)(cb, sel_registerName("commitAndWaitUntilSubmitted"));
+                        pCawOk->store(ok, std::memory_order_release);
+                        dispatch_semaphore_signal(dCaw);
+                    }
+                });
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    @autoreleasepool {
+                        if (iter == 0) {
+                            usleep(300000); // First iteration forces >250 ms timeout + multi-committer race
+                        } else if (iter & 4) {
+                            usleep(50);
+                        }
+                        [penc endEncoding];
+                        dispatch_semaphore_signal(dEnd);
+                    }
+                });
+
+                assert(dispatch_semaphore_wait(dCommit1, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+                assert(dispatch_semaphore_wait(dCommit2, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+                assert(dispatch_semaphore_wait(dCaw, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+                assert(dispatch_semaphore_wait(dEnd, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+                assert(cawOk.load(std::memory_order_acquire) == YES);
+                waitCompletedBounded(cb, 5);
+                assert(cb.status == MTLCommandBufferStatusCompleted);
+                assert(cb.error == nil);
+                assert(schedCount.load(std::memory_order_acquire) == 1u);
+                assert(compCount.load(std::memory_order_acquire) == 1u);
+                lastGen = verifyLastBatch(lastGen, 1u, 1u);
+            }
+        }
+
+        // Scenario G: External encoder creation gate after deferred commit, duplicate endEncoding idempotency,
+        // and ARC dealloc auto-ending an unclosed parallel encoder after deferred commit.
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            assert(cb != nil);
+            std::atomic<uint32_t> schedCount{0};
+            std::atomic<uint32_t> compCount{0};
+            std::atomic<uint32_t> *pSched = &schedCount;
+            std::atomic<uint32_t> *pComp = &compCount;
+            [cb addScheduledHandler:^(id<MTLCommandBuffer> b) {
+                (void)b;
+                pSched->fetch_add(1u, std::memory_order_acq_rel);
+            }];
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+                (void)b;
+                pComp->fetch_add(1u, std::memory_order_acq_rel);
+            }];
+
+            id<MTLParallelRenderCommandEncoder> penc = [cb parallelRenderCommandEncoderWithDescriptor:makeRpd()];
+            assert(penc != nil);
+            encodeDraw(penc, 1u);
+
+            [cb commit]; // Times out at 250 ms and defers, closing the external encoder creation gate.
+            assert(cb.status < MTLCommandBufferStatusCommitted);
+            assert([cb parallelRenderCommandEncoderWithDescriptor:makeRpd()] == nil);
+            assert([cb renderCommandEncoderWithDescriptor:makeRpd()] == nil);
+            assert(schedCount.load(std::memory_order_acquire) == 0u);
+            assert(compCount.load(std::memory_order_acquire) == 0u);
+
+            [penc endEncoding];
+            [penc endEncoding]; // Idempotent duplicate endEncoding
+            waitCompletedBounded(cb, 5);
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+            assert(cb.error == nil);
+            assert(schedCount.load(std::memory_order_acquire) == 1u);
+            assert(compCount.load(std::memory_order_acquire) == 1u);
+            lastGen = verifyLastBatch(lastGen, 1u, 1u);
+        }
+        {
+            // ARC dealloc auto-end after deferred commit
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            assert(cb != nil);
+            std::atomic<uint32_t> schedCount{0};
+            std::atomic<uint32_t> compCount{0};
+            std::atomic<uint32_t> *pSched = &schedCount;
+            std::atomic<uint32_t> *pComp = &compCount;
+            [cb addScheduledHandler:^(id<MTLCommandBuffer> b) {
+                (void)b;
+                pSched->fetch_add(1u, std::memory_order_acq_rel);
+            }];
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+                (void)b;
+                pComp->fetch_add(1u, std::memory_order_acq_rel);
+            }];
+            @autoreleasepool {
+                id<MTLParallelRenderCommandEncoder> penc = [cb parallelRenderCommandEncoderWithDescriptor:makeRpd()];
+                assert(penc != nil);
+                encodeDraw(penc, 1u);
+                [cb commit]; // Times out and defers while penc is alive
+                assert(cb.status < MTLCommandBufferStatusCommitted);
+                assert(compCount.load(std::memory_order_acquire) == 0u);
+                // Leaving autoreleasepool releases penc -> dealloc calls endEncoding -> deferred commit
+            }
+            waitCompletedBounded(cb, 5);
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+            assert(cb.error == nil);
+            assert(schedCount.load(std::memory_order_acquire) == 1u);
+            assert(compCount.load(std::memory_order_acquire) == 1u);
+            lastGen = verifyLastBatch(lastGen, 1u, 1u);
+        }
+
+        // Scenario H: Re-entrant bytesNoCopy deallocator ending penc2 when penc1 releases its replayed op blocks.
+        // Ops MUST be released outside _parallelReplayLock so penc2::endEncoding never self-deadlocks.
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            assert(cb != nil);
+            std::atomic<uint32_t> schedCount{0};
+            std::atomic<uint32_t> compCount{0};
+            std::atomic<bool> deallocEndedPenc2{false};
+            std::atomic<uint32_t> *pSched = &schedCount;
+            std::atomic<uint32_t> *pComp = &compCount;
+            std::atomic<bool> *pDeallocEndedPenc2 = &deallocEndedPenc2;
+            [cb addScheduledHandler:^(id<MTLCommandBuffer> b) {
+                (void)b;
+                pSched->fetch_add(1u, std::memory_order_acq_rel);
+            }];
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+                (void)b;
+                pComp->fetch_add(1u, std::memory_order_acq_rel);
+            }];
+
+            id<MTLParallelRenderCommandEncoder> penc1 = [cb parallelRenderCommandEncoderWithDescriptor:makeRpd()];
+            id<MTLParallelRenderCommandEncoder> penc2 = [cb parallelRenderCommandEncoderWithDescriptor:makeRpd()];
+            assert(penc1 != nil && penc2 != nil);
+            encodeDraw(penc2, 1u);
+
+            @autoreleasepool {
+                void *tmpPages = nullptr;
+                assert(posix_memalign(&tmpPages, 16384, 4096) == 0 && tmpPages != nullptr);
+                memset(tmpPages, 0, 4096);
+                id<MTLBuffer> reentrantIb = [dev newBufferWithBytesNoCopy:tmpPages
+                                                                   length:4096
+                                                                  options:MTLResourceStorageModeShared
+                                                              deallocator:^(void *ptr, NSUInteger len) {
+                                                                  (void)len;
+                                                                  free(ptr);
+                                                                  [penc2 endEncoding];
+                                                                  pDeallocEndedPenc2->store(true, std::memory_order_release);
+                                                              }];
+                assert(reentrantIb != nil);
+                id<MTLRenderCommandEncoder> sub1 = [penc1 renderCommandEncoder];
+                assert(sub1 != nil);
+                [sub1 setRenderPipelineState:p];
+                // Zero-count indexed draw returns early during replay without retaining reentrantIb on cb.
+                [sub1 drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                 indexCount:0
+                                  indexType:MTLIndexTypeUInt16
+                                indexBuffer:reentrantIb
+                          indexBufferOffset:0
+                              instanceCount:1
+                                 baseVertex:0
+                               baseInstance:0];
+                [sub1 endEncoding];
+                reentrantIb = nil;
+            }
+
+            dispatch_semaphore_t endDone = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                @autoreleasepool {
+                    [penc1 endEncoding];
+                }
+                dispatch_semaphore_signal(endDone);
+            });
+            assert(dispatch_semaphore_wait(endDone, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+            assert(deallocEndedPenc2.load(std::memory_order_acquire));
+            [cb commit];
+            waitCompletedBounded(cb, 5);
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+            assert(cb.error == nil);
+            assert(schedCount.load(std::memory_order_acquire) == 1u);
+            assert(compCount.load(std::memory_order_acquire) == 1u);
+            lastGen = verifyLastBatch(lastGen, 2u, 1u);
+        }
+
+        // Scenario I: Cross-CB queue FIFO ordering — a deferred-commit CB A MUST reserve its position in
+        // _enqueuedOrder so a subsequent CB B waiting on CB A's MTLSharedEvent never jumps ahead and deadlocks.
+        {
+            id<MTLSharedEvent> ev = [dev newSharedEvent];
+            assert(ev != nil);
+            id<MTLCommandBuffer> cbA = [q commandBuffer];
+            id<MTLCommandBuffer> cbB = [q commandBuffer];
+            assert(cbA != nil && cbB != nil);
+            std::atomic<uint32_t> compA{0};
+            std::atomic<uint32_t> compB{0};
+            std::atomic<uint32_t> *pCompA = &compA;
+            std::atomic<uint32_t> *pCompB = &compB;
+            [cbA addCompletedHandler:^(id<MTLCommandBuffer> b) {
+                (void)b;
+                pCompA->fetch_add(1u, std::memory_order_acq_rel);
+            }];
+            [cbB addCompletedHandler:^(id<MTLCommandBuffer> b) {
+                (void)b;
+                pCompB->fetch_add(1u, std::memory_order_acq_rel);
+            }];
+
+            id<MTLParallelRenderCommandEncoder> pencA = [cbA parallelRenderCommandEncoderWithDescriptor:makeRpd()];
+            assert(pencA != nil);
+            encodeDraw(pencA, 1u);
+            [cbA encodeSignalEvent:ev value:1];
+            [cbA commit]; // Times out at 250 ms and defers, preserving FIFO slot in _enqueuedOrder.
+
+            [cbB encodeWaitForEvent:ev value:1];
+            {
+                id<MTLParallelRenderCommandEncoder> pencB = [cbB parallelRenderCommandEncoderWithDescriptor:makeRpd()];
+                assert(pencB != nil);
+                encodeDraw(pencB, 1u);
+                [pencB endEncoding];
+            }
+            [cbB commit];
+            usleep(30000);
+            assert(compA.load(std::memory_order_acquire) == 0u);
+            assert(compB.load(std::memory_order_acquire) == 0u);
+
+            [pencA endEncoding];
+            waitCompletedBounded(cbA, 5);
+            waitCompletedBounded(cbB, 5);
+            assert(cbA.status == MTLCommandBufferStatusCompleted && cbA.error == nil);
+            assert(cbB.status == MTLCommandBufferStatusCompleted && cbB.error == nil);
+            assert(ev.signaledValue == 1);
+            assert(compA.load(std::memory_order_acquire) == 1u);
+            assert(compB.load(std::memory_order_acquire) == 1u);
+            lastGen = verifyLastBatch(lastGen, 1u, 1u);
+        }
+
+        // Scenario J: Overlapping serial render encoder + parallel encoder replay MUST NOT clobber the
+        // serial render encoder's _inRenderPass/_renderEncoderBusy state or trigger premature commit.
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            assert(cb != nil);
+            std::atomic<uint32_t> compCount{0};
+            std::atomic<uint32_t> *pComp = &compCount;
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+                (void)b;
+                pComp->fetch_add(1u, std::memory_order_acq_rel);
+            }];
+
+            id<MTLRenderCommandEncoder> serialEnc = [cb renderCommandEncoderWithDescriptor:makeRpd()];
+            id<MTLParallelRenderCommandEncoder> penc = [cb parallelRenderCommandEncoderWithDescriptor:makeRpd()];
+            assert(serialEnc != nil && penc != nil);
+            encodeDraw(penc, 1u);
+
+            dispatch_semaphore_t commitRet = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                @autoreleasepool {
+                    [cb commit]; // Defers immediately because serialEnc is open on another thread
+                    dispatch_semaphore_signal(commitRet);
+                }
+            });
+            assert(dispatch_semaphore_wait(commitRet, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+            assert(compCount.load(std::memory_order_acquire) == 0u);
+
+            // Ending penc while serialEnc is still open: replay is rejected without clobbering serialEnc.
+            [penc endEncoding];
+            usleep(30000);
+            assert(compCount.load(std::memory_order_acquire) == 0u);
+
+            [serialEnc endEncoding];
+            waitCompletedBounded(cb, 5);
+            assert(compCount.load(std::memory_order_acquire) == 1u);
+        }
+
+        printf("PASS: parallel render encoder commit protection (timeout, last-encoder end, queue order, reentrancy, and multi-committer races)\n");
     }
 }
+
 
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
