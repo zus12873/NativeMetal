@@ -7283,6 +7283,61 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             assert(getSubmitCount() == prevSubmits + 1ULL);
             lastGen = verifyLastBatch(lastGen, 1u, 1u);
         }
+        {
+            // H5 (R4-03): Real non-zero indexed draw on cbA whose bytesNoCopy deallocator synchronously
+            // calls [cbB waitUntilCompleted] on a SUBSEQUENT CB on the same serial completion queue.
+            // MUST NOT deadlock even when cbA and cbB share the serial completion queue / coalesce!
+            id<MTLCommandBuffer> cbA = [q commandBuffer];
+            id<MTLCommandBuffer> cbB = [q commandBuffer];
+            assert(cbA != nil && cbB != nil);
+            std::atomic<bool> deallocWaitedB{false};
+            std::atomic<bool> *pDeallocWaitedB = &deallocWaitedB;
+            dispatch_semaphore_t h5Done = dispatch_semaphore_create(0);
+            @autoreleasepool {
+                void *tmpPages = nullptr;
+                assert(posix_memalign(&tmpPages, 16384, 4096) == 0 && tmpPages != nullptr);
+                memset(tmpPages, 0, 4096);
+                id<MTLBuffer> crossIb = [dev newBufferWithBytesNoCopy:tmpPages
+                                                               length:4096
+                                                              options:MTLResourceStorageModeShared
+                                                          deallocator:^(void *ptr, NSUInteger len) {
+                                                              (void)len;
+                                                              free(ptr);
+                                                              [cbB waitUntilCompleted];
+                                                              pDeallocWaitedB->store(true, std::memory_order_release);
+                                                              dispatch_semaphore_signal(h5Done);
+                                                          }];
+                assert(crossIb != nil);
+                id<MTLRenderCommandEncoder> encA = [cbA renderCommandEncoderWithDescriptor:makeRpd()];
+                assert(encA != nil);
+                [encA setRenderPipelineState:p];
+                [encA drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                 indexCount:3
+                                  indexType:MTLIndexTypeUInt16
+                                indexBuffer:crossIb
+                          indexBufferOffset:0
+                              instanceCount:1
+                                 baseVertex:0
+                               baseInstance:0];
+                [encA endEncoding];
+                crossIb = nil;
+            }
+            {
+                id<MTLRenderCommandEncoder> encB = [cbB renderCommandEncoderWithDescriptor:makeRpd()];
+                assert(encB != nil);
+                [encB endEncoding];
+            }
+            runBounded(5, ^{
+                [cbA commit];
+                [cbB commit];
+            });
+            waitCompletedBounded(cbA, 5);
+            waitCompletedBounded(cbB, 5);
+            assert(dispatch_semaphore_wait(h5Done, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+            assert(deallocWaitedB.load(std::memory_order_acquire));
+            assert(cbA.status == MTLCommandBufferStatusCompleted && cbA.error == nil);
+            assert(cbB.status == MTLCommandBufferStatusCompleted && cbB.error == nil);
+        }
 
         // Scenario I1 (R3-03 + R2-04): Late-enqueued FIFO predecessor A with open parallel encoder + actual
         // buffer write to uboBuf (NO unsignaled event masking!), B encodes unaligned UBO BEFORE A enqueues,
@@ -7349,10 +7404,28 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             get_ivar_bytes(cbB, "_deferCommitTimeUboCopiesToSubmit", &bDeferredUbo, sizeof(bDeferredUbo));
             assert(bDeferredUbo == YES);
 
-            // R2-04: _waitForPendingSubmissions waits while cbA has _commitRequested == YES and cbB is committed behind it.
+            // Snapshot the deferred copy's destination slice so we can verify ACTUAL staged bytes (R4-04/Test I1).
+            Ivar ivUboB = class_getInstanceVariable(object_getClass(cbB), "_commitTimeUboCopies");
+            assert(ivUboB != nullptr);
+            NSArray *pendingCopiesB = (NSArray *)object_getIvar(cbB, ivUboB);
+            assert(pendingCopiesB != nil && pendingCopiesB.count == 1);
+            id copyRec = pendingCopiesB[0];
+            id dstBo = object_getIvar(copyRec, class_getInstanceVariable(object_getClass(copyRec), "_dstBo"));
+            uint64_t dstOff = 0ULL;
+            get_ivar_bytes(copyRec, "_dstOff", &dstOff, sizeof(dstOff));
+            NmV2ResourceInfo dstRes{};
+            get_ivar_bytes(dstBo, "_res", &dstRes, sizeof(dstRes));
+            assert(dstRes.cpu_ptr != nullptr);
+            // Simulate A's write completing on host mock transport BEFORE A replays/submits.
+            memset(uboBuf.contents, 0xA5, 64);
+
+            // R2-04 / R4-06: _waitForPendingSubmissions waits while cbA has _commitRequested == YES and cbB is committed behind it.
             dispatch_semaphore_t drainDone = dispatch_semaphore_create(0);
+            std::atomic<BOOL> drainResult{NO};
+            std::atomic<BOOL> *pDrainResult = &drainResult;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                ((void (*)(id, SEL))objc_msgSend)(q, sel_registerName("_waitForPendingSubmissions"));
+                const BOOL r = ((BOOL (*)(id, SEL))objc_msgSend)(q, sel_registerName("_waitForPendingSubmissions"));
+                pDrainResult->store(r, std::memory_order_release);
                 dispatch_semaphore_signal(drainDone);
             });
             assert(dispatch_semaphore_wait(drainDone, dispatch_time(DISPATCH_TIME_NOW, 40LL * NSEC_PER_MSEC)) != 0);
@@ -7361,20 +7434,86 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             // Ending pencA triggers cbA's deferred commit, then cbB runs its deferred UBO copy and submits strictly after cbA.
             runBounded(5, ^{ [pencA endEncoding]; });
             assert(dispatch_semaphore_wait(drainDone, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+            assert(drainResult.load(std::memory_order_acquire) == YES);
             waitCompletedBounded(cbA, 5);
             waitCompletedBounded(cbB, 5);
             assert(cbA.status == MTLCommandBufferStatusCompleted && cbA.error == nil);
             assert(cbB.status == MTLCommandBufferStatusCompleted && cbB.error == nil);
             get_ivar_bytes(cbB, "_deferCommitTimeUboCopiesToSubmit", &bDeferredUbo, sizeof(bDeferredUbo));
             assert(bDeferredUbo == NO);
+            // Verify ACTUAL staged UBO bytes reflect the post-A 0xA5 write (not stale 0x11)!
+            const uint8_t *stagedBytes = (const uint8_t *)dstRes.cpu_ptr + dstOff;
+            for (size_t bi = 0; bi < 60; ++bi) {
+                assert(stagedBytes[bi] == 0xA5);
+            }
             assert(compANs.load(std::memory_order_acquire) > 0ULL);
             assert(compBNs.load(std::memory_order_acquire) >= compANs.load(std::memory_order_acquire));
             assert(getSubmitCount() == prevSubmits + 2ULL);
             lastGen = verifyLastBatch(lastGen, 1u, 1u);
         }
         {
-            // Scenario I2 (R3-04): Uncommitted predecessor A (merely enqueued, _commitRequested == NO) ahead of
-            // committed B MUST NOT cause _waitForPendingSubmissions to hang indefinitely!
+            // Scenario I1b (R4-04): Predecessor A is ALREADY committed and executing/waiting on an event
+            // (no open parallel encoders); B encodes normal unaligned UBO BEFORE A enqueues, commits while
+            // A is waiting on event -> B MUST still defer UBO copy to submit time and stage post-A bytes!
+            id<MTLSharedEvent> ev = [dev newSharedEvent];
+            assert(ev != nil);
+            uint8_t uboRaw[128];
+            memset(uboRaw, 0x22, sizeof(uboRaw));
+            id<MTLBuffer> uboBuf = [dev newBufferWithBytes:uboRaw length:sizeof(uboRaw) options:MTLResourceStorageModeShared];
+            assert(uboBuf != nil);
+            id<MTLCommandBuffer> cbA = [q commandBuffer];
+            id<MTLCommandBuffer> cbB = [q commandBuffer];
+            assert(cbA != nil && cbB != nil);
+            // B encodes unaligned UBO BEFORE A enqueues.
+            {
+                id<MTLRenderCommandEncoder> encB = [cbB renderCommandEncoderWithDescriptor:makeRpd()];
+                assert(encB != nil);
+                [encB setRenderPipelineState:pUbo];
+                [encB setVertexBuffer:uboBuf offset:4 atIndex:0];
+                [encB drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                 indexCount:3
+                                  indexType:MTLIndexTypeUInt16
+                                indexBuffer:ib
+                          indexBufferOffset:0
+                              instanceCount:1
+                                 baseVertex:0
+                               baseInstance:0];
+                [encB endEncoding];
+            }
+            [cbA encodeWaitForEvent:ev value:1];
+            {
+                id<MTLBlitCommandEncoder> blitA = [cbA blitCommandEncoder];
+                [blitA fillBuffer:uboBuf range:NSMakeRange(0, 64) value:0x7E];
+                [blitA endEncoding];
+            }
+            runBounded(5, ^{ [cbA commit]; });
+            runBounded(5, ^{ [cbB commit]; });
+            BOOL bDeferredUbo = NO;
+            get_ivar_bytes(cbB, "_deferCommitTimeUboCopiesToSubmit", &bDeferredUbo, sizeof(bDeferredUbo));
+            assert(bDeferredUbo == YES);
+            Ivar ivUboB = class_getInstanceVariable(object_getClass(cbB), "_commitTimeUboCopies");
+            NSArray *pendingCopiesB = (NSArray *)object_getIvar(cbB, ivUboB);
+            assert(pendingCopiesB != nil && pendingCopiesB.count == 1);
+            id copyRec = pendingCopiesB[0];
+            id dstBo = object_getIvar(copyRec, class_getInstanceVariable(object_getClass(copyRec), "_dstBo"));
+            uint64_t dstOff = 0ULL;
+            get_ivar_bytes(copyRec, "_dstOff", &dstOff, sizeof(dstOff));
+            NmV2ResourceInfo dstRes{};
+            get_ivar_bytes(dstBo, "_res", &dstRes, sizeof(dstRes));
+            // Update buffer contents before signaling event to simulate A's GPU write.
+            memset(uboBuf.contents, 0x7E, 64);
+            ev.signaledValue = 1;
+            waitCompletedBounded(cbA, 5);
+            waitCompletedBounded(cbB, 5);
+            assert(cbA.status == MTLCommandBufferStatusCompleted && cbB.status == MTLCommandBufferStatusCompleted);
+            const uint8_t *stagedBytes = (const uint8_t *)dstRes.cpu_ptr + dstOff;
+            for (size_t bi = 0; bi < 60; ++bi) {
+                assert(stagedBytes[bi] == 0x7E);
+            }
+        }
+        {
+            // Scenario I2 (R3-04 / R4-06): Uncommitted predecessor A (merely enqueued, _commitRequested == NO) ahead of
+            // committed B MUST NOT hang _waitForPendingSubmissions, AND drain must explicitly report NO (not drained)!
             const uint64_t prevSubmits = getSubmitCount();
             id<MTLCommandBuffer> cbA = [q commandBuffer];
             id<MTLCommandBuffer> cbB = [q commandBuffer];
@@ -7385,10 +7524,13 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                 [encB endEncoding];
             }
             runBounded(5, ^{ [cbB commit]; });
-            // Must return immediately (not hang waiting for uncommitted cbA)!
+            std::atomic<BOOL> earlyDrainOk{YES};
+            std::atomic<BOOL> *pEarlyDrainOk = &earlyDrainOk;
             runBounded(5, ^{
-                ((void (*)(id, SEL))objc_msgSend)(q, sel_registerName("_waitForPendingSubmissions"));
+                const BOOL r = ((BOOL (*)(id, SEL))objc_msgSend)(q, sel_registerName("_waitForPendingSubmissions"));
+                pEarlyDrainOk->store(r, std::memory_order_release);
             });
+            assert(earlyDrainOk.load(std::memory_order_acquire) == NO);
             runBounded(5, ^{ [cbA commit]; });
             waitCompletedBounded(cbA, 5);
             waitCompletedBounded(cbB, 5);
@@ -7396,45 +7538,40 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             assert(getSubmitCount() >= prevSubmits + 1ULL);
         }
         {
-            // Scenario I3 (R3-05): Capture CB (_hasDirectCaptureWrite = YES) behind a background thread's
-            // deferred-commit predecessor A preserves synchronous delivery in -commit, while a same-thread
-            // uncommitted predecessor does not self-deadlock.
+            // Scenario I3 (R4-01): Same-thread capture CB (_hasDirectCaptureWrite = YES) committed behind
+            // predecessor A with an open parallel encoder P MUST NOT self-deadlock when the SAME thread
+            // ends P after [cbB commit] returns!
             const uint64_t prevSubmits = getSubmitCount();
             id<MTLCommandBuffer> cbA = [q commandBuffer];
             id<MTLCommandBuffer> cbB = [q commandBuffer];
             assert(cbA != nil && cbB != nil);
-            id<MTLParallelRenderCommandEncoder> pencA = [cbA parallelRenderCommandEncoderWithDescriptor:makeRpd()];
-            assert(pencA != nil);
-            encodeDraw(pencA, 1u);
-            runBounded(5, ^{ [cbA commit]; }); // A has _commitRequested == YES (deferred on pencA).
-
             {
                 id<MTLRenderCommandEncoder> encB = [cbB renderCommandEncoderWithDescriptor:makeRpd()];
                 [encB endEncoding];
             }
             BOOL capFlag = YES;
             set_ivar_bytes(cbB, "_hasDirectCaptureWrite", &capFlag, sizeof(capFlag));
-            dispatch_semaphore_t capCommitDone = dispatch_semaphore_create(0);
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                [cbB commit];
-                dispatch_semaphore_signal(capCommitDone);
+            runBounded(5, ^{
+                id<MTLParallelRenderCommandEncoder> pencA = [cbA parallelRenderCommandEncoderWithDescriptor:makeRpd()];
+                assert(pencA != nil);
+                encodeDraw(pencA, 1u);
+                [cbA commit]; // Times out at 250 ms and defers.
+                [cbB commit]; // Same thread commits capture CB B -> MUST NOT deadlock!
+                [pencA endEncoding]; // Same thread now ends P, unblocking A and B.
             });
-            // Capture commit MUST still be waiting for A + B to schedule (preserving capture delivery guarantee).
-            assert(dispatch_semaphore_wait(capCommitDone, dispatch_time(DISPATCH_TIME_NOW, 40LL * NSEC_PER_MSEC)) != 0);
-            runBounded(5, ^{ [pencA endEncoding]; });
-            assert(dispatch_semaphore_wait(capCommitDone, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
             waitCompletedBounded(cbA, 5);
             waitCompletedBounded(cbB, 5);
             assert(cbA.status == MTLCommandBufferStatusCompleted && cbB.status == MTLCommandBufferStatusCompleted);
             assert(getSubmitCount() == prevSubmits + 2ULL);
         }
         {
-            // Scenario K (R3-06 + queue baseline): Cross-thread open blit/compute encoder defers commit cleanly
-            // until endEncoding (closing TOCTOU window), and queue _openParallelEncodersAtomic returns to 0.
+            // Scenario K (R3-06 + R4-07): Cross-thread open blit AND compute encoders defer commit cleanly
+            // until endEncoding, and multiple same-thread non-render encoders (E1 + E2, ending E2 first)
+            // preserve E1 ownership so same-thread auto-close never deadlocks!
             const uint64_t prevSubmits = getSubmitCount();
             id<MTLCommandBuffer> cb = [q commandBuffer];
             assert(cb != nil);
-            dispatch_semaphore_t blitOpen = dispatch_semaphore_create(0);
+            dispatch_semaphore_t encOpen = dispatch_semaphore_create(0);
             dispatch_semaphore_t allowEnd = dispatch_semaphore_create(0);
             dispatch_semaphore_t workerDone = dispatch_semaphore_create(0);
             std::atomic<uint32_t> compCount{0};
@@ -7446,15 +7583,17 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 @autoreleasepool {
                     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                    assert(blit != nil);
+                    id<MTLComputeCommandEncoder> comp = [cb computeCommandEncoder];
+                    assert(blit != nil && comp != nil);
                     [blit fillBuffer:ib range:NSMakeRange(0, 16) value:0];
-                    dispatch_semaphore_signal(blitOpen);
+                    dispatch_semaphore_signal(encOpen);
                     assert(dispatch_semaphore_wait(allowEnd, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+                    [comp endEncoding];
                     [blit endEncoding];
                 }
                 dispatch_semaphore_signal(workerDone);
             });
-            assert(dispatch_semaphore_wait(blitOpen, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
+            assert(dispatch_semaphore_wait(encOpen, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
             runBounded(5, ^{ [cb commit]; });
             usleep(30000);
             assert(compCount.load(std::memory_order_acquire) == 0u);
@@ -7467,10 +7606,21 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             assert(compCount.load(std::memory_order_acquire) == 1u);
             assert(getSubmitCount() == prevSubmits + 1ULL);
 
-            // Explicit baseline check: queue _openParallelEncodersAtomic == 0 after all scenarios.
-            uint32_t openParCnt = 99u;
-            get_ivar_bytes(q, "_openParallelEncodersAtomic", &openParCnt, sizeof(openParCnt));
-            assert(openParCnt == 0u);
+            // R4-07 multi-encoder same-thread ownership: create E1 (blit) + E2 (compute), end E2 first,
+            // then commit on the SAME thread without ending E1 -> E1 must auto-close cleanly without hanging!
+            id<MTLCommandBuffer> cbMulti = [q commandBuffer];
+            assert(cbMulti != nil);
+            runBounded(5, ^{
+                id<MTLBlitCommandEncoder> e1 = [cbMulti blitCommandEncoder];
+                id<MTLComputeCommandEncoder> e2 = [cbMulti computeCommandEncoder];
+                assert(e1 != nil && e2 != nil);
+                [e1 fillBuffer:ib range:NSMakeRange(0, 16) value:0];
+                [e2 endEncoding];
+                [cbMulti commit];
+                [cbMulti waitUntilCompleted];
+                [e1 endEncoding];
+            });
+            assert(cbMulti.status == MTLCommandBufferStatusCompleted && cbMulti.error == nil);
         }
 
         // Scenario J: Overlapping serial render encoder + parallel encoder replay MUST NOT clobber the
@@ -7503,6 +7653,13 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             waitCompletedBounded(cb, 5);
             assert(cb.status == MTLCommandBufferStatusError);
             assert(compCount.load(std::memory_order_acquire) == 1u);
+        }
+
+        // Explicit final baseline check: queue _openParallelEncodersAtomic == 0 after ALL scenarios (including J).
+        {
+            uint32_t openParCnt = 99u;
+            get_ivar_bytes(q, "_openParallelEncodersAtomic", &openParCnt, sizeof(openParCnt));
+            assert(openParCnt == 0u);
         }
 
         printf("PASS: parallel render encoder commit protection (timeout, last-encoder end, queue order, reentrancy, and multi-committer races)\n");

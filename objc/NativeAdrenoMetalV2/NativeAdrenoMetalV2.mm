@@ -12525,7 +12525,7 @@ struct NMV2ThreadPtrScope {
 - (BOOL)_isOnSubmitQueue;
 - (void)_takeOverReadyOnSubmitQueueUpTo:(NMV2CommandBuffer *)targetCb;
 - (void)_drainSubmitWorker;
-- (void)_waitForPendingSubmissions;
+- (BOOL)_waitForPendingSubmissions;
 @end
 
 @interface NMV2PendingEventOp : NSObject {
@@ -12882,11 +12882,10 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint32_t _activeParallelEncCount;
     uint32_t _openParallelEncCount; // guarded by NMV2_LOCK(self); blocks commit until parallel replay finishes
     uint32_t _openNonRenderEncCount; // guarded by NMV2_LOCK(self); tracks active public blit/compute encoders
-    __weak id _activeNonRenderEncoder;
-    pthread_t _nonRenderOwnerThread;
-    BOOL _hasNonRenderOwnerThread;
+    NSMutableArray *_openNonRenderEncBoxes; // R4-07: per-encoder raw ptr + owner thread + weak ref (never loaded under lock in endEncoding)
     BOOL _deferCommitTimeUboCopiesToSubmit;
     BOOL _wsExternalUpdatePending;
+    BOOL _retainedReleased; // R4-03: set after async release of retiredToRecycle/droppedRetained finishes
     NSLock *_parallelReplayLock;    // serializes concurrent parallel encoder replay on this CB
     BOOL _activeEncoderOwnerValid;
     pthread_t _activeEncoderOwnerThread;
@@ -12984,6 +12983,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
 - (void)_runCommitTimeUboCopies;
 - (void)_runCommitTimeUboCopiesForSubmit:(BOOL)forSubmit;
 - (void)_endActiveNonRenderEncoder:(id)enc;
+- (void)_markRetainedReleased;
 - (void)_completeWithWaitCode:(int32_t)wrc
                  fenceRetired:(BOOL)fenceRetired
                   deviceState:(NMV2DeviceState *)capturedState
@@ -13022,6 +13022,16 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     BOOL zeroInit,
     __unsafe_unretained NMV2TransientBO **outChunk,
     uint64_t *outOffset);
+
+@interface NMV2OpenNonRenderEncBox : NSObject {
+@public
+    uintptr_t _ptr;
+    pthread_t _ownerThread;
+    __weak id _enc;
+}
+@end
+@implementation NMV2OpenNonRenderEncBox
+@end
 
 @interface NMV2BlitCommandEncoder : NMV2Object <MTLBlitCommandEncoder> {
 @public
@@ -24496,14 +24506,25 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
         if (pred == cb) break;
         if (pred && !pred->_committedFlag) {
             BOOL predCommitReq = NO;
+            BOOL predHasOpenParallel = NO;
             BOOL predSameThread = NO;
             NMV2_LOCK(pred) {
                 predCommitReq = pred->_commitRequested;
+                predHasOpenParallel = (pred->_openParallelEncCount > 0u);
                 predSameThread =
-                    (pred->_hasRenderPassOwnerThread && pthread_equal(pred->_renderPassOwnerThread, pthread_self())) ||
-                    (pred->_hasNonRenderOwnerThread && pthread_equal(pred->_nonRenderOwnerThread, pthread_self()));
+                    (pred->_hasRenderPassOwnerThread && pthread_equal(pred->_renderPassOwnerThread, pthread_self()));
+                if (!predSameThread && pred->_openNonRenderEncBoxes) {
+                    for (NMV2OpenNonRenderEncBox *box in pred->_openNonRenderEncBoxes) {
+                        if (pthread_equal(box->_ownerThread, pthread_self())) {
+                            predSameThread = YES;
+                            break;
+                        }
+                    }
+                }
             }
-            if (!predCommitReq || predSameThread) {
+            // R4-01: Never synchronously wait behind a predecessor with an open parallel encoder
+            // (which has no fixed owner thread until replay) or an uncommitted/same-thread predecessor.
+            if (!predCommitReq || predHasOpenParallel || predSameThread) {
                 safe = NO;
                 break;
             }
@@ -24541,8 +24562,9 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
             }
         }
         const BOOL hasOpenParallel = (_openParallelEncodersAtomic.load(std::memory_order_acquire) > 0u);
-        if (hasUncommittedPred || hasOpenParallel ||
-            (hasArgbufUboPatches && (hasAnyPred || _submitExecuting || _readyToSubmit.count > 0))) {
+        // R4-04: Both normal _commitTimeUboCopies and argbuf UBO patches must defer to submit time
+        // whenever ANY earlier FIFO predecessor exists (uncommitted, enqueued, ready, or executing).
+        if (hasUncommittedPred || hasOpenParallel || hasAnyPred || _submitExecuting || _readyToSubmit.count > 0) {
             deferUboToSubmit = YES;
         }
         [_queueCond unlock];
@@ -25026,53 +25048,62 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     }
     return cb;
 }
-- (void)_waitForPendingSubmissions {
-    if ([self _isOnSubmitQueue]) return;
-    NSDate *enqueuedDeadline = nil;
+- (BOOL)_waitForPendingSubmissions {
+    if ([self _isOnSubmitQueue]) return YES;
+    BOOL drainedAll = YES;
     [_queueCond lock];
     for (;;) {
         BOOL waitOnEnqueued = NO;
+        BOOL unprogressableBlocked = NO;
         if (_enqueuedOrder.count > 0) {
             NMV2CommandBuffer *head = _enqueuedOrder[0];
             BOOL hasCommittedBehind = NO;
+            BOOL hasWsExtUpdateBehind = NO;
             for (NMV2CommandBuffer *queuedCb in _enqueuedOrder) {
                 if (queuedCb && queuedCb->_committedFlag) {
                     hasCommittedBehind = YES;
-                    break;
+                    if (queuedCb->_wsExternalUpdatePending) {
+                        hasWsExtUpdateBehind = YES;
+                    }
                 }
             }
             if (hasCommittedBehind && head && !head->_committedFlag) {
                 BOOL headProgressing = NO;
                 NMV2_LOCK(head) {
-                    const BOOL sameThreadOwner =
-                        (head->_hasRenderPassOwnerThread && pthread_equal(head->_renderPassOwnerThread, pthread_self())) ||
-                        (head->_hasNonRenderOwnerThread && pthread_equal(head->_nonRenderOwnerThread, pthread_self()));
+                    BOOL sameThreadOwner =
+                        (head->_hasRenderPassOwnerThread && pthread_equal(head->_renderPassOwnerThread, pthread_self()));
+                    if (!sameThreadOwner && head->_openNonRenderEncBoxes) {
+                        for (NMV2OpenNonRenderEncBox *box in head->_openNonRenderEncBoxes) {
+                            if (pthread_equal(box->_ownerThread, pthread_self())) {
+                                sameThreadOwner = YES;
+                                break;
+                            }
+                        }
+                    }
                     headProgressing = (head->_commitRequested && !sameThreadOwner);
                 }
                 if (headProgressing) {
                     waitOnEnqueued = YES;
+                } else {
+                    unprogressableBlocked = YES;
+                    if (hasWsExtUpdateBehind) {
+                        nm_v2_diag_logf("ws finishExternalUpdate drain: committed frame CB blocked behind uncommitted/same-thread FIFO head");
+                    }
                 }
             }
         }
         if (!_submitExecuting && _readyToSubmit.count == 0 && !waitOnEnqueued) {
+            if (unprogressableBlocked) {
+                drainedAll = NO;
+            }
             break;
         }
         _queueCondWaiters += 1u;
-        if (!_submitExecuting && _readyToSubmit.count == 0 && waitOnEnqueued) {
-            if (!enqueuedDeadline) {
-                enqueuedDeadline = [NSDate dateWithTimeIntervalSinceNow:0.5];
-            }
-            const BOOL signaled = [_queueCond waitUntilDate:enqueuedDeadline];
-            _queueCondWaiters -= 1u;
-            if (!signaled) {
-                break;
-            }
-        } else {
-            [_queueCond wait];
-            _queueCondWaiters -= 1u;
-        }
+        [_queueCond wait];
+        _queueCondWaiters -= 1u;
     }
     [_queueCond unlock];
+    return drainedAll;
 }
 - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
 - (void)setQosLevel:(NSUInteger)level { (void)level; }
@@ -25099,7 +25130,7 @@ static void nm_v2_ws_drain_pending_submits(void) {
     }
     os_unfair_lock_unlock(&gNmWsQueuesLock);
     for (NMV2CommandQueue *q in queues) {
-        [q _waitForPendingSubmissions];
+        (void)[q _waitForPendingSubmissions];
     }
 }
 
@@ -25298,6 +25329,9 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     }
 }
 - (void)_markSubmitDoneWithQueue:(dispatch_queue_t)cbQ {
+    NMV2_LOCK(self) {
+        _wsExternalUpdatePending = NO;
+    }
     [_waitCond lock];
     _resolvedCallbackQueuePtr = (__bridge const void *)cbQ;
     _submitDone = YES;
@@ -25324,6 +25358,12 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     [_waitCond lock];
     _completionStatePublished = YES;
     _completedHandlersDone = YES;
+    if (_waitCondWaiters > 0u) [_waitCond broadcast];
+    [_waitCond unlock];
+}
+- (void)_markRetainedReleased {
+    [_waitCond lock];
+    _retainedReleased = YES;
     if (_waitCondWaiters > 0u) [_waitCond broadcast];
     [_waitCond unlock];
 }
@@ -27041,15 +27081,6 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     // completedHandlers (for normal retirement this happens strictly after `nm_v2_wait_fence == NM_V2_OK`;
     // on 5s timeout/error, resources are quarantined above and callers observe `MTLCommandBufferStatusError`).
     [self _markCompletionStatePublished];
-    // R3-02: Release retired/dropped objects strictly AFTER `_markCompletionStatePublished` while
-    // marking `tNMV2ActiveCompletedCB = self`, so a user bytesNoCopy deallocator calling
-    // `[cb waitUntilCompleted]` observes `reentrant && _completionStatePublished` and returns
-    // immediately without deadlocking, while external waiters still observe dealloc before return.
-    {
-        NMV2ThreadPtrScope cbScope(&tNMV2ActiveCompletedCB, (__bridge const void *)self);
-        retiredToRecycle = nil;
-        droppedRetained = nil;
-    }
     BOOL deferUntilSchedFinishes = NO;
     dispatch_queue_t cbQ = nil;
     NMV2_LOCK(self) {
@@ -27061,6 +27092,30 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
     if (!deferUntilSchedFinishes) {
         [self _startCompletedDeliveryOnQueue:cbQ];
+    }
+    // R4-03: Hand off final release of retiredToRecycle/droppedRetained to an independent concurrent
+    // worker so user bytesNoCopy deallocators NEVER block the serial _completionQueue (preventing
+    // cross-CB deadlocks for both coalesced and separate CBs). External waitUntilCompleted callers
+    // wait for _completedHandlersDone && _retainedReleased, while deallocators calling
+    // [self waitUntilCompleted] observe tNMV2ActiveCompletedCB == self && _completionStatePublished.
+    if (retiredToRecycle.count > 0 || droppedRetained.count > 0) {
+        NSMutableArray *toRelease = [[NSMutableArray alloc] initWithCapacity:retiredToRecycle.count + droppedRetained.count];
+        if (retiredToRecycle.count > 0) [toRelease addObjectsFromArray:retiredToRecycle];
+        if (droppedRetained.count > 0) [toRelease addObjectsFromArray:droppedRetained];
+        retiredToRecycle = nil;
+        droppedRetained = nil;
+        NMV2CommandBuffer *cbRef = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                NMV2ThreadPtrScope cbScope(&tNMV2ActiveCompletedCB, (__bridge const void *)cbRef);
+                [toRelease removeAllObjects];
+            }
+            [cbRef _markRetainedReleased];
+        });
+    } else {
+        retiredToRecycle = nil;
+        droppedRetained = nil;
+        [self _markRetainedReleased];
     }
 }
 - (void)_executeCommitOnSubmitQueue {
@@ -27086,19 +27141,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     BOOL allSubmittedFencesRetired = YES;
     BOOL tailReservationsHeld = NO;
     uint64_t tailDirectLeaseId = 0ULL;
-
-    BOOL runDeferredCommitUbos = NO;
-    NMV2_LOCK(self) {
-        if (_deferCommitTimeUboCopiesToSubmit) {
-            _deferCommitTimeUboCopiesToSubmit = NO;
-            runDeferredCommitUbos = YES;
-        }
-    }
-    if (runDeferredCommitUbos) {
-        [self _runCommitTimeUboCopiesForSubmit:YES];
-    }
+    BOOL hasDeferredCommitUbos = NO;
 
     NMV2_LOCK(self) {
+        hasDeferredCommitUbos = _deferCommitTimeUboCopiesToSubmit;
         _kernelStartTime = nm_v2_uptime_sec();
         hasExistingError = (_error != nil);
         waits = [_pendingEventWaits copy];
@@ -27170,6 +27216,20 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         const uint64_t now = nm_v2_uptime_ns();
         return (now < sharedWaitDeadlineNs) ? (sharedWaitDeadlineNs - now) : 1ULL;
     };
+
+    // R4-05: If this CB has split segments AND deferred commit-time UBO copies/argbuf patches,
+    // run them AFTER leading event waits so cross-queue writes signaled by those events are visible.
+    if (!hasExistingError && hasDeferredCommitUbos && segs.count > 0) {
+        NMV2_LOCK(self) { _deferCommitTimeUboCopiesToSubmit = NO; }
+        hasDeferredCommitUbos = NO;
+        [self _runCommitTimeUboCopiesForSubmit:YES];
+        NMV2_LOCK(self) {
+            if (_error != nil) {
+                hasExistingError = YES;
+                commitRc = (int32_t)_error.code;
+            }
+        }
+    }
 
     // D2-P0.3 / D2-P0.4 / #510: Execute any earlier ordered segments (split GPU batches, mid-CB
     // event waits, and deferred CPU blit fallbacks) strictly in program order BEFORE committing tail.
@@ -27457,6 +27517,30 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                         if (!_error) _error = prepErr ?: nm_make_error(commitRc, @"tail batch shadow upload failed");
                     }
                 }
+            }
+        }
+    }
+
+    // R4-05: For tail-only CBs (segs.count == 0), run deferred commit-time UBO copies/argbuf patches
+    // strictly AFTER leading event waits, earlier segments, and shadow reservation acquisition.
+    if (!hasExistingError && hasDeferredCommitUbos) {
+        NMV2_LOCK(self) { _deferCommitTimeUboCopiesToSubmit = NO; }
+        hasDeferredCommitUbos = NO;
+        [self _runCommitTimeUboCopiesForSubmit:YES];
+        NMV2_LOCK(self) {
+            if (_error != nil) {
+                hasExistingError = YES;
+                commitRc = (int32_t)_error.code;
+            }
+        }
+        if (hasExistingError) {
+            if (tailDirectLeaseId != 0ULL) {
+                [st _endInFlightDirectLease:tailDirectLeaseId fenceRetired:YES];
+                tailDirectLeaseId = 0ULL;
+            }
+            if (tailReservationsHeld) {
+                [st _releaseShadowReservationsForEntries:mergedTailShadowSyncs];
+                tailReservationsHeld = NO;
             }
         }
     }
@@ -28107,26 +28191,51 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             }
             return checkedTokHeap.insert(tok).second;
         };
-        auto ensureResCpuReadable = [&](const NmV2ResourceInfo &r) {
-            if (r.token_id == 0ULL || !tpSt || !tpSt->_dev) return;
-            if (!markChecked(r.token_id)) return;
-            if (nm_v2_resource_is_self_gpu_dirty(tpSt->_dev, r.token_id, r.token_generation,
-                                                  r.token_kind, r.token_flags) != 0) {
-                if (nm_v2_resource_wait_idle(tpSt->_dev, r.token_id, r.token_generation, r.token_kind,
-                                              r.token_flags, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
-                    (void)nm_v2_resource_prepare_cpu_read(
-                        tpSt->_dev, r.token_id, r.token_generation,
-                        r.token_kind, r.token_flags);
+        auto isAlreadyChecked = [&](uint64_t tok) -> bool {
+            for (uint32_t i = 0u; i < checkedTokCount; ++i) {
+                if (checkedTokStack[i] == tok) return true;
+            }
+            return checkedTokHeap.find(tok) != checkedTokHeap.end();
+        };
+        auto ensureResCpuReadable = [&](const NmV2ResourceInfo &r) -> BOOL {
+            if (r.token_id == 0ULL || !tpSt || !tpSt->_dev) return YES;
+            if (isAlreadyChecked(r.token_id)) return YES;
+            // R4-05: Use alias-aware nm_v2_resource_is_gpu_dirty and propagate wait/prepare failures
+            // without marking the token clean or continuing to memcpy stale data.
+            if (nm_v2_resource_is_gpu_dirty(tpSt->_dev, r.token_id, r.token_generation,
+                                            r.token_kind, r.token_flags) != 0) {
+                const int32_t wrc = nm_v2_resource_wait_idle(tpSt->_dev, r.token_id, r.token_generation,
+                                                             r.token_kind, r.token_flags,
+                                                             nm_v2_fence_wait_timeout_ns());
+                if (wrc != NM_V2_OK) {
+                    NMV2_LOCK(self) {
+                        if (!_error) {
+                            _error = nm_make_error(wrc, @"commit-time UBO source wait_idle failed");
+                        }
+                    }
+                    return NO;
+                }
+                const int32_t prc = nm_v2_resource_prepare_cpu_read(tpSt->_dev, r.token_id, r.token_generation,
+                                                                    r.token_kind, r.token_flags);
+                if (prc != NM_V2_OK) {
+                    NMV2_LOCK(self) {
+                        if (!_error) {
+                            _error = nm_make_error(prc, @"commit-time UBO source prepare_cpu_read failed");
+                        }
+                    }
+                    return NO;
                 }
             }
+            (void)markChecked(r.token_id);
+            return YES;
         };
-        auto ensureCpuReadable = [&](NMV2Buffer *b) {
-            if (!b) return;
-            ensureResCpuReadable(b->_res);
+        auto ensureCpuReadable = [&](NMV2Buffer *b) -> BOOL {
+            if (!b) return YES;
+            return ensureResCpuReadable(b->_res);
         };
-        auto ensureTransientCpuReadable = [&](NMV2TransientBO *b) {
-            if (!b) return;
-            ensureResCpuReadable(b->_res);
+        auto ensureTransientCpuReadable = [&](NMV2TransientBO *b) -> BOOL {
+            if (!b) return YES;
+            return ensureResCpuReadable(b->_res);
         };
         // Deduplicate kernel BO lease pinning (`nm_v2_batch_use_resource`) per (batch, token_id) so
         // every target BO referenced via a promoted Tier-2 argbuf descriptor stays mapped in the GPU
@@ -28240,7 +28349,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             if (!staged || !staged->_res.cpu_ptr || staged->_res.gpu_va == 0ULL) return NO;
             // Always synchronize GPU-dirty sources on CPU instead of prepending an unbarriered
             // CP_MEMCPY into the batch (draws read `staged` via ldc without draw-level hazard tracking).
-            ensureResCpuReadable(live.res);
+            if (!ensureResCpuReadable(live.res)) return NO;
             BOOL copied = NO;
             {
                 os_unfair_lock_lock(&tpSt->_bufVaMapLock);
@@ -28288,8 +28397,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             NmV2CommandBatch *patchBatch = p.batch ? p.batch : _batch;
             uint32_t *dstDesc = reinterpret_cast<uint32_t *>(
                 (uint8_t *)p.descPool->_res.cpu_ptr + p.dstDescByteOff);
-            if (p.buf) ensureCpuReadable(p.buf);
-            else ensureTransientCpuReadable(p.tbuf);
+            const BOOL srcOk = p.buf ? ensureCpuReadable(p.buf) : ensureTransientCpuReadable(p.tbuf);
+            if (!srcOk) continue;
             const uint8_t *srcBase = p.buf
                 ? (const uint8_t *)p.buf->_res.cpu_ptr
                 : (p.tbuf ? (const uint8_t *)p.tbuf->_res.cpu_ptr : nullptr);
@@ -28301,8 +28410,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 memcpy(&va, srcBase + p.bufOff + p.fieldOff, sizeof(va));
             }
             if (va != 0ULL && p.hasDyn) {
-                if (p.dynBuf) ensureCpuReadable(p.dynBuf);
-                else ensureTransientCpuReadable(p.dynTBuf);
+                const BOOL dynOk = p.dynBuf ? ensureCpuReadable(p.dynBuf) : ensureTransientCpuReadable(p.dynTBuf);
+                if (!dynOk) continue;
                 const uint8_t *dBase = p.dynBuf
                     ? (const uint8_t *)p.dynBuf->_res.cpu_ptr
                     : (p.dynTBuf ? (const uint8_t *)p.dynTBuf->_res.cpu_ptr : nullptr);
@@ -28430,8 +28539,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     flushDirectPatches();
                 }
                 curPatchBatch = patchBatch;
-                if (p.buf) ensureCpuReadable(p.buf);
-                else ensureTransientCpuReadable(p.tbuf);
+                const BOOL srcOk = p.buf ? ensureCpuReadable(p.buf) : ensureTransientCpuReadable(p.tbuf);
+                if (!srcOk) continue;
                 const uint8_t *srcBase = p.buf
                     ? (const uint8_t *)p.buf->_res.cpu_ptr
                     : (p.tbuf ? (const uint8_t *)p.tbuf->_res.cpu_ptr : nullptr);
@@ -28443,8 +28552,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     memcpy(&va, srcBase + p.bufOff + p.fieldOff, sizeof(va));
                 }
                 if (va != 0ULL && p.hasDyn) {
-                    if (p.dynBuf) ensureCpuReadable(p.dynBuf);
-                    else ensureTransientCpuReadable(p.dynTBuf);
+                    const BOOL dynOk = p.dynBuf ? ensureCpuReadable(p.dynBuf) : ensureTransientCpuReadable(p.dynTBuf);
+                    if (!dynOk) continue;
                     const uint8_t *dBase = p.dynBuf
                         ? (const uint8_t *)p.dynBuf->_res.cpu_ptr
                         : (p.dynTBuf ? (const uint8_t *)p.dynTBuf->_res.cpu_ptr : nullptr);
@@ -28601,14 +28710,21 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
 }
 - (void)_endActiveNonRenderEncoder:(id)enc {
+    const uintptr_t selfPtr = (uintptr_t)(__bridge void *)enc;
     BOOL triggerDeferredCommit = NO;
     NMV2_LOCK(self) {
         if (_openNonRenderEncCount > 0u) {
             _openNonRenderEncCount -= 1u;
         }
-        if (_activeNonRenderEncoder == enc || _openNonRenderEncCount == 0u) {
-            _activeNonRenderEncoder = nil;
-            _hasNonRenderOwnerThread = NO;
+        // R4-07: Erase by raw uintptr_t identity — NEVER load weak _enc inside NMV2_LOCK(self).
+        if (_openNonRenderEncBoxes) {
+            for (NSUInteger i = _openNonRenderEncBoxes.count; i > 0; --i) {
+                NMV2OpenNonRenderEncBox *box = _openNonRenderEncBoxes[i - 1];
+                if (box->_ptr == selfPtr) {
+                    [_openNonRenderEncBoxes removeObjectAtIndex:(i - 1)];
+                    break;
+                }
+            }
         }
         if (_openNonRenderEncCount == 0u && _openParallelEncCount == 0u &&
             !_inRenderPass && !_renderEncoderBusy &&
@@ -28721,14 +28837,18 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             }
             if (!_inRenderPass && !_renderEncoderBusy) {
                 if (_openNonRenderEncCount > 0u) {
-                    const BOOL sameThreadNonRender =
-                        (_openNonRenderEncCount == 1u && _hasNonRenderOwnerThread &&
-                         pthread_equal(pthread_self(), _nonRenderOwnerThread));
-                    if (sameThreadNonRender) {
-                        __strong id nrEnc = _activeNonRenderEncoder;
-                        if (nrEnc) {
-                            sameThreadEnc = (NMV2RenderCommandEncoder *)nrEnc;
-                        } else {
+                    // R4-07: Inspect per-encoder box list; load weak ref directly into outer
+                    // sameThreadEnc (so ARC releases it strictly OUTSIDE NMV2_LOCK(self)).
+                    NMV2OpenNonRenderEncBox *sameThreadBox = nil;
+                    for (NMV2OpenNonRenderEncBox *box in _openNonRenderEncBoxes) {
+                        if (pthread_equal(box->_ownerThread, pthread_self())) {
+                            sameThreadBox = box;
+                            break;
+                        }
+                    }
+                    if (sameThreadBox) {
+                        sameThreadEnc = (NMV2RenderCommandEncoder *)sameThreadBox->_enc;
+                        if (!sameThreadEnc) {
                             hasCrossThreadPass = YES;
                         }
                     } else {
@@ -29213,7 +29333,7 @@ caw_wait_submitted:
             if (_gpuFenceRetired || _completionStatePublished) {
                 break;
             }
-        } else if (reentrant ? _completionStatePublished : _completedHandlersDone) {
+        } else if (reentrant ? _completionStatePublished : (_completedHandlersDone && _retainedReleased)) {
             break;
         }
         if (st && st->_dev && !onPresentQ && !reentrant) {
@@ -29274,6 +29394,10 @@ caw_wait_submitted:
     NMV2BlitCommandEncoder *enc = [[NMV2BlitCommandEncoder alloc] init];
     enc->_endedAtomic.store(true, std::memory_order_relaxed);
     enc->_tracksOpenEnc = NO;
+    NMV2OpenNonRenderEncBox *box = [[NMV2OpenNonRenderEncBox alloc] init];
+    box->_ptr = (uintptr_t)(__bridge void *)enc;
+    box->_ownerThread = pthread_self();
+    box->_enc = enc;
     BOOL rejected = NO;
     NMV2_LOCK(self) {
         if (_status >= MTLCommandBufferStatusCommitted || _committedFlag ||
@@ -29285,9 +29409,8 @@ caw_wait_submitted:
             enc->_tracksOpenEnc = YES;
             enc->_endedAtomic.store(false, std::memory_order_relaxed);
             _openNonRenderEncCount += 1u;
-            _activeNonRenderEncoder = enc;
-            _nonRenderOwnerThread = pthread_self();
-            _hasNonRenderOwnerThread = YES;
+            if (!_openNonRenderEncBoxes) _openNonRenderEncBoxes = [[NSMutableArray alloc] init];
+            [_openNonRenderEncBoxes addObject:box];
         }
     }
     if (rejected) {
@@ -29326,6 +29449,10 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
     enc->_csBindlessDirty = YES;
     enc->_endedAtomic.store(true, std::memory_order_relaxed);
     enc->_tracksOpenEnc = NO;
+    NMV2OpenNonRenderEncBox *box = [[NMV2OpenNonRenderEncBox alloc] init];
+    box->_ptr = (uintptr_t)(__bridge void *)enc;
+    box->_ownerThread = pthread_self();
+    box->_enc = enc;
     BOOL rejected = NO;
     NMV2_LOCK(self) {
         if (_status >= MTLCommandBufferStatusCommitted || _committedFlag ||
@@ -29337,9 +29464,8 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
             enc->_tracksOpenEnc = YES;
             enc->_endedAtomic.store(false, std::memory_order_relaxed);
             _openNonRenderEncCount += 1u;
-            _activeNonRenderEncoder = enc;
-            _nonRenderOwnerThread = pthread_self();
-            _hasNonRenderOwnerThread = YES;
+            if (!_openNonRenderEncBoxes) _openNonRenderEncBoxes = [[NSMutableArray alloc] init];
+            [_openNonRenderEncBoxes addObject:box];
             if (dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _batch) {
                 (void)nm_v2_batch_set_compute_concurrent(_batch, 1u);
             }
@@ -39690,6 +39816,13 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     if (_ended || !op) return;
     [_ops addObject:[op copy]];
 }
+- (void)_detachOpsTo:(NSMutableArray *)outOps {
+    NSMutableArray<void (^)(NMV2RenderCommandEncoder *)> *ops = _ops;
+    _ops = nil;
+    if (ops && outOps) {
+        [outOps addObject:ops];
+    }
+}
 - (void)_replayInto:(NMV2RenderCommandEncoder *)enc detachOpsTo:(NSMutableArray *)outOps {
     if (!enc) return;
     NSMutableArray<void (^)(NMV2RenderCommandEncoder *)> *ops = _ops;
@@ -40196,66 +40329,83 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     }
 }
 - (void)endEncoding {
-    NSArray<NMV2DeferredRenderCommandEncoder *> *subs = nil;
+    // R4-02 & R4-08: Declare AsyncOpReleaseGuard FIRST so it ALWAYS destroys LAST on both normal
+    // exit AND exception unwind (strictly after ReplayLockGuard and ParallelEncGuard), and mutates
+    // the array in-place via removeAllObjects on the worker so the caller thread NEVER drops user ops.
+    struct AsyncOpReleaseGuard {
+        NSMutableArray *ops = nil;
+        NSMutableArray<NMV2DeferredRenderCommandEncoder *> *subs = nil;
+        ~AsyncOpReleaseGuard() {
+            if (subs) {
+                if (!ops && subs.count > 0) {
+                    ops = [[NSMutableArray alloc] initWithCapacity:subs.count];
+                }
+                for (NMV2DeferredRenderCommandEncoder *sub in subs) {
+                    [sub _detachOpsTo:ops];
+                }
+                [subs removeAllObjects];
+                subs = nil;
+            }
+            if (ops.count > 0) {
+                NSMutableArray *toRelease = ops;
+                ops = nil;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    @autoreleasepool {
+                        [toRelease removeAllObjects];
+                    }
+                });
+            }
+        }
+    } asyncRelease;
+
     MTLRenderPassDescriptor *desc = nil;
     NMV2CommandBuffer *cb = nil;
     NMV2_LOCK_RAW(_lock) {
         if (_ended) return;
         _ended = YES;
-        subs = [_subEncoders copy];
-        [_subEncoders removeAllObjects];
+        // Non-throwing pointer swap (no copy allocation before ParallelEncGuard is armed!).
+        asyncRelease.subs = _subEncoders;
+        _subEncoders = nil;
         desc = _descriptor;
         cb = _cmdBuf;
     }
-    if (!cb || !desc) {
-        if (cb) [cb _endActiveParallelEncoder];
-        return;
-    }
-    NSMutableArray *deferredReleaseOps = [[NSMutableArray alloc] initWithCapacity:subs.count];
-    {
-        struct ParallelEncGuard {
-            NMV2CommandBuffer *cb;
-            ~ParallelEncGuard() { [cb _endActiveParallelEncoder]; }
-        } guard{cb};
-        NSLock *replayLock = cb->_parallelReplayLock;
-        [replayLock lock];
-        struct ReplayLockGuard {
-            NSLock *lock;
-            ~ReplayLockGuard() { [lock unlock]; }
-        } lockGuard{replayLock};
-        NMV2RenderCommandEncoder *realEnc =
-            (NMV2RenderCommandEncoder *)[cb _renderCommandEncoderWithDescriptor:desc forParallelReplay:YES];
-        if (realEnc) {
+    if (!cb) return;
+    // Arm ParallelEncGuard IMMEDIATELY after _ended = YES so no subsequent allocation or op
+    // exception can ever leak _openParallelEncCount / _openParallelEncodersAtomic.
+    struct ParallelEncGuard {
+        NMV2CommandBuffer *cb;
+        ~ParallelEncGuard() { [cb _endActiveParallelEncoder]; }
+    } guard{cb};
+    if (!desc) return;
+    asyncRelease.ops = [[NSMutableArray alloc] initWithCapacity:asyncRelease.subs.count];
+    NSLock *replayLock = cb->_parallelReplayLock;
+    [replayLock lock];
+    struct ReplayLockGuard {
+        NSLock *lock;
+        ~ReplayLockGuard() { [lock unlock]; }
+    } lockGuard{replayLock};
+    NMV2RenderCommandEncoder *realEnc =
+        (NMV2RenderCommandEncoder *)[cb _renderCommandEncoderWithDescriptor:desc forParallelReplay:YES];
+    if (realEnc) {
+        @try {
             NSUInteger idx = 0;
-            for (NMV2DeferredRenderCommandEncoder *sub in subs) {
+            for (NMV2DeferredRenderCommandEncoder *sub in asyncRelease.subs) {
                 if (idx > 0) {
                     [realEnc _resetSubEncoderState];
                 }
-                [sub _replayInto:realEnc detachOpsTo:deferredReleaseOps];
+                [sub _replayInto:realEnc detachOpsTo:asyncRelease.ops];
                 ++idx;
             }
-            [realEnc endEncoding];
-        }
-    }
-    // R3-01: Both _parallelReplayLock AND _endActiveParallelEncoder (plus any deferred commit)
-    // have completed. Hand off final release of captured op blocks and sub-encoders to an
-    // independent concurrent worker so even a NON-LAST parallel encoder whose user bytesNoCopy
-    // deallocator synchronously calls [cb waitUntilCompleted] never blocks the thread that
-    // still needs to end remaining parallel encoders on cb (while preserving H1 reentrancy).
-    if (deferredReleaseOps.count > 0 || subs.count > 0) {
-        NSMutableArray *releaseOps = deferredReleaseOps;
-        NSArray *releaseSubs = subs;
-        deferredReleaseOps = nil;
-        subs = nil;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            @autoreleasepool {
-                [releaseOps removeAllObjects];
-                (void)releaseSubs;
+        } @catch (id ex) {
+            NMV2_LOCK(cb) {
+                if (!cb->_error) {
+                    cb->_error = nm_make_error(NM_V2_ERR_BACKEND, @"parallel render encoder replay threw exception");
+                }
             }
-        });
-    } else {
-        deferredReleaseOps = nil;
-        subs = nil;
+            [realEnc endEncoding];
+            @throw ex;
+        }
+        [realEnc endEncoding];
     }
 }
 - (void)dealloc {
