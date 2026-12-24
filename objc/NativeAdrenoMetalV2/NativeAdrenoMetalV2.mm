@@ -10839,10 +10839,12 @@ static void nm_v2_register_spi_protocols(void);
     uint64_t _volatileSinceNs;
     uint64_t _purgedAllocBytes;
     uint32_t _childViewPinCount;
-    // R8-03: Strong per-slot refs for targets written into this buffer via MTLArgumentEncoder,
-    // keeping indirect targets alive across deferred sub-encoder replay until CB completion.
+    // R9-02: Weak per-slot target identity table (strongToWeakObjectsMapTable) written via
+    // MTLArgumentEncoder. Never forms A->B->A retain cycles and never drops the last strong ref
+    // while holding _argbufTargetLock; live targets are snapshotted into CB _preretainedIndirectObjects!
     os_unfair_lock _argbufTargetLock;
-    NSMutableDictionary<NSNumber *, id> *_argbufBoundTargets;
+    std::atomic<bool> _hasArgbufBoundTargets;
+    NSMapTable<NSNumber *, NMV2Buffer *> *_argbufBoundTargets;
     std::atomic<uint64_t> _purgeGen;
     BOOL _backingPurged;
     BOOL _isArgumentBuffer;
@@ -12859,6 +12861,8 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint8_t _commitRegState;          // #510 F7: 0=NotStarted, 1=Registering, 2=Registered (guarded by _waitCond)
     NSMutableArray *_retainedObjects;
     uintptr_t _retainedRecent[64];
+    os_unfair_lock _preretainLock;
+    NSMutableArray *_preretainedIndirectObjects;
     id _videoLease;
     BOOL _hasMultiPlaneSurface;
     BOOL _inlineSafeWaitsAtCommit;
@@ -13027,9 +13031,10 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
 - (void)_retainCommitTimeArgbufTargets;
 - (BOOL)_waitUntilScheduledWithTimeoutSeconds:(double)timeoutSec;
 - (void)_waitForActiveEncodersBeforeCommitWithDeadlineNs:(uint64_t)deadlineNs hasDeadline:(BOOL)hasDeadline;
+- (void)_ensureSubmittedIfOnSubmitQueueWithDeadlineNs:(uint64_t)deadlineNs hasDeadline:(BOOL)hasDeadline;
+- (void)_preretainIndirectObject:(id)obj;
 - (void)_endActiveParallelEncoderWithPtr:(uintptr_t)encPtr;
 - (BOOL)_endActiveParallelEncoderWithPtrReturningTrigger:(uintptr_t)encPtr;
-- (void)_failCommitPrepWithException;
 - (void)_endActiveNonRenderEncoder:(id)enc;
 - (void)_markRetainedReleased;
 - (void)_beginAsyncOpRelease;
@@ -13325,6 +13330,25 @@ static inline void nm_v2_cb_retain_fast(__unsafe_unretained NMV2CommandBuffer *c
         }
         if (srf && IOSurfaceGetPlaneCount(srf) >= 2) {
             cb->_hasMultiPlaneSurface = YES;
+        }
+    }
+    static Class const sBufClsArg = [NMV2Buffer class];
+    if (__builtin_expect(object_getClass(obj) == sBufClsArg, 0)) {
+        NMV2Buffer *ab = (NMV2Buffer *)obj;
+        if (__builtin_expect(ab->_hasArgbufBoundTargets.load(std::memory_order_acquire), 0)) {
+            NSMutableArray *snap = nil;
+            os_unfair_lock_lock(&ab->_argbufTargetLock);
+            if (ab->_argbufBoundTargets.count > 0) {
+                snap = [[NSMutableArray alloc] initWithCapacity:ab->_argbufBoundTargets.count];
+                for (NSNumber *k in ab->_argbufBoundTargets) {
+                    NMV2Buffer *t = [ab->_argbufBoundTargets objectForKey:k];
+                    if (t) [snap addObject:t];
+                }
+            }
+            os_unfair_lock_unlock(&ab->_argbufTargetLock);
+            for (id t in snap) {
+                [cb _preretainIndirectObject:t];
+            }
         }
     }
 }
@@ -22592,15 +22616,16 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
     [self setArgumentBuffer:argumentBuffer offset:(startOffset + arrayElement * _encodedLength)];
 }
 
-- (void)_writeHandle:(uint64_t)word expectedKind:(uint32_t)kind atIndex:(NSUInteger)index {
-    if (!_argBuffer || !_argBasePtr || index > UINT32_MAX) return;
+- (BOOL)_writeHandle:(uint64_t)word expectedKind:(uint32_t)kind atIndex:(NSUInteger)index {
+    if (!_argBuffer || !_argBasePtr || index > UINT32_MAX) return NO;
     auto it = _slotMap.find((uint32_t)index);
-    if (it == _slotMap.end()) return;
+    if (it == _slotMap.end()) return NO;
     const NMV2ArgBufSlotEntry &s = it->second;
-    if (s.kind != kind || s.byte_size != 8u) return;
-    if ((NSUInteger)s.byte_offset > _encodedLength || 8u > _encodedLength - (NSUInteger)s.byte_offset) return;
+    if (s.kind != kind || s.byte_size != 8u) return NO;
+    if ((NSUInteger)s.byte_offset > _encodedLength || 8u > _encodedLength - (NSUInteger)s.byte_offset) return NO;
     memcpy(_argBasePtr + s.byte_offset, &word, sizeof(word));
     (void)[_argBuffer contents];
+    return YES;
 }
 
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
@@ -22620,14 +22645,16 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
         }
     }
     if (!buffer) {
-        [self _writeHandle:0ULL expectedKind:kNMV2ArgBufBuffer atIndex:index];
-        if (_argBuffer) {
+        if ([self _writeHandle:0ULL expectedKind:kNMV2ArgBufBuffer atIndex:index] && _argBuffer) {
             auto it = _slotMap.find((uint32_t)index);
             if (it != _slotMap.end()) {
                 NSNumber *slotKey = @(_argOffset + (NSUInteger)it->second.byte_offset);
+                id oldRef = nil;
                 os_unfair_lock_lock(&_argBuffer->_argbufTargetLock);
+                oldRef = [_argBuffer->_argbufBoundTargets objectForKey:slotKey];
                 [_argBuffer->_argbufBoundTargets removeObjectForKey:slotKey];
                 os_unfair_lock_unlock(&_argBuffer->_argbufTargetLock);
+                (void)oldRef; oldRef = nil; // release strictly outside _argbufTargetLock
             }
         }
         return;
@@ -22635,17 +22662,28 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
     if (![(id)buffer isKindOfClass:[NMV2Buffer class]]) return;
     NMV2Buffer *nb = (NMV2Buffer *)buffer;
     if (offset > nb->_length) return;
-    [self _writeHandle:(nb->_res.gpu_va + (uint64_t)offset) expectedKind:kNMV2ArgBufBuffer atIndex:index];
-    if (_argBuffer && nb != _argBuffer) {
+    if (![self _writeHandle:(nb->_res.gpu_va + (uint64_t)offset) expectedKind:kNMV2ArgBufBuffer atIndex:index]) {
+        return;
+    }
+    if (_argBuffer) {
         auto it = _slotMap.find((uint32_t)index);
         if (it != _slotMap.end()) {
             NSNumber *slotKey = @(_argOffset + (NSUInteger)it->second.byte_offset);
+            id oldRef = nil;
             os_unfair_lock_lock(&_argBuffer->_argbufTargetLock);
-            if (!_argBuffer->_argbufBoundTargets) {
-                _argBuffer->_argbufBoundTargets = [[NSMutableDictionary alloc] init];
+            if (nb == _argBuffer) {
+                oldRef = [_argBuffer->_argbufBoundTargets objectForKey:slotKey];
+                [_argBuffer->_argbufBoundTargets removeObjectForKey:slotKey];
+            } else {
+                if (!_argBuffer->_argbufBoundTargets) {
+                    _argBuffer->_argbufBoundTargets = [NSMapTable strongToWeakObjectsMapTable];
+                }
+                oldRef = [_argBuffer->_argbufBoundTargets objectForKey:slotKey];
+                [_argBuffer->_argbufBoundTargets setObject:nb forKey:slotKey];
+                _argBuffer->_hasArgbufBoundTargets.store(true, std::memory_order_release);
             }
-            _argBuffer->_argbufBoundTargets[slotKey] = nb;
             os_unfair_lock_unlock(&_argBuffer->_argbufTargetLock);
+            (void)oldRef; oldRef = nil; // release strictly outside _argbufTargetLock
         }
     }
 }
@@ -24726,6 +24764,8 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
         NSCondition *c;
         BOOL locked;
         explicit QueueCondGuard(NSCondition *cond) noexcept : c(cond), locked(YES) { [c lock]; }
+        QueueCondGuard(const QueueCondGuard &) = delete;
+        QueueCondGuard &operator=(const QueueCondGuard &) = delete;
         void unlock() noexcept { if (locked) { locked = NO; [c unlock]; } }
         ~QueueCondGuard() noexcept { unlock(); }
     } qCondGuard(_queueCond);
@@ -24797,7 +24837,6 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
             }
         }
         if (deferredForOpenPass) {
-            [_queueCond unlock];
             return NO;
         }
         if (!cb->_enqueuedInQueue) {
@@ -27187,6 +27226,17 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         // Quarantine ALL _retainedObjects on NMV2DeviceState (no retain cycle with `_backendBox`;
         // on device teardown, each unretired root/buffer transfers its back-pointer-free IOSurface
         // or host deallocator to `_backendBox` until kernel connection close!).
+        NSMutableArray *preRetained = nil;
+        os_unfair_lock_lock(&_preretainLock);
+        if (_preretainedIndirectObjects.count > 0) {
+            preRetained = _preretainedIndirectObjects;
+            _preretainedIndirectObjects = nil;
+        }
+        os_unfair_lock_unlock(&_preretainLock);
+        if (preRetained.count > 0) {
+            [_retainedObjects addObjectsFromArray:preRetained];
+            preRetained = nil;
+        }
         if (!fenceRetired) {
             if (_retainedObjects.count > 0) {
                 toQuarantine = [_retainedObjects copy];
@@ -27899,6 +27949,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             _curBatchDeferredUboCopies = nil;
         }
     }
+    // R9-03: Preserve any real hardware fence immediately upon submission, BEFORE capture wait,
+    // so a capture timeout NEVER loses _fenceValue or permanently faults direct IOSurface leases!
+    if (submittedFence != 0ULL) {
+        NMV2_LOCK(self) {
+            _fenceValue = submittedFence;
+        }
+    }
     // R8-06: Wait for synchronous capture fence BEFORE publishing MTLCommandBufferStatusScheduled
     // or invoking cbScheduled, and never overwrite an already-recorded timeout/error status!
     if (__builtin_expect(hasDirectCaptureWrite && !hasAnyPresent &&
@@ -28376,10 +28433,25 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 // Fill the unaligned-UBO staging slices reserved while encoding with the source bytes as they are now,
 // so CPU writes made after the draw was encoded but before -commit reach the GPU (Metal shared-storage
 // semantics). Runs on the committing thread before the command buffer can be submitted.
+- (void)_preretainIndirectObject:(id)obj {
+    if (!obj) return;
+    // R9-01: Dedicated indirect-target retention array under _preretainLock — completely disjoint
+    // from the encoding thread's _retainedObjects / _retainedRecent fast cache!
+    os_unfair_lock_lock(&_preretainLock);
+    if (!_retainedReleased && _status < MTLCommandBufferStatusCompleted) {
+        if (!_preretainedIndirectObjects) {
+            _preretainedIndirectObjects = [[NSMutableArray alloc] init];
+        }
+        [_preretainedIndirectObjects addObject:obj];
+    }
+    os_unfair_lock_unlock(&_preretainLock);
+}
 - (void)_retainCommitTimeArgbufTargets {
     NMV2DeviceState *tpSt = _deviceState ? _deviceState : nm_v2_state(_device);
     if (!tpSt) return;
     std::vector<uint64_t> candidateVas;
+    NSMutableArray<NMV2Buffer *> *patchArgBufs = nil;
+    BOOL skipRawByteScan = NO;
     auto readBufBytes = [&](NMV2Buffer *b, NMV2TransientBO *tb, uint64_t off, void *dst, size_t n) -> BOOL {
         const uint8_t *basePtr = nullptr;
         uint64_t totalLen = 0ULL;
@@ -28404,21 +28476,34 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     };
     auto collectFromPatch = [&](NMV2Buffer *argBuf, NMV2TransientBO *argTBuf, uint64_t bufOff, uint32_t fieldOff,
                                 uint8_t hasDyn, NMV2Buffer *dynBuf, NMV2TransientBO *dynTBuf, uint64_t dynBufOff, uint32_t dynFieldOff) {
+        if (argBuf && argBuf->_hasArgbufBoundTargets.load(std::memory_order_acquire)) {
+            if (!patchArgBufs) patchArgBufs = [[NSMutableArray alloc] init];
+            if ([patchArgBufs indexOfObjectIdenticalTo:argBuf] == NSNotFound) {
+                [patchArgBufs addObject:argBuf];
+            }
+        }
+        if (skipRawByteScan) return;
         uint64_t va = 0ULL;
         if (!readBufBytes(argBuf, argTBuf, bufOff + (uint64_t)fieldOff, &va, sizeof(uint64_t)) || va == 0ULL) return;
-        // R8-03: Apply dynOff when present so overlapping views resolve to the exact VA+dynOff owner!
+        // R9-05: When dynamic offset is required, only emit VA if dynOff is actually readable and does not overflow!
         if (hasDyn) {
             uint32_t dynOff = 0u;
-            if (readBufBytes(dynBuf, dynTBuf, dynBufOff + (uint64_t)dynFieldOff, &dynOff, sizeof(uint32_t))) {
-                if (va <= UINT64_MAX - (uint64_t)dynOff) {
-                    va += (uint64_t)dynOff;
-                }
+            if (!readBufBytes(dynBuf, dynTBuf, dynBufOff + (uint64_t)dynFieldOff, &dynOff, sizeof(uint32_t))) {
+                return;
             }
+            if (va > UINT64_MAX - (uint64_t)dynOff) {
+                return;
+            }
+            va += (uint64_t)dynOff;
         }
         candidateVas.push_back(va);
     };
     NMV2_LOCK(self) {
         if (_status >= MTLCommandBufferStatusCompleted || _retainedReleased) return;
+        // R9-06: Never perform unsynchronized raw-byte memcpy ahead of event waits, segments, or shadow syncs!
+        skipRawByteScan = (_hasEventWaits || _pendingEventWaits.count > 0 || _segments.count > 0 ||
+                           _curBatchShadowSyncs.count > 0 || !_curBatchDirectAccesses.empty() ||
+                           _hasShadowAtCommit);
         for (const auto &p : _commitTimeTpPtrPatches) {
             collectFromPatch(p.buf, p.tbuf, p.bufOff, p.fieldOff, p.hasDyn, p.dynBuf, p.dynTBuf, p.dynBufOff, p.dynFieldOff);
         }
@@ -28434,6 +28519,21 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             }
         }
     }
+    for (NMV2Buffer *ab in patchArgBufs) {
+        NSMutableArray *snap = nil;
+        os_unfair_lock_lock(&ab->_argbufTargetLock);
+        if (ab->_argbufBoundTargets.count > 0) {
+            snap = [[NSMutableArray alloc] initWithCapacity:ab->_argbufBoundTargets.count];
+            for (NSNumber *k in ab->_argbufBoundTargets) {
+                NMV2Buffer *t = [ab->_argbufBoundTargets objectForKey:k];
+                if (t) [snap addObject:t];
+            }
+        }
+        os_unfair_lock_unlock(&ab->_argbufTargetLock);
+        for (id t in snap) {
+            [self _preretainIndirectObject:t];
+        }
+    }
     if (candidateVas.empty()) return;
     std::vector<NMV2Buffer *> ownersToRetain;
     ownersToRetain.reserve(candidateVas.size());
@@ -28444,27 +28544,28 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             ~UnfairLockGuard() noexcept { os_unfair_lock_unlock(lock); }
         } vaGuard(&tpSt->_bufVaMapLock);
         for (uint64_t va : candidateVas) {
+            NMV2Buffer *bestOwner = nil;
+            uint64_t bestRemain = 0ULL;
             auto vit = tpSt->_bufVaMap.upper_bound(va);
             while (vit != tpSt->_bufVaMap.begin()) {
                 --vit;
                 if (va >= vit->first && va < vit->second.endVa && vit->second.res.token_id != 0ULL) {
                     NMV2Buffer *strongOwner = vit->second.owner;
-                    if (strongOwner) {
-                        ownersToRetain.push_back(strongOwner);
-                        break;
+                    const uint64_t rem = vit->second.endVa - va;
+                    if (strongOwner && rem > bestRemain) {
+                        bestOwner = strongOwner;
+                        bestRemain = rem;
                     }
                 }
+                if (va - vit->first > (2ULL << 30u)) break;
+            }
+            if (bestOwner) {
+                ownersToRetain.push_back(bestOwner);
             }
         }
     }
-    if (ownersToRetain.empty()) return;
-    // R8-02: Synchronize _retainedObjects updates under NMV2_LOCK(self) and refuse re-adding after completion/release!
-    NMV2_LOCK(self) {
-        if (_status < MTLCommandBufferStatusCompleted && !_retainedReleased && _retainedObjects) {
-            for (NMV2Buffer *owner : ownersToRetain) {
-                nm_v2_cb_retain_fast(self, owner);
-            }
-        }
+    for (NMV2Buffer *owner : ownersToRetain) {
+        [self _preretainIndirectObject:owner];
     }
 }
 - (void)_runCommitTimeUboCopies {
@@ -28609,6 +28710,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             if (!inserted) return it->second;
             if (tpSt && va != 0ULL) {
                 NMV2Buffer *strongOwner = nil;
+                uint64_t bestRemain = 0ULL;
                 os_unfair_lock_lock(&tpSt->_bufVaMapLock);
                 auto vit = tpSt->_bufVaMap.upper_bound(va);
                 while (vit != tpSt->_bufVaMap.begin()) {
@@ -28616,24 +28718,26 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     if (va >= vit->first && va < vit->second.endVa && vit->second.res.token_id != 0ULL) {
                         NMV2Buffer *cand = vit->second.owner;
                         if (!cand) {
-                            // Target NMV2Buffer already entered -dealloc: treat VA as unmapped!
                             continue;
                         }
-                        strongOwner = cand;
-                        it->second.found = YES;
-                        it->second.hasCpu = (vit->second.cpuPtr != nullptr);
-                        it->second.remain = vit->second.endVa - va;
-                        it->second.srcOff = va - vit->first;
-                        it->second.res = vit->second.res;
-                        break;
+                        const uint64_t rem = vit->second.endVa - va;
+                        // R9-05: Among overlapping views (e.g. shared noCopy root), prefer longest valid range!
+                        if (!strongOwner || rem > bestRemain) {
+                            strongOwner = cand;
+                            bestRemain = rem;
+                            it->second.found = YES;
+                            it->second.hasCpu = (vit->second.cpuPtr != nullptr);
+                            it->second.remain = rem;
+                            it->second.srcOff = va - vit->first;
+                            it->second.res = vit->second.res;
+                        }
                     }
-                    // Entries are sorted by base VA; stop scanning if far below (max buffer <= 2 GiB).
                     if (va - vit->first > (2ULL << 30u)) break;
                 }
                 os_unfair_lock_unlock(&tpSt->_bufVaMapLock);
                 if (strongOwner) {
                     it->second.owner = strongOwner;
-                    nm_v2_cb_retain_fast(self, strongOwner);
+                    [self _preretainIndirectObject:strongOwner];
                 }
             }
             return it->second;
@@ -28757,9 +28861,19 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 if (dBase && p.dynBufOff <= dSize && (uint64_t)p.dynFieldOff + 4ULL <= dSize - p.dynBufOff) {
                     uint32_t dynOff = 0u;
                     memcpy(&dynOff, dBase + p.dynBufOff + p.dynFieldOff, sizeof(dynOff));
-                    va += (uint64_t)dynOff;
+                    if (va > UINT64_MAX - (uint64_t)dynOff) {
+                        va = 0ULL;
+                        NMV2_LOCK(self) {
+                            if (!_error) _error = nm_make_error(NM_V2_ERR_BACKEND, @"commit-time argbuf TP dynOff overflow");
+                        }
+                    } else {
+                        va += (uint64_t)dynOff;
+                    }
                 } else {
                     va = 0ULL;
+                    NMV2_LOCK(self) {
+                        if (!_error) _error = nm_make_error(NM_V2_ERR_BACKEND, @"commit-time argbuf TP dynOff unreadable or OOB");
+                    }
                 }
             }
             if (p.isSsbo == 3u) {
@@ -28844,6 +28958,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 const uint64_t uboBytes = std::min<uint64_t>(live.remain, kMaxUboBytes);
                 if (nm_a740_pack_ubo_descriptor(va, uboBytes, dstDesc) != NM_EMIT_OK) {
                     memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
+                    NMV2_LOCK(self) {
+                        if (!_error) _error = nm_make_error(NM_V2_ERR_BACKEND, @"commit-time argbuf TP UBO descriptor pack failed");
+                    }
                 }
             } else {
                 // For 4B/8B-aligned Metal constant sub-allocations (`(va & 0xF) != 0`), minimally stage
@@ -28915,9 +29032,20 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     if (dBase && p.dynBufOff <= dSize && (uint64_t)p.dynFieldOff + 4ULL <= dSize - p.dynBufOff) {
                         uint32_t dynOff = 0u;
                         memcpy(&dynOff, dBase + p.dynBufOff + p.dynFieldOff, sizeof(dynOff));
+                        if (va > UINT64_MAX - (uint64_t)dynOff) {
+                            va = 0ULL;
+                            NMV2_LOCK(self) {
+                                if (!_error) _error = nm_make_error(NM_V2_ERR_BACKEND, @"commit-time argbuf direct UBO dynOff overflow");
+                            }
+                            continue;
+                        }
                         va += (uint64_t)dynOff;
                     } else {
                         va = 0ULL;
+                        NMV2_LOCK(self) {
+                            if (!_error) _error = nm_make_error(NM_V2_ERR_BACKEND, @"commit-time argbuf direct UBO dynOff unreadable or OOB");
+                        }
+                        continue;
                     }
                 }
                 NmV2ShaderUboPatch outP{};
@@ -29048,20 +29176,17 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     _activeEncoderTotalAtomic.store(_activeRenderEncCount + _activeParallelEncCount, std::memory_order_release);
     [_waitCond unlock];
 }
-- (void)_endActiveParallelEncoder {
-    [self _endActiveParallelEncoderWithPtr:0u];
-}
 - (BOOL)_endActiveParallelEncoderWithPtrReturningTrigger:(uintptr_t)encPtr {
+    // R9-13: Require valid non-zero encoder identity; never decrement without matching owner!
+    if (encPtr == 0u) return NO;
     BOOL triggerDeferredCommit = NO;
-    BOOL matched = (encPtr == 0u);
+    BOOL matched = NO;
     NMV2_LOCK(self) {
-        if (encPtr != 0u) {
-            for (auto it = _openParallelOwners.begin(); it != _openParallelOwners.end(); ++it) {
-                if (it->first == encPtr) {
-                    _openParallelOwners.erase(it);
-                    matched = YES;
-                    break;
-                }
+        for (auto it = _openParallelOwners.begin(); it != _openParallelOwners.end(); ++it) {
+            if (it->first == encPtr) {
+                _openParallelOwners.erase(it);
+                matched = YES;
+                break;
             }
         }
         // R8-01: Strictly idempotent by encoder identity — never double-decrement counts!
@@ -29097,118 +29222,6 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 - (void)_endActiveParallelEncoderWithPtr:(uintptr_t)encPtr {
     if ([self _endActiveParallelEncoderWithPtrReturningTrigger:encPtr]) {
         [self _commitDeferredAfterRenderPass];
-    }
-}
-- (void)_failCommitPrepWithException {
-    // R8-04: Complete exception terminal path under _queueCond: removes self, advances any subsequent
-    // committed FIFO CBs into _readyToSubmit + schedules submit worker, finishes shadow writes,
-    // delivers real scheduled/completed handlers, and releases retained resources asynchronously!
-    BOOL needFinish = NO;
-    NMV2CommandQueue *q = _queue;
-    if (q) {
-        [q->_queueCond lock];
-    }
-    NMV2_LOCK(self) {
-        if (!_committedFlag) {
-            _committedFlag = YES;
-            _committedAtomic.store(true, std::memory_order_release);
-            _status = MTLCommandBufferStatusError;
-            _wsExternalUpdatePending = NO;
-            if (!_error) {
-                _error = nm_make_error(NM_V2_ERR_BACKEND, @"command buffer commit preparation failed");
-            }
-            needFinish = YES;
-        }
-    }
-    if (q) {
-        if (needFinish) {
-            if (_enqueuedInQueue) {
-                [q->_enqueuedOrder removeObjectIdenticalTo:self];
-                _enqueuedInQueue = NO;
-            }
-            [q->_readyToSubmit removeObjectIdenticalTo:self];
-            // Advance continuous committed prefix behind self so subsequent CBs never stall!
-            while (q->_enqueuedOrder.count > 0) {
-                NMV2CommandBuffer *head = q->_enqueuedOrder[0];
-                if (!head->_committedFlag) break;
-                [q->_enqueuedOrder removeObjectAtIndex:0];
-                if (!head->_queuedForSubmit) {
-                    head->_queuedForSubmit = YES;
-                    head->_submitSeq = ++q->_issuedSubmitSeq;
-                    [q->_readyToSubmit addObject:head];
-                    q->_pendingSubmitCount += 1u;
-                    if (head->_waitFlagAtCommit) {
-                        q->_pendingEventWaitSubmitCount += 1u;
-                    }
-                }
-            }
-            if (!q->_submitExecuting && !q->_submitWorkerDispatched && q->_readyToSubmit.count > 0) {
-                [q _scheduleSubmitDrainLocked];
-            }
-            if (q->_queueCondWaiters > 0u) [q->_queueCond broadcast];
-        }
-        [q->_queueCond unlock];
-    }
-    if (!needFinish) return;
-    NSArray<NMV2IoSurfaceShadowRoot *> *shadowRoots = nil;
-    uint64_t directWriteId = 0ULL;
-    NSMutableArray *toRelease = nil;
-    dispatch_queue_t cbQ = q ? ([q completionQueue] ?: q->_callbackQueue) : nil;
-    BOOL needSchedDrainer = NO;
-    NMV2_LOCK(self) {
-        shadowRoots = _committedShadowWriteRoots;
-        directWriteId = _committedDirectWriteId;
-        _committedShadowWriteRoots = nil;
-        _committedDirectWriteId = 0ULL;
-        if (_retainedObjects.count > 0) {
-            toRelease = _retainedObjects;
-            _retainedObjects = [[NSMutableArray alloc] init];
-            memset(_retainedRecent, 0, sizeof(_retainedRecent));
-        }
-        _resolvedCallbackQueue = cbQ;
-        if (_scheduledHandlers.count == 0) {
-            _schedHandlersSealed = YES;
-            _schedDrainerActive = NO;
-            _schedDispatchInFlight = NO;
-        } else {
-            _schedDrainerActive = YES;
-            _schedDispatchInFlight = YES;
-            needSchedDrainer = YES;
-        }
-    }
-    if (shadowRoots.count > 0 || directWriteId != 0ULL) {
-        NMV2DeviceState *st = nm_v2_state(_device);
-        if (st) [st _finishCommittedShadowWrites:shadowRoots committedDirectWriteId:directWriteId];
-    }
-    if (needSchedDrainer) {
-        [self _markSubmitDoneWithQueue:cbQ];
-        [self _runScheduledDrainerOnQueue:cbQ];
-    } else {
-        [self _markScheduledHandlersDoneWithQueue:cbQ];
-    }
-    [self _markCompletionStatePublished];
-    BOOL deferComp = NO;
-    NMV2_LOCK(self) {
-        if (_schedDispatchInFlight) {
-            _completePendingAfterSched = YES;
-            deferComp = YES;
-        }
-    }
-    if (!deferComp) {
-        [self _startCompletedDeliveryOnQueue:cbQ];
-    }
-    if (toRelease.count > 0) {
-        NMV2CommandBuffer *cbRef = self;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NMV2ThreadBoolScope workerScope(&tNMV2InRetainedReleaseWorker, true);
-            NMV2ThreadPtrScope cbScope(&tNMV2ActiveCompletedCB, (__bridge const void *)cbRef);
-            @autoreleasepool {
-                [toRelease removeAllObjects];
-            }
-            [cbRef _markRetainedReleased];
-        });
-    } else {
-        [self _markRetainedReleased];
     }
 }
 - (void)_endActiveNonRenderEncoder:(id)enc {
@@ -29632,16 +29645,17 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             (hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit) ||
             (isWs && !sWsInlineCommit && hasExtIosWrite && !wsAsyncOk && !_hasShadowAtCommit);
         if (__builtin_expect(_committedAtomic.load(std::memory_order_acquire) && needsSyncCaptureWait, 0)) {
-            // R8-06: Bound capture wait on BOTH reachedReady and FIFO-blocked paths!
+            // R8-06 & R9-08: Bound capture wait on BOTH reachedReady and FIFO-blocked paths,
+            // and never set _error on an already-Completed CB (eliminates status==Completed && error!=nil)!
             if (reachedReady || [_queue _canSafelyWaitForFifoPredecessorsOf:self]) {
                 const BOOL capSchedOk = [self _waitUntilScheduledWithTimeoutSeconds:2.0];
                 if (!capSchedOk) {
                     NMV2_LOCK(self) {
-                        if (!_error) {
-                            _error = nm_make_error(NM_V2_ERR_TIMEOUT,
-                                                   @"capture commit timed out waiting for FIFO predecessor");
-                        }
                         if (_status < MTLCommandBufferStatusCompleted) {
+                            if (!_error) {
+                                _error = nm_make_error(NM_V2_ERR_TIMEOUT,
+                                                       @"capture commit timed out waiting for FIFO predecessor");
+                            }
                             _status = MTLCommandBufferStatusError;
                         }
                     }
@@ -29721,12 +29735,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
                         gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
                     }
-                    const BOOL reachedReady = [_queue _commitBuffer:self preferInline:NO];
+                    (void)[_queue _commitBuffer:self preferInline:NO];
                     nm_v2_cpuprof_on_commit();
-                    if (reachedReady) {
+                    // R9-07: Never report CAW submitted before _submitDoneAtomic is actually true!
+                    if (_submitDoneAtomic.load(std::memory_order_acquire)) {
                         return ([self status] != MTLCommandBufferStatusError);
                     }
-                    // Blocked behind an uncommitted FIFO predecessor in _enqueuedOrder: fall through to _submitDone wait.
                     goto caw_wait_submitted;
                 }
             }
@@ -29735,7 +29749,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
                 gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
             }
-            (void)[_queue _commitBuffer:self preferInline:YES];
+            // R9-07: Bounded CAW avoids unbounded inline FIFO takeover on caller's thread.
+            (void)[_queue _commitBuffer:self preferInline:!hasDeadline];
             nm_v2_cpuprof_on_commit();
         } else {
             [self _executeQueueLessCommitClaimed];
@@ -29743,8 +29758,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
 caw_wait_submitted:
     if (!_submitDoneAtomic.load(std::memory_order_acquire)) {
+        if (hasDeadline && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadlineNs) {
+            return NO;
+        }
         if (_committedAtomic.load(std::memory_order_seq_cst)) {
-            [self _ensureSubmittedIfOnSubmitQueue];
+            [self _ensureSubmittedIfOnSubmitQueueWithDeadlineNs:deadlineNs hasDeadline:hasDeadline];
         }
         [_waitCond lock];
         while (!_submitDone) {
@@ -29815,6 +29833,9 @@ caw_wait_submitted:
     return NO;
 }
 - (void)_ensureSubmittedIfOnSubmitQueue {
+    [self _ensureSubmittedIfOnSubmitQueueWithDeadlineNs:0ULL hasDeadline:NO];
+}
+- (void)_ensureSubmittedIfOnSubmitQueueWithDeadlineNs:(uint64_t)deadlineNs hasDeadline:(BOOL)hasDeadline {
     NMV2CommandQueue *q = _queue;
     if (!q ||
         ![q _isOnSubmitQueue] ||
@@ -29826,15 +29847,14 @@ caw_wait_submitted:
         const BOOL done = _submitDone;
         [_waitCond unlock];
         if (done) return;
+        if (hasDeadline && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadlineNs) return;
 
         [q->_queueCond lock];
-        if ([q->_readyToSubmit containsObject:self]) {
+        if (!hasDeadline && [q->_readyToSubmit containsObject:self]) {
             [q->_queueCond unlock];
             [q _takeOverReadyOnSubmitQueueUpTo:self];
             continue;
         }
-        // Check again if another thread finished submitting `self` (or `self` is still behind
-        // an uncommitted predecessor in `_enqueuedOrder`, waiting for another thread to commit).
         const BOOL stillTracked = (q->_currentExecutingCB == self) ||
                                   [q->_enqueuedOrder containsObject:self] ||
                                   [q->_inFlightCommitted containsObject:self];
@@ -29843,11 +29863,100 @@ caw_wait_submitted:
             return;
         }
         q->_queueCondWaiters += 1u;
-        [q->_queueCond wait];
+        if (hasDeadline) {
+            const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (nowNs >= deadlineNs) {
+                q->_queueCondWaiters -= 1u;
+                [q->_queueCond unlock];
+                return;
+            }
+            const double remSec = (double)(deadlineNs - nowNs) / 1e9;
+            (void)[q->_queueCond waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:remSec]];
+        } else {
+            [q->_queueCond wait];
+        }
         q->_queueCondWaiters -= 1u;
         [q->_queueCond unlock];
     }
 }
+// R9-09: Cycle detector for cross-CB callback waits so normal one-way waits preserve full
+// handler/release barriers while mutual A<->B waits break deterministically without deadlock!
+static os_unfair_lock gNmV2WaitGraphLock = OS_UNFAIR_LOCK_INIT;
+struct NMV2WaitEdge {
+    const void *waiterCb;
+    const void *targetCb;
+    __unsafe_unretained NSCondition *waiterCond;
+    bool cycleBroken;
+};
+static std::vector<NMV2WaitEdge> gNmV2WaitEdges;
+
+static bool nm_v2_wait_graph_has_path_locked(const void *fromCb, const void *toCb) noexcept {
+    if (!fromCb || !toCb) return false;
+    if (fromCb == toCb) return true;
+    const void *cur = fromCb;
+    for (size_t hops = 0; hops < 16u; ++hops) {
+        const void *next = nullptr;
+        for (const auto &e : gNmV2WaitEdges) {
+            if (e.waiterCb == cur && !e.cycleBroken) {
+                next = e.targetCb;
+                break;
+            }
+        }
+        if (!next) return false;
+        if (next == toCb) return true;
+        cur = next;
+    }
+    return false;
+}
+
+static bool nm_v2_wait_graph_register_or_break(const void *waiterCb, const void *targetCb,
+                                               NSCondition *targetCond,
+                                               NSCondition *__autoreleasing *outWakeCond) noexcept {
+    if (!waiterCb || !targetCb || waiterCb == targetCb) return true;
+    os_unfair_lock_lock(&gNmV2WaitGraphLock);
+    const bool formsCycle = nm_v2_wait_graph_has_path_locked(targetCb, waiterCb);
+    if (formsCycle) {
+        for (auto &e : gNmV2WaitEdges) {
+            if (e.waiterCb == targetCb && !e.cycleBroken) {
+                e.cycleBroken = true;
+                if (outWakeCond) *outWakeCond = e.waiterCond;
+                break;
+            }
+        }
+        os_unfair_lock_unlock(&gNmV2WaitGraphLock);
+        return true;
+    }
+    gNmV2WaitEdges.push_back(NMV2WaitEdge{waiterCb, targetCb, targetCond, false});
+    os_unfair_lock_unlock(&gNmV2WaitGraphLock);
+    return false;
+}
+
+static bool nm_v2_wait_graph_is_broken(const void *waiterCb, const void *targetCb) noexcept {
+    if (!waiterCb || !targetCb) return false;
+    os_unfair_lock_lock(&gNmV2WaitGraphLock);
+    bool broken = false;
+    for (const auto &e : gNmV2WaitEdges) {
+        if (e.waiterCb == waiterCb && e.targetCb == targetCb) {
+            broken = e.cycleBroken;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&gNmV2WaitGraphLock);
+    return broken;
+}
+
+static void nm_v2_wait_graph_unregister(const void *waiterCb, const void *targetCb) noexcept {
+    if (!waiterCb || !targetCb) return;
+    os_unfair_lock_lock(&gNmV2WaitGraphLock);
+    for (auto it = gNmV2WaitEdges.begin(); it != gNmV2WaitEdges.end(); ++it) {
+        if (it->waiterCb == waiterCb && it->targetCb == targetCb) {
+            gNmV2WaitEdges.erase(it);
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&gNmV2WaitGraphLock);
+}
+
 - (void)waitUntilScheduled {
     NM_CPUPROF_SCOPE(kNmProfWaitSched);
     if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0) &&
@@ -29863,20 +29972,36 @@ caw_wait_submitted:
         gNmCpuProf.lastWaitDraws.store(_diagDrawCount, std::memory_order_relaxed);
         gNmCpuProf.lastWaitFlags.store((_submitDone ? 1u : 0u) | (_scheduledHandlersDone ? 2u : 0u) | (_completionStatePublished ? 4u : 0u), std::memory_order_relaxed);
     }
-    // Match Apple Metal semantics: waitUntilScheduled blocks until another thread commits and
-    // schedules the command buffer; NEVER auto-commit an uncommitted CB that another thread may
-    // still be encoding (prevents PassAlreadyOpen + premature MPSCommandBufferImageCache free).
     if (_committedAtomic.load(std::memory_order_seq_cst)) {
         [self _ensureSubmittedIfOnSubmitQueue];
     }
     NMV2DeviceState *st = nm_v2_state(_device);
     const BOOL onPresentQ = (st && dispatch_get_specific(&kNMV2PresentQueueKey) == (__bridge void *)st);
+    const void *activeCb = tNMV2ActiveScheduledCB ? tNMV2ActiveScheduledCB : tNMV2ActiveCompletedCB;
+    const void *selfPtr = (__bridge const void *)self;
+    BOOL edgeRegistered = NO;
+    BOOL cycleDetected = NO;
+    if (activeCb && activeCb != selfPtr && !tNMV2InRetainedReleaseWorker) {
+        NSCondition *partnerCond = nil;
+        cycleDetected = nm_v2_wait_graph_register_or_break(activeCb, selfPtr, _waitCond, &partnerCond);
+        edgeRegistered = !cycleDetected;
+        if (partnerCond) {
+            [partnerCond lock];
+            [partnerCond broadcast];
+            [partnerCond unlock];
+        }
+    }
+    struct WaitEdgeGuard {
+        const void *w;
+        const void *t;
+        BOOL reg;
+        ~WaitEdgeGuard() noexcept { if (reg) nm_v2_wait_graph_unregister(w, t); }
+    } edgeGuard{activeCb, selfPtr, edgeRegistered};
     [_waitCond lock];
     for (;;) {
         const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
-        // R8-09: Break bidirectional scheduled-handler waits across distinct callback queues.
-        const BOOL inAnySchedCb = (tNMV2ActiveScheduledCB != nullptr);
-        if ((reentrant || onPresentQ || inAnySchedCb) ? _submitDone : _scheduledHandlersDone) {
+        const BOOL broken = cycleDetected || (edgeRegistered && nm_v2_wait_graph_is_broken(activeCb, selfPtr));
+        if ((reentrant || onPresentQ || broken || tNMV2InRetainedReleaseWorker) ? _submitDone : _scheduledHandlersDone) {
             break;
         }
         _waitCondWaiters += 1u;
@@ -29943,30 +30068,40 @@ caw_wait_submitted:
     }
     NMV2DeviceState *st = nm_v2_state(_device);
     const BOOL onPresentQ = (st && dispatch_get_specific(&kNMV2PresentQueueKey) == (__bridge void *)st);
+    const BOOL inReleaseWorker = tNMV2InRetainedReleaseWorker;
+    const void *activeCb = tNMV2ActiveCompletedCB ? tNMV2ActiveCompletedCB : tNMV2ActiveScheduledCB;
+    const void *selfPtr = (__bridge const void *)self;
+    BOOL edgeRegistered = NO;
+    BOOL cycleDetected = NO;
+    if (!inReleaseWorker && activeCb && activeCb != selfPtr) {
+        NSCondition *partnerCond = nil;
+        cycleDetected = nm_v2_wait_graph_register_or_break(activeCb, selfPtr, _waitCond, &partnerCond);
+        edgeRegistered = !cycleDetected;
+        if (partnerCond) {
+            [partnerCond lock];
+            [partnerCond broadcast];
+            [partnerCond unlock];
+        }
+    }
+    struct CompWaitEdgeGuard {
+        const void *w;
+        const void *t;
+        BOOL reg;
+        ~CompWaitEdgeGuard() noexcept { if (reg) nm_v2_wait_graph_unregister(w, t); }
+    } compEdgeGuard{activeCb, selfPtr, edgeRegistered};
     [_waitCond lock];
     for (;;) {
         const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
-        // R7-08: A thread inside ANY scheduled/completed callback waiting on another CB waits on
-        // _completionStatePublished (GPU fence retired + final status/error published), eliminating
-        // bidirectional A<->B handler deadlocks across distinct callback queues; a retained-resource
-        // release worker waits on _completedHandlersDone; external waiters observe full teardown.
-        const BOOL inReleaseWorker = tNMV2InRetainedReleaseWorker;
-        const BOOL inAnyCallback = (tNMV2ActiveCompletedCB != nullptr) || (tNMV2ActiveScheduledCB != nullptr);
+        const BOOL broken = cycleDetected || (edgeRegistered && nm_v2_wait_graph_is_broken(activeCb, selfPtr));
+        // R9-04 & R9-09:
+        //  - Release worker waits ONLY for _completionStatePublished (eliminates 3-way main-thread deadlock!).
+        //  - Reentrant or cyclic A<->B callback waits relax to _completionStatePublished.
+        //  - Normal one-way cross-CB waits and external waits observe full handler + release teardown!
         if (onPresentQ) {
             if (_gpuFenceRetired || _completionStatePublished) {
                 break;
             }
-        } else if (reentrant) {
-            if (_completionStatePublished) {
-                break;
-            }
-        } else if (inReleaseWorker) {
-            // R8-09: Release worker sets both tNMV2InRetainedReleaseWorker and tNMV2ActiveCompletedCB;
-            // check inReleaseWorker FIRST so cross-CB waits from release workers wait for _completedHandlersDone!
-            if (_completedHandlersDone) {
-                break;
-            }
-        } else if (inAnyCallback) {
+        } else if (reentrant || inReleaseWorker || broken) {
             if (_completionStatePublished) {
                 break;
             }
@@ -30178,13 +30313,17 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
     if (earlyRejected || invalidDescOrBatch) {
         return nil;
     }
-    // R3-07: Allocate all potentially-throwing objects BEFORE registering active counts so an
-    // exception during [desc copy] or allocation can never invoke dealloc -> _endActiveParallelEncoder
-    // without a paired _beginActiveParallelEncoder.
+    // Allocate all objects BEFORE registering active counts and verify non-nil results.
     MTLRenderPassDescriptor *descCopy = [desc copy];
     NSMutableArray<NMV2DeferredRenderCommandEncoder *> *subEncoders = [[NSMutableArray alloc] init];
     NSLock *replayLock = [[NSLock alloc] init];
     NMV2ParallelRenderCommandEncoder *penc = [[NMV2ParallelRenderCommandEncoder alloc] init];
+    if (!descCopy || !subEncoders || !replayLock || !penc) {
+        NMV2_LOCK(self) {
+            if (!_error) _error = nm_make_error(NM_V2_ERR_BACKEND, @"parallelRenderCommandEncoderWithDescriptor: allocation failed");
+        }
+        return nil;
+    }
     penc->_ended = YES;
     BOOL alreadyCommitted = NO;
     NMV2_LOCK(self) {
@@ -41030,10 +41169,9 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     }
 }
 - (void)endEncoding {
-    // R5-02, R5-07 & R5-09: Pre-allocate ops container BEFORE setting _ended = YES so allocation
-    // failure never leaks counts and ~AsyncOpReleaseGuard performs ZERO allocations (noexcept).
-    // Both ops AND subs are emptied in-place on the concurrent worker (never on the caller thread)
-    // and tracked via cb->_pendingAsyncOpReleases so external waitUntilCompleted observes teardown.
+    // Pre-allocate ops container BEFORE setting _ended = YES so ops and subs are detached and
+    // emptied on the concurrent release worker (never synchronously on the caller thread),
+    // tracked via cb->_pendingAsyncOpReleases so external waitUntilCompleted observes teardown.
     NSMutableArray *preallocOps = [[NSMutableArray alloc] init];
     struct AsyncOpReleaseGuard {
         NSMutableArray *ops = nil;
