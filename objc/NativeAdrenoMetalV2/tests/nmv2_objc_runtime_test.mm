@@ -28,10 +28,58 @@
 #include <os/lock.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#if NM_V2_HOST_TEST
+extern void nm_test_probe_surfaces();
+extern decltype(IOSurfaceCreate) nm_test_surface_Create;
+extern decltype(IOSurfaceLookup) nm_test_surface_Lookup;
+extern decltype(IOSurfaceIsInUse) nm_test_surface_IsInUse;
+extern decltype(IOSurfaceIncrementUseCount) nm_test_surface_IncrementUseCount;
+extern decltype(IOSurfaceDecrementUseCount) nm_test_surface_DecrementUseCount;
+extern decltype(IOSurfaceLock) nm_test_surface_Lock;
+extern decltype(IOSurfaceUnlock) nm_test_surface_Unlock;
+extern decltype(IOSurfaceGetID) nm_test_surface_GetID;
+extern decltype(IOSurfaceGetSeed) nm_test_surface_GetSeed;
+extern decltype(IOSurfaceGetWidth) nm_test_surface_GetWidth;
+extern decltype(IOSurfaceGetHeight) nm_test_surface_GetHeight;
+extern decltype(IOSurfaceGetBytesPerRow) nm_test_surface_GetBytesPerRow;
+extern decltype(IOSurfaceGetBytesPerElement) nm_test_surface_GetBytesPerElement;
+extern decltype(IOSurfaceGetPixelFormat) nm_test_surface_GetPixelFormat;
+extern decltype(IOSurfaceGetBaseAddress) nm_test_surface_GetBaseAddress;
+extern decltype(IOSurfaceGetAllocSize) nm_test_surface_GetAllocSize;
+extern decltype(IOSurfaceGetUseCount) nm_test_surface_GetUseCount;
+extern decltype(IOSurfaceGetPlaneCount) nm_test_surface_GetPlaneCount;
+#define IOSurfaceCreate nm_test_surface_Create
+#define IOSurfaceLookup nm_test_surface_Lookup
+#define IOSurfaceIsInUse nm_test_surface_IsInUse
+#define IOSurfaceIncrementUseCount nm_test_surface_IncrementUseCount
+#define IOSurfaceDecrementUseCount nm_test_surface_DecrementUseCount
+#define IOSurfaceLock nm_test_surface_Lock
+#define IOSurfaceUnlock nm_test_surface_Unlock
+#define IOSurfaceGetID nm_test_surface_GetID
+#define IOSurfaceGetSeed nm_test_surface_GetSeed
+#define IOSurfaceGetWidth nm_test_surface_GetWidth
+#define IOSurfaceGetHeight nm_test_surface_GetHeight
+#define IOSurfaceGetBytesPerRow nm_test_surface_GetBytesPerRow
+#define IOSurfaceGetBytesPerElement nm_test_surface_GetBytesPerElement
+#define IOSurfaceGetPixelFormat nm_test_surface_GetPixelFormat
+#define IOSurfaceGetBaseAddress nm_test_surface_GetBaseAddress
+#define IOSurfaceGetAllocSize nm_test_surface_GetAllocSize
+#define IOSurfaceGetUseCount nm_test_surface_GetUseCount
+#define IOSurfaceGetPlaneCount nm_test_surface_GetPlaneCount
+#endif
 extern "C" void nm_v2_test_set_ws_external_update(int active);
 extern "C" void nm_v2_test_watch_staging_on_submit_for_batch(const void *targetBatch, const void *srcPtr, size_t len, uint8_t *dstSnap);
 extern "C" void nm_v2_test_watch_staging_on_submit(const void *srcPtr, size_t len, uint8_t *dstSnap);
 extern "C" uint32_t nm_v2_test_watch_staging_captured(void);
+extern "C" void nm_v2_test_cb_hooks(id, void (^)(unsigned), void (^)(uint64_t, BOOL), void (^)(void), int32_t (^)(uint64_t));
+extern "C" BOOL nm_v2_test_release_worker(void);
+extern "C" void nm_v2_test_on_submit_queue(id, dispatch_block_t);
+extern "C" BOOL nm_v2_test_queue_idle(id);
+extern "C" unsigned nm_v2_test_queue_waiters(id);
+extern "C" unsigned nm_v2_test_storage_failure(id, unsigned);
+extern "C" unsigned nm_v2_test_surface_state(id, IOSurfaceID);
+extern "C" uint32_t nm_v2_test_cb_waiters(id);
+extern "C" uint32_t nm_v2_test_pending_releases(id);
 extern "C" int nm_v2_test_wait_graph_has_edge(const void *waiterCb, const void *targetCb);
 extern "C" void nm_v2_test_set_mid_replay_hook(void (*hook)(void));
 extern "C" void nm_v2_test_set_mid_replay_hook_for_cb(void (*hook)(void), const void *targetCb);
@@ -826,13 +874,7 @@ static void test_shared_texture_handle_roundtrip(id<MTLDevice> dev) {
                                                                                mipmapped:NO];
     sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     sd.storageMode = MTLStorageModePrivate;
-    id<MTLTexture> tex = nil;
-    @try {
-        tex = [dev newSharedTextureWithDescriptor:sd];
-    } @catch (NSException *e) {
-        fprintf(stderr, "newSharedTextureWithDescriptor: raised %s\n", e.reason.UTF8String);
-        std::abort();
-    }
+    id<MTLTexture> tex = [dev newSharedTextureWithDescriptor:sd];
     assert(tex != nil && [(id)tex isKindOfClass:objc_getClass("NMV2Texture")]);
     assert(tex.isShareable && tex.width == 96 && tex.height == 40 && tex.pixelFormat == MTLPixelFormatBGRA8Unorm);
     assert(tex.iosurface != nullptr && IOSurfaceGetBytesPerRow(tex.iosurface) >= 96u * 4u);
@@ -5301,6 +5343,50 @@ static void test_occlusion_query_validation_dedup_batching_and_lazy_scratch(id<M
     }
 }
 
+static void test_visibility_result_after_shadowed_iosurface_write(id<MTLDevice> dev) {
+    // A 224-byte row forces a shadow texture while the buffer maps the same surface directly.
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (id)kIOSurfaceWidth:@56, (id)kIOSurfaceHeight:@64, (id)kIOSurfaceBytesPerElement:@4,
+        (id)kIOSurfaceBytesPerRow:@224, (id)kIOSurfacePixelFormat:@((uint32_t)'BGRA') });
+    assert(surf);
+    id<MTLBuffer> visBuf = [dev newBufferWithBytesNoCopy:IOSurfaceGetBaseAddress(surf)
+                                                 length:IOSurfaceGetAllocSize(surf)
+                                                options:MTLResourceStorageModeShared
+                                            deallocator:^(void *, NSUInteger) { CFRelease(surf); }];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                width:56 height:64 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> shadow = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
+    BOOL isShadow = NO;
+    assert(visBuf && shadow && nm_v2_host_test_texture_backing_info(shadow, &isShadow, nullptr, nullptr) && isShadow);
+
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = shadow;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    assert(enc);
+    [enc endEncoding];
+
+    rp.colorAttachments[0].texture = make_private_rgba8_64(dev);
+    rp.visibilityResultBuffer = visBuf;
+    enc = [cb renderCommandEncoderWithDescriptor:rp];
+    assert(enc);
+    id<MTLFunction> vs = make_reflected_function(dev, @"shadow_oq_vs", MTLFunctionTypeVertex, YES, 0u, NO);
+    id<MTLFunction> fs = make_reflected_function(dev, @"shadow_oq_fs", MTLFunctionTypeFragment, YES, 0u, NO);
+    [enc setRenderPipelineState:make_reflected_pipeline(dev, vs, fs)];
+    [enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    if (cb.error) fprintf(stderr, "visibility after shadow write: %s\n", cb.error.description.UTF8String);
+    assert(cb.error == nil);
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    printf("PASS: test_visibility_result_after_shadowed_iosurface_write\n");
+}
+
 // Regression test for WindowServer AirPlay virtual display SIGABRT:
 // When a 64B-aligned IOSurface is first imported with strict RO usage (ShaderRead = 0x1, mapped
 // coherent WB-IS in the process VM) and while that RO texture is still active a second caller
@@ -6403,6 +6489,1474 @@ static void test_weather_open_render_pass_commit_and_wait_mps_cache_safety(id<MT
     printf("PASS: Weather PassAlreadyOpen / MPSCommandBufferImageCache open-pass wait/commit/dealloc/race safety\n");
 }
 
+// Exercise the reflected TP/direct descriptor paths on the host mock.
+static id<MTLFunction> make_argument_function(id<MTLDevice> dev, MTLFunctionType stage, bool direct, bool dynamic) {
+    NSString *name = [NSString stringWithFormat:@"test_arg_%lu_%d_%d", (unsigned long)stage, direct, dynamic];
+    id<MTLFunction> f = make_reflected_function(dev, name, stage, YES, 32u, NO);
+    const uint32_t one = 1, mask = dynamic ? 3u : 1u;
+    const uint8_t dyn = dynamic ? 1u : 0xffu;
+    const BOOL uses = YES;
+    set_ivar_bytes(f, "_usesArgbufSlots", &uses, sizeof(uses));
+    set_ivar_bytes(f, "_usedBufSlotMask", &mask, sizeof(mask));
+    if (direct) {
+        struct { uint8_t index, indirect, slot, dyn; uint32_t field, dynField, bytes; }
+            ubo{0, 1, 0, dyn, 0, 4, 64};
+        set_ivar_bytes(f, "_directUbos", &ubo, sizeof(ubo));
+        set_ivar_bytes(f, "_directUboCount", &one, sizeof(one));
+        set_ivar_bytes(f, "_directUboRefBufMask", &mask, sizeof(mask));
+    } else {
+        struct { uint16_t desc; uint8_t slot, dyn; uint32_t field, dynField, bytes; uint8_t kind, pad[3]; }
+            tp{32, 0, dyn, 0, 4, 64, 0, {}};
+        set_ivar_bytes(f, "_argbufTpPtrs", &tp, sizeof(tp));
+        set_ivar_bytes(f, "_argbufTpPtrCount", &one, sizeof(one));
+    }
+    return f;
+}
+
+static id<MTLRenderPipelineState> make_argument_pipeline(id<MTLDevice> dev, id<MTLFunction> fs,
+                                                          bool direct, bool dynamic) {
+    return make_reflected_pipeline(dev, make_argument_function(dev, MTLFunctionTypeVertex, direct, dynamic), fs);
+}
+
+static void test_gpu03_round15(id<MTLDevice> dev) {
+    auto wait = [](dispatch_semaphore_t sem, unsigned line = __builtin_LINE()) {
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) {
+            fprintf(stderr, "Timed out at %s:%u\n", __FILE__, line);
+            abort();
+        }
+    };
+    auto async = ^(dispatch_block_t work) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool { work(); }
+        });
+    };
+    auto finish = ^(id<MTLCommandBuffer> cb) {
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        async(^{ [cb waitUntilCompleted]; dispatch_semaphore_signal(done); });
+        wait(done);
+    };
+    auto waitEdge = ^(id a, id b) {
+        for (unsigned n = 0; n < 3000; ++n) {
+            if (nm_v2_test_wait_graph_has_edge((__bridge const void *)a, (__bridge const void *)b)) return;
+            usleep(1000);
+        }
+        assert(false && "wait graph edge did not appear");
+    };
+    auto setQueue = ^(id q, dispatch_queue_t queue) {
+        ((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(q, sel_registerName("setCompletionQueue:"), queue);
+    };
+    id<MTLTexture> rt = make_private_rgba8_64(dev);
+    auto pass = ^MTLRenderPassDescriptor *{
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        return rp;
+    };
+    auto buffer = ^id<MTLBuffer>{
+        id<MTLBuffer> b = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        assert(b && b.contents && b.gpuAddress);
+        memset(b.contents, 0, b.length);
+        return b;
+    };
+    auto argumentBuffer = ^id<MTLBuffer>(bool imported) {
+        if (!imported) return buffer();
+        void *mem = nullptr;
+        assert(posix_memalign(&mem, 16384, 16384) == 0);
+        id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:mem length:16384 options:MTLResourceStorageModeShared
+                                            deallocator:^(void *ptr, NSUInteger) { free(ptr); }];
+        assert(b);
+        return b;
+    };
+    auto draw = ^(id<MTLRenderCommandEncoder> e, id<MTLRenderPipelineState> p, id<MTLBuffer> ab, id<MTLBuffer> dyn) {
+        assert(e);
+        [e setRenderPipelineState:p];
+        [e setVertexBuffer:ab offset:16 atIndex:0];
+        if (dyn) [e setVertexBuffer:dyn offset:16 atIndex:1];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e endEncoding];
+    };
+    auto fill = ^(id<MTLCommandBuffer> cb, id<MTLBuffer> b, NSUInteger off) {
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit fillBuffer:b range:NSMakeRange(off, 4) value:0];
+        [blit endEncoding];
+    };
+    auto seal = ^(id cb) {
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(cb, sel_registerName("_sealCurrentBatchSegment")));
+    };
+    auto putAddress = ^(id<MTLBuffer> ab, id<MTLBuffer> target) {
+        const uint64_t address = target.gpuAddress;
+        memcpy((uint8_t *)ab.contents + 16, &address, sizeof(address));
+    };
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLFunction> fs = make_reflected_function(dev, @"round15_fs", MTLFunctionTypeFragment, YES,
+                                                 NM_A740_SLOT_SAMPLER_BASE, YES);
+    for (bool direct : {false, true}) {
+        id<MTLRenderPipelineState> p = make_argument_pipeline(dev, fs, direct, true);
+        // A separate submission dirties the BO, but leaves the raw VA at
+        // [16,24) intact. An import must keep its prior owner until submit
+        // can read the field under the direct alias cache scope.
+        enum class Dirty { Refresh, Initial, ImportedRefresh };
+        for (Dirty mode : {Dirty::Refresh, Dirty::Initial, Dirty::ImportedRefresh}) @autoreleasepool {
+            const bool refresh = mode != Dirty::Initial;
+            id<MTLBuffer> ab = mode == Dirty::ImportedRefresh ? argumentBuffer(true) :
+                [dev newBufferWithLength:128 * 1024 options:MTLResourceStorageModeShared];
+            assert(ab && !object_getIvar(ab, class_getInstanceVariable(object_getClass(ab), "_smallSlab")));
+            id<MTLCommandBuffer> producer = [[dev newCommandQueue] commandBuffer];
+            fill(producer, ab, 4096);
+            auto dirty = [&] {
+                [producer commit];
+                finish(producer);
+                assert(producer.status == MTLCommandBufferStatusCompleted && !producer.error);
+                NmV2Device *rawDev = nullptr;
+                id box = object_getIvar(ab, class_getInstanceVariable(object_getClass(ab), "_backendBox"));
+                get_ivar_bytes(box, "_dev", &rawDev, sizeof(rawDev));
+                NmV2ResourceInfo res{};
+                get_ivar_bytes(ab, "_res", &res, sizeof(res));
+                assert(nm_v2_resource_is_gpu_dirty(rawDev, res.token_id, res.token_generation,
+                                                   res.token_kind, res.token_flags) == 1);
+            };
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLParallelRenderCommandEncoder> reader = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+            id<MTLParallelRenderCommandEncoder> pending = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+            assert(reader && pending);
+            draw([reader renderCommandEncoder], p, ab, buffer());
+            __weak id<MTLBuffer> weakTarget;
+            @autoreleasepool {
+                __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+                weakTarget = target;
+                putAddress(ab, target);
+                if (!refresh) dirty();
+                [cb commit];
+            }
+            @autoreleasepool { assert(weakTarget && cb.status == MTLCommandBufferStatusEnqueued); }
+            if (refresh) dirty();
+            [reader endEncoding];
+            // Drain any superseded snapshot before checking the new one.
+            for (unsigned n = 0; n < 2000 && nm_v2_test_pending_releases(cb); ++n) usleep(1000);
+            assert(!nm_v2_test_pending_releases(cb));
+            @autoreleasepool { assert(weakTarget && cb.status == MTLCommandBufferStatusEnqueued); }
+            [pending endEncoding];
+            finish(cb);
+            unsigned patched = 0;
+            get_ivar_bytes(cb, direct ? "_testDirectCount" : "_testTPCount", &patched, sizeof(patched));
+            assert(!weakTarget && patched == 1 && cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+        }
+        // Cross a patch storage growth boundary. Every earlier draw still
+        // needs its own binding, and a failed append must fail the CB.
+        for (bool failGrowth : {false, true}) @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLParallelRenderCommandEncoder> parallel = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+            id<MTLRenderCommandEncoder> e = [parallel renderCommandEncoder];
+            __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+            [e setRenderPipelineState:p];
+            [e setVertexBuffer:buffer() offset:16 atIndex:1];
+            for (unsigned i = 0; i < 5; ++i) {
+                id<MTLBuffer> ab = buffer();
+                putAddress(ab, target);
+                [e setVertexBuffer:ab offset:16 atIndex:0];
+                [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
+            [e endEncoding];
+            if (failGrowth) nm_v2_test_storage_failure(q, 256u);
+            [parallel endEncoding];
+            [cb commit];
+            finish(cb);
+            assert(!nm_v2_test_storage_failure(q, 0));
+            if (failGrowth) {
+                assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_BACKEND);
+            } else {
+                unsigned patched = 0;
+                get_ivar_bytes(cb, direct ? "_testDirectCount" : "_testTPCount", &patched, sizeof(patched));
+                assert(cb.status == MTLCommandBufferStatusCompleted && patched == 5);
+            }
+        }
+        for (unsigned scenario = 0; scenario < 7; ++scenario) @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBuffer> ab = buffer(), dyn = buffer();
+            __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+            putAddress(ab, target);
+            uint32_t offset = scenario == 6 ? 4u : 16u;
+            memcpy((uint8_t *)dyn.contents + 20, &offset, sizeof(offset));
+            if (scenario == 0) fill(cb, dyn, 20);  // earlier dynamic offset write
+            if (scenario == 1) fill(cb, ab, 20);   // upper half of VA
+            if (scenario == 2) fill(cb, dyn, 24);  // adjacent field
+            if (scenario == 6) fill(cb, target, 4); // unaligned CPU staging
+            draw([cb renderCommandEncoderWithDescriptor:pass()], p, ab, dyn);
+            if (scenario == 3) fill(cb, dyn, 20);  // later write, same batch
+            if (scenario != 5) seal(cb);
+            if (scenario == 4) fill(cb, dyn, 20);  // later write, tail
+            [cb commit];
+            finish(cb);
+            unsigned patched = 0;
+            get_ivar_bytes(cb, direct ? "_testDirectCount" : "_testTPCount", &patched, sizeof(patched));
+            assert(patched == 1);
+            if (scenario <= 1 || scenario == 6) {
+                assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_UNSUPPORTED);
+            } else assert(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+        }
+
+        // A fragment write from draw one precedes the next vertex read.
+        // Reuse one patch across the barrier unless the offset is rebound.
+        id<MTLFunction> writer = make_reflected_function(dev, @"round15_writer_fs", MTLFunctionTypeFragment,
+                                                         YES, NM_A740_SLOT_BUFFER_BASE + 2u, YES);
+        const uint32_t output = 1u << 2;
+        set_ivar_bytes(writer, "_usedBufSlotMask", &output, sizeof(output));
+        set_ivar_bytes(writer, "_directBindlessBufMask", &output, sizeof(output));
+        set_ivar_bytes(writer, "_rwBufSlotMask", &output, sizeof(output));
+        id<MTLRenderPipelineState> rw = make_argument_pipeline(dev, writer, direct, true);
+        enum class Write { Adjacent, Offset, Pointer, StagedData, Rebound };
+        const Write writes[] = {Write::Adjacent, Write::Offset, Write::Pointer, Write::StagedData, Write::Rebound};
+        for (bool indexed : {false, true}) for (Write write : writes) @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBuffer> ab = buffer(), dyn = buffer();
+            __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+            putAddress(ab, target);
+            id<MTLBuffer> dst = write == Write::Pointer ? ab : dyn;
+            if (write == Write::StagedData) {
+                const uint32_t unaligned = 4;
+                memcpy((uint8_t *)dyn.contents + 20, &unaligned, sizeof(unaligned));
+                dst = target;
+            }
+            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass()];
+            [e setRenderPipelineState:rw];
+            [e setVertexBuffer:ab offset:16 atIndex:0];
+            [e setVertexBuffer:dyn offset:16 atIndex:1];
+            [e setFragmentBuffer:dst offset:(write == Write::Adjacent ? 24 : 16) atIndex:2];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [e memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:MTLRenderStageFragment
+                          beforeStages:MTLRenderStageVertex];
+            if (write == Write::Rebound) [e setVertexBuffer:buffer() offset:16 atIndex:1];
+            if (indexed) {
+                [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                             indexBuffer:buffer() indexBufferOffset:0];
+            } else {
+                [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
+            [e endEncoding];
+            assert(!cb.error);
+            [cb commit];
+            finish(cb);
+            unsigned patched = 0;
+            get_ivar_bytes(cb, direct ? "_testDirectCount" : "_testTPCount", &patched, sizeof(patched));
+            assert(patched == (write == Write::Rebound ? 2u : 1u));
+            if (write == Write::Adjacent || write == Write::Rebound)
+                assert(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+            else
+                assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_UNSUPPORTED);
+        }
+
+        // The VA at [16,24) fits between rows or images. Moving the second
+        // payload into its upper half must still reject the CPU read.
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                     width:4 height:1 mipmapped:NO];
+        td.textureType = MTLTextureType3D;
+        td.depth = 2;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> volume = [dev newTextureWithDescriptor:td];
+        assert(volume);
+        struct Copy { NSUInteger pitch; bool images, imported; };
+        const Copy copies[] = {{64, false, false}, {29, false, false}, {24, false, true}, {20, false, true},
+                               {24, true, false}, {20, true, false}};
+        for (const auto &[pitch, images, imported] : copies) @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBuffer> ab = argumentBuffer(imported);
+            __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+            putAddress(ab, target);
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromTexture:(images ? volume : rt) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(4, images ? 1 : 2, images ? 2 : 1) toBuffer:ab destinationOffset:0
+           destinationBytesPerRow:(images ? 16 : pitch) destinationBytesPerImage:(images ? pitch : 2 * pitch)];
+            [blit endEncoding];
+            draw([cb renderCommandEncoderWithDescriptor:pass()], p, ab, buffer());
+            assert(!cb.error);
+            [cb commit];
+            finish(cb);
+            if (pitch == 20) assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_UNSUPPORTED);
+            else assert(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+        }
+
+        // A disjoint write must retain the CPU-authored pointer while submit
+        // is blocked. An overlapping GPU write must reject a same-batch read.
+        auto checkArgumentRead = [&](id<MTLBuffer> ab, NSUInteger field, bool overlap, auto beginReader,
+                                     NSUInteger cpuSegments = 0, unsigned line = __builtin_LINE()) {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLParallelRenderCommandEncoder> pending;
+            __weak id<MTLBuffer> weakTarget;
+            uint64_t address = 0;
+            @autoreleasepool {
+                __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+                weakTarget = target;
+                address = target.gpuAddress;
+                memcpy((uint8_t *)ab.contents + field, &address, sizeof(address));
+                id<MTLRenderCommandEncoder> e = beginReader(cb);
+                assert(e);
+                [e setRenderPipelineState:p];
+                [e setVertexBuffer:ab offset:field atIndex:0];
+                [e setVertexBuffer:buffer() offset:16 atIndex:1];
+                [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [e endEncoding];
+                NSArray *segments = object_getIvar(cb, class_getInstanceVariable(object_getClass(cb), "_segments"));
+                assert(!cb.error && segments.count == cpuSegments);
+                // Hold disjoint cases open to check ownership before submit.
+                if (!overlap) {
+                    pending = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+                    assert(pending);
+                }
+                [cb commit];
+            }
+            if (pending) @autoreleasepool {
+                if (!weakTarget)
+                    fprintf(stderr, "Lost argument target at %s:%u, field %lu, direct %d\n",
+                            __FILE__, line, (unsigned long)field, direct);
+                assert(weakTarget && cb.status == MTLCommandBufferStatusEnqueued);
+            }
+            [pending endEncoding];
+            finish(cb);
+            unsigned patched = 0;
+            get_ivar_bytes(cb, direct ? "_testDirectCount" : "_testTPCount", &patched, sizeof(patched));
+            assert(!weakTarget && patched == 1);
+            if (overlap) {
+                assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_UNSUPPORTED);
+            } else {
+                assert(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+                assert(memcmp((const uint8_t *)ab.contents + field, &address, sizeof(address)) == 0);
+            }
+        };
+        auto checkTextureWrite = [&](id<MTLBuffer> ab, NSUInteger field, bool overlap, auto encode,
+                                     NSUInteger cpuSegments = 0, unsigned line = __builtin_LINE()) {
+            checkArgumentRead(ab, field, overlap, [&](id<MTLCommandBuffer> cb) {
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                assert(blit);
+                encode(blit);
+                [blit endEncoding];
+                return [cb renderCommandEncoderWithDescriptor:pass()];
+            }, cpuSegments, line);
+        };
+
+        // Visibility results are resolved after the last draw. Merely
+        // binding a result buffer writes nothing, even across passes.
+        enum class Query { Disabled, Adjacent, Overlap, SamePass };
+        for (bool imported : {false, true})
+        for (Query query : {Query::Disabled, Query::Adjacent, Query::Overlap, Query::SamePass}) @autoreleasepool {
+            id<MTLBuffer> ab = argumentBuffer(imported);
+            checkArgumentRead(ab, 16, query == Query::Overlap, [&](id<MTLCommandBuffer> cb) {
+                MTLRenderPassDescriptor *rp = pass();
+                rp.visibilityResultBuffer = ab;
+                id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+                assert(e);
+                if (query != Query::Disabled) {
+                    [e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:query == Query::Adjacent ? 8 : 16];
+                    if (query == Query::SamePass) return e;
+                    [e setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:24];
+                    [e setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+                }
+                [e endEncoding];
+                return [cb renderCommandEncoderWithDescriptor:pass()];
+            });
+        }
+        // With Accumulate the final Boolean writes only the low word.
+        // Counting also reads and writes the dynamic offset at [20,24).
+        SEL accumulate = sel_registerName("setVisibilityResultType:");
+        if ([pass() respondsToSelector:accumulate]) for (bool counting : {false, true}) @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBuffer> ab = buffer(), dyn = buffer();
+            __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+            putAddress(ab, target);
+            MTLRenderPassDescriptor *rp = pass();
+            rp.visibilityResultBuffer = dyn;
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(rp, accumulate, 1u);
+            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+            assert(e);
+            [e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:16];
+            [e setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:16];
+            if (counting) [e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:16];
+            [e endEncoding];
+            draw([cb renderCommandEncoderWithDescriptor:pass()], p, ab, dyn);
+            assert(!cb.error);
+            [cb commit];
+            finish(cb);
+            if (counting) assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_UNSUPPORTED);
+            else assert(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+        }
+
+        // Each row has 32 pixel bytes. Direct aliases use a 64-byte pitch.
+        // Misaligned offsets or pitches put the pixels in separate storage.
+        MTLTextureDescriptor *linear = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                         width:8 height:3 mipmapped:NO];
+        linear.storageMode = MTLStorageModeShared;
+        linear.usage = MTLTextureUsagePixelFormatView;
+        // The same texel footprint applies to compute and fragment writes.
+        // Exercise both physical aliases and VA-only aliases, including a
+        // format view and padding between images of a volume.
+        auto textureWriter = [&](MTLFunctionType stage) {
+            id<MTLFunction> fn = make_reflected_function(dev, stage == MTLFunctionTypeKernel
+                ? @"round15_tex_cs" : @"round15_tex_fs", stage, YES, NM_A740_SLOT_TEXTURE_BASE, YES);
+            const uint64_t mask = 1;
+            set_ivar_bytes(fn, "_usedTexSlotMaskLo", &mask, sizeof(mask));
+            set_ivar_bytes(fn, "_rwTexSlotMaskLo", &mask, sizeof(mask));
+            return fn;
+        };
+        id<MTLComputePipelineState> texCS = [dev newComputePipelineStateWithFunction:textureWriter(MTLFunctionTypeKernel)
+                                                                              error:nil];
+        id<MTLRenderPipelineState> texPSO = make_reflected_pipeline(dev,
+            make_reflected_function(dev, @"round15_tex_vs", MTLFunctionTypeVertex, YES, 0, NO),
+            textureWriter(MTLFunctionTypeFragment));
+        assert(texCS && texPSO);
+        struct ShaderWrite { NSUInteger field; bool overlap, volume; };
+        const ShaderWrite shaderWrites[] = {
+            {96, false, false}, {144, true, false}, {224, false, false},
+            {256, false, true}, {4096 + 80, true, true},
+        };
+        for (bool compute : {false, true}) for (bool imported : {false, true})
+        for (const auto &[field, overlap, volumeWrite] : shaderWrites) @autoreleasepool {
+            if (volumeWrite && !imported) continue;
+            id<MTLBuffer> ab = argumentBuffer(imported);
+            MTLTextureDescriptor *writable = [linear copy];
+            writable.usage |= MTLTextureUsageShaderWrite;
+            if (volumeWrite) {
+                writable.textureType = MTLTextureType3D;
+                writable.depth = 2;
+            }
+            id<MTLTexture> root = [ab newTextureWithDescriptor:writable offset:64 bytesPerRow:64];
+            id<MTLTexture> dst = compute ? root : [root newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
+            assert(dst && dst.buffer == ab && dst.bufferOffset == 64 && dst.bufferBytesPerRow == 64);
+            checkArgumentRead(ab, field, overlap, [&](id<MTLCommandBuffer> cb) {
+                if (compute) {
+                    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                    assert(e);
+                    [e setComputePipelineState:texCS];
+                    [e setTexture:dst atIndex:0];
+                    const MTLSize group = MTLSizeMake(64, 1, 1);
+                    [e dispatchThreads:group threadsPerThreadgroup:group];
+                    [e endEncoding];
+                } else {
+                    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass()];
+                    assert(e);
+                    [e setRenderPipelineState:texPSO];
+                    [e setFragmentTexture:dst atIndex:0];
+                    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [e endEncoding];
+                }
+                return [cb renderCommandEncoderWithDescriptor:pass()];
+            });
+        }
+        enum class Source { Aligned, Unaligned, Texture };
+        struct Rect {
+            NSUInteger x, y, width, field;
+            bool overlap, child;
+            NSUInteger offset = 64, pitch = 64, height = 2;
+        };
+        const Rect rects[] = {
+            {0, 0, 4, 80, false, false},   // adjacent to the first row's payload
+            {4, 1, 2, 80, false, false},   // before the first copied row
+            {5, 0, 2, 80, true, false},    // upper half of the pointer
+            {0, 0, 8, 96, false, true},    // row padding inside the span
+            {4, 0, 2, 16, false, true},    // before the view
+            {4, 1, 2, 208, true, true},    // last copied row
+            {0, 0, 8, 208, false, true},   // same field in an untouched row
+            {0, 0, 8, 96, false, false, 64, 64, 3}, // full image still skips padding
+            {0, 0, 8, 112, false, false, 65}, // unaligned backing uses a separate shadow
+            {0, 0, 8, 112, false, true, 65},
+            {0, 0, 8, 80, false, false, 65}, // even the corresponding pixels only change in the shadow
+            {0, 0, 8, 80, false, true, 65},
+            {0, 0, 8, 112, false, true, 64, 40}, // second row at the original pitch
+        };
+        for (Source source : {Source::Aligned, Source::Unaligned, Source::Texture})
+        for (bool imported : {false, true}) for (const Rect &rect : rects) @autoreleasepool {
+            id<MTLBuffer> ab = argumentBuffer(imported);
+            id<MTLTexture> root = [ab newTextureWithDescriptor:linear offset:rect.offset bytesPerRow:rect.pitch];
+            id<MTLTexture> dst = rect.child ? [root newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB] : root;
+            assert(dst && dst.buffer == ab && dst.bufferOffset == rect.offset && dst.bufferBytesPerRow == rect.pitch);
+            NmV2ResourceInfo storage{};
+            get_ivar_bytes(dst, "_res", &storage, sizeof(storage));
+            const bool aliases = rect.offset % 64 == 0 && rect.pitch % 64 == 0;
+            assert((storage.gpu_va == ab.gpuAddress + rect.offset) == aliases);
+            checkTextureWrite(ab, rect.field, rect.overlap, [&](id<MTLBlitCommandEncoder> blit) {
+                const MTLSize size = MTLSizeMake(rect.width, rect.height, 1);
+                const MTLOrigin origin = MTLOriginMake(rect.x, rect.y, 0);
+                if (source == Source::Texture) {
+                    id<MTLTexture> src = [buffer() newTextureWithDescriptor:linear offset:0 bytesPerRow:64];
+                    assert(src);
+                    [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                               sourceSize:size toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+                } else {
+                    [blit copyFromBuffer:buffer() sourceOffset:(source == Source::Aligned ? 0 : 1)
+                       sourceBytesPerRow:64 sourceBytesPerImage:64 * rect.height sourceSize:size toTexture:dst
+                        destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+                }
+            });
+        }
+
+        // A view of a linear volume starts at the buffer offset. Copy only
+        // slices 1 and 2, with a 4096-byte stride between images.
+        MTLTextureDescriptor *volumeDesc = [linear copy];
+        volumeDesc.textureType = MTLTextureType3D;
+        volumeDesc.depth = 3;
+        for (NSUInteger field : {80u, 4096u + 224u, 8192u + 144u}) @autoreleasepool {
+            id<MTLBuffer> ab = argumentBuffer(true);
+            id<MTLTexture> root = [ab newTextureWithDescriptor:volumeDesc offset:64 bytesPerRow:64];
+            id<MTLTexture> dst = [root newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+            assert(dst && dst.bufferOffset == 64 && dst.depth == 3);
+            checkTextureWrite(ab, field, field == 8192 + 144, [&](id<MTLBlitCommandEncoder> blit) {
+                [blit copyFromBuffer:buffer() sourceOffset:0 sourceBytesPerRow:64 sourceBytesPerImage:128
+                          sourceSize:MTLSizeMake(8, 2, 2) toTexture:dst destinationSlice:0 destinationLevel:0
+                   destinationOrigin:MTLOriginMake(0, 0, 1)];
+            });
+        }
+
+        // The full BC copy uses a raw 4096-byte slice copy, including row
+        // padding in the selected slice. The other slice stays untouched.
+        MTLTextureDescriptor *bc = [linear copy];
+        bc.textureType = MTLTextureType2DArray;
+        bc.arrayLength = 2;
+        bc.pixelFormat = MTLPixelFormatBC7_RGBAUnorm;
+        bc.height = 8;
+        for (bool second : {false, true}) @autoreleasepool {
+            id<MTLBuffer> ab = argumentBuffer(true);
+            id<MTLTexture> dst = [ab newTextureWithDescriptor:bc offset:64 bytesPerRow:64];
+            id<MTLTexture> src = [argumentBuffer(true) newTextureWithDescriptor:bc offset:0 bytesPerRow:64];
+            assert(dst && src);
+            checkTextureWrite(ab, second ? 4096 + 96 : 96, second, [&](id<MTLBlitCommandEncoder> blit) {
+                [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(8, 8, 1) toTexture:dst destinationSlice:1 destinationLevel:0
+                    destinationOrigin:MTLOriginMake(0, 0, 0)];
+            });
+        }
+
+        // A one-byte source offset forces the deferred CPU row copy. Check the
+        // original pitch gap and a field under the shadow's first pixel row.
+        MTLTextureDescriptor *bytes = [linear copy];
+        bytes.pixelFormat = MTLPixelFormatR8Unorm;
+        bytes.width = 32;
+        for (NSUInteger offset : {64u, 65u}) @autoreleasepool {
+            id<MTLBuffer> ab = argumentBuffer(true);
+            memset(ab.contents, 0xa5, ab.length);
+            id<MTLTexture> root = [ab newTextureWithDescriptor:bytes offset:offset bytesPerRow:64];
+            id<MTLTexture> dst = [root newTextureViewWithPixelFormat:MTLPixelFormatR8Uint];
+            id<MTLTexture> src = [[buffer() newTextureWithDescriptor:bytes offset:0 bytesPerRow:64]
+                                  newTextureViewWithPixelFormat:MTLPixelFormatR8Uint];
+            assert(dst && src);
+            checkTextureWrite(ab, offset == 64 ? 96 : 80, false, [&](id<MTLBlitCommandEncoder> blit) {
+                [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(1, 0, 0)
+                           sourceSize:MTLSizeMake(24, 2, 1) toTexture:dst destinationSlice:0 destinationLevel:0
+                    destinationOrigin:MTLOriginMake(0, 0, 0)];
+            }, 1);
+            uint8_t pixels[2][32]{};
+            [dst getBytes:pixels bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 32, 2) mipmapLevel:0];
+            for (const auto &row : pixels) {
+                for (unsigned x = 0; x < 32; ++x) assert(row[x] == (x < 24 ? 0 : 0xa5));
+            }
+        }
+
+        // Before parallel replay the pass can be split safely. Verify that
+        // only a genuine prefix dependency creates a producer segment.
+        for (unsigned scenario = 0; scenario < 3; ++scenario) @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBuffer> ab = buffer(), dyn = buffer();
+            __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+            putAddress(ab, target);
+            if (scenario == 0) {
+                id<MTLBuffer> src = buffer();
+                putAddress(src, target);
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                [blit copyFromBuffer:src sourceOffset:16 toBuffer:ab destinationOffset:16 size:8];
+                [blit endEncoding];
+            } else fill(cb, dyn, scenario == 2 ? 24 : 20);
+            id<MTLParallelRenderCommandEncoder> parallel = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+            draw([parallel renderCommandEncoder], p, ab, dyn);
+            [parallel endEncoding];
+            NSArray *segments = object_getIvar(cb, class_getInstanceVariable(object_getClass(cb), "_segments"));
+            assert(segments.count == (scenario == 2 ? 0u : 1u));
+            [cb commit];
+            finish(cb);
+            unsigned patched = 0;
+            get_ivar_bytes(cb, direct ? "_testDirectCount" : "_testTPCount", &patched, sizeof(patched));
+            assert(patched == 1 && cb.status == MTLCommandBufferStatusCompleted);
+        }
+        // Commit while neither the writer nor the consumer has replayed.
+        // Only the old VA's deallocator can close the third parallel pass.
+        id<MTLFunction> emptyVs = make_reflected_function(dev, @"round15_writer_vs", MTLFunctionTypeVertex, YES, 0, NO);
+        id<MTLRenderPipelineState> producer = make_reflected_pipeline(dev, emptyVs, writer);
+        enum class Replay { WriterOnly, WriterThenReader, ReaderThenWriter };
+        for (Replay order : {Replay::WriterOnly, Replay::WriterThenReader, Replay::ReaderThenWriter}) @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBuffer> ab = buffer();
+            id<MTLParallelRenderCommandEncoder> p1 = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+            id<MTLParallelRenderCommandEncoder> p2 = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+            id<MTLParallelRenderCommandEncoder> p3 = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+            assert(p1 && p2 && p3);
+            id<MTLRenderCommandEncoder> w = [p1 renderCommandEncoder];
+            [w setRenderPipelineState:producer];
+            [w setFragmentBuffer:ab offset:16 atIndex:2];
+            [w drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [w endEncoding];
+            id<MTLRenderCommandEncoder> r = [p2 renderCommandEncoder];
+            id<MTLBuffer> replacement = buffer();
+            [r useResource:replacement usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+            draw(r, p, ab, buffer());
+            dispatch_semaphore_t endedP3 = dispatch_semaphore_create(0);
+            __weak id<MTLBuffer> weakOld;
+            @autoreleasepool {
+                void *mem = nullptr;
+                assert(posix_memalign(&mem, 16384, 16384) == 0);
+                __attribute__((objc_precise_lifetime)) id<MTLBuffer> old =
+                    [dev newBufferWithBytesNoCopy:mem length:16384 options:MTLResourceStorageModeShared
+                        deallocator:^(void *ptr, NSUInteger) {
+                            free(ptr);
+                            [p3 endEncoding];
+                            dispatch_semaphore_signal(endedP3);
+                        }];
+                assert(old && old.gpuAddress);
+                weakOld = old;
+                putAddress(ab, old);
+                if (order != Replay::ReaderThenWriter) {
+                    // Model the retired fragment write on the NOP transport.
+                    void *field = (uint8_t *)ab.contents + 16;
+                    const uint64_t va = replacement.gpuAddress;
+                    nm_v2_test_cb_hooks(cb, nil, nil, ^{ memcpy(field, &va, sizeof(va)); }, nil);
+                }
+                [cb commit];
+                assert(cb.status == MTLCommandBufferStatusEnqueued && !cb.error);
+                if (order == Replay::WriterThenReader) {
+                    // Keep P3 open until P1 is sealed and P2 has its real patch.
+                    [p1 endEncoding];
+                    [p2 endEncoding];
+                    NSArray *segments = object_getIvar(cb, class_getInstanceVariable(object_getClass(cb), "_segments"));
+                    assert(segments.count == 1 && cb.status == MTLCommandBufferStatusEnqueued && !cb.error);
+                }
+            }
+            if (order == Replay::WriterOnly) {
+                [p1 endEncoding];
+                wait(endedP3);
+                assert(!weakOld && cb.status == MTLCommandBufferStatusEnqueued);
+                [p2 endEncoding];
+            } else if (order == Replay::WriterThenReader) {
+                wait(endedP3);
+            } else {
+                [p2 endEncoding];
+                [p1 endEncoding];
+                @autoreleasepool { assert(weakOld && cb.status == MTLCommandBufferStatusEnqueued); }
+                // The earlier draw still needs the old VA. Close P3 explicitly.
+                [p3 endEncoding];
+            }
+            finish(cb);
+            if (order == Replay::ReaderThenWriter) wait(endedP3);
+            unsigned patched = 0;
+            get_ivar_bytes(cb, direct ? "_testDirectCount" : "_testTPCount", &patched, sizeof(patched));
+            assert(!weakOld && patched == 1 && cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+        }
+        // T's deallocator alone closes P2. P1 consumes the blit's replacement
+        // U, while the CPU still sees T at deferred commit. Cover a sealed
+        // producer, a pending P1 and the deferred CPU copy paths.
+        enum class Blit { Sealed, Pending, Overlapping, Texture, Upload };
+        for (Blit copy : {Blit::Sealed, Blit::Pending, Blit::Overlapping, Blit::Texture, Blit::Upload}) @autoreleasepool {
+            const bool replayed = copy != Blit::Pending && copy != Blit::Upload;
+            const bool texture = copy == Blit::Texture || copy == Blit::Upload;
+            const NSUInteger srcOff = texture ? 17 : 16;
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            // An unaligned upload with more than 512 rows exceeds the GPU row-copy limit.
+            const NSUInteger rows = copy == Blit::Upload ? 513 : 2;
+            const NSUInteger length = std::max<NSUInteger>(256, rows * 64);
+            id<MTLBuffer> ab = [dev newBufferWithLength:length options:MTLResourceStorageModeShared];
+            id<MTLBuffer> src = [dev newBufferWithLength:length options:MTLResourceStorageModeShared];
+            assert(ab && src);
+            id<MTLParallelRenderCommandEncoder> p1;
+            __block id<MTLParallelRenderCommandEncoder> p2;
+            dispatch_semaphore_t endedP2 = dispatch_semaphore_create(0);
+            __weak id<MTLBuffer> weakOld;
+            @autoreleasepool {
+                void *mem = nullptr;
+                assert(posix_memalign(&mem, 16384, 16384) == 0);
+                __attribute__((objc_precise_lifetime)) id<MTLBuffer> old =
+                    [dev newBufferWithBytesNoCopy:mem length:16384 options:MTLResourceStorageModeShared
+                        deallocator:^(void *ptr, NSUInteger) {
+                            free(ptr);
+                            [p2 endEncoding];
+                            dispatch_semaphore_signal(endedP2);
+                        }];
+                assert(old && old.gpuAddress);
+                weakOld = old;
+                putAddress(ab, old);
+                id<MTLBuffer> replacement = buffer();
+                const uint64_t va = replacement.gpuAddress;
+                memcpy((uint8_t *)src.contents + srcOff, &va, sizeof(va));
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                if (texture) {
+                    MTLTextureDescriptor *linear = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                                                     width:64 height:rows mipmapped:NO];
+                    linear.storageMode = MTLStorageModeShared;
+                    id<MTLTexture> dstTex = [ab newTextureWithDescriptor:linear offset:0 bytesPerRow:64];
+                    assert(dstTex);
+                    if (copy == Blit::Upload) {
+                        [blit copyFromBuffer:src sourceOffset:srcOff sourceBytesPerRow:64 sourceBytesPerImage:rows * 64
+                                  sourceSize:MTLSizeMake(8, rows, 1) toTexture:dstTex destinationSlice:0 destinationLevel:0
+                           destinationOrigin:MTLOriginMake(16, 0, 0)];
+                    } else {
+                        id<MTLTexture> srcTex = [src newTextureWithDescriptor:linear offset:0 bytesPerRow:64];
+                        assert(srcTex);
+                        [blit copyFromTexture:srcTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(srcOff, 0, 0)
+                                   sourceSize:MTLSizeMake(8, rows, 1) toTexture:dstTex destinationSlice:0 destinationLevel:0
+                            destinationOrigin:MTLOriginMake(16, 0, 0)];
+                    }
+                } else if (copy == Blit::Overlapping) {
+                    memcpy((uint8_t *)ab.contents + 8, (const uint8_t *)src.contents + 16, sizeof(uint64_t));
+                    [blit copyFromBuffer:ab sourceOffset:8 toBuffer:ab destinationOffset:16 size:9];
+                } else {
+                    [blit copyFromBuffer:src sourceOffset:16 toBuffer:ab destinationOffset:16 size:8];
+                }
+                [blit endEncoding];
+                p1 = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+                p2 = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+                assert(p1 && p2);
+                id<MTLRenderCommandEncoder> e = [p1 renderCommandEncoder];
+                [e useResource:replacement usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+                draw(e, p, ab, buffer());
+                if (replayed) [p1 endEncoding];
+                NSArray *segments = object_getIvar(cb, class_getInstanceVariable(object_getClass(cb), "_segments"));
+                assert(segments.count == (copy == Blit::Pending ? 0u : 1u));
+                // The host submits NOPs. Apply the encoded copy only after
+                // producer retirement, immediately before the consumer patch.
+                void *dst = (uint8_t *)ab.contents + 16;
+                const void *from = (const uint8_t *)src.contents + srcOff;
+                if (copy == Blit::Sealed || copy == Blit::Pending)
+                    nm_v2_test_cb_hooks(cb, nil, nil, ^{ memcpy(dst, from, sizeof(uint64_t)); }, nil);
+                [cb commit];
+                assert(cb.status == MTLCommandBufferStatusEnqueued && !cb.error);
+                assert(memcmp(dst, from, sizeof(uint64_t)) != 0);
+            }
+            wait(endedP2);
+            assert(!weakOld);
+            if (!replayed) [p1 endEncoding];
+            finish(cb);
+            assert(memcmp((const uint8_t *)ab.contents + 16, (const uint8_t *)src.contents + srcOff, sizeof(uint64_t)) == 0);
+            unsigned patched = 0;
+            get_ivar_bytes(cb, direct ? "_testDirectCount" : "_testTPCount", &patched, sizeof(patched));
+            assert(patched == 1 && cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+        }
+        // A later overwrite cannot invalidate the first consumer's ownership.
+        // A preceding offset-only write must also preserve the CPU-authored base.
+        enum class Producer { LaterInBatch, LaterInTail, EarlierOffset };
+        for (Producer producer : {Producer::LaterInBatch, Producer::LaterInTail, Producer::EarlierOffset}) @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBuffer> ab = buffer(), dyn = buffer();
+            id<MTLParallelRenderCommandEncoder> pending;
+            __weak id<MTLBuffer> weakTarget;
+            @autoreleasepool {
+                __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+                weakTarget = target;
+                putAddress(ab, target);
+                if (producer == Producer::EarlierOffset) {
+                    void *field = (uint8_t *)dyn.contents + 20;
+                    memset(field, 0xff, sizeof(uint32_t));
+                    fill(cb, dyn, 20);
+                    pending = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+                    draw([pending renderCommandEncoder], p, ab, dyn);
+                    // Model the retired fill on the NOP host transport.
+                    nm_v2_test_cb_hooks(cb, nil, nil, ^{ memset(field, 0, sizeof(uint32_t)); }, nil);
+                } else {
+                    draw([cb renderCommandEncoderWithDescriptor:pass()], p, ab, dyn);
+                    if (producer == Producer::LaterInTail) seal(cb);
+                    fill(cb, ab, 20);
+                    pending = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+                }
+                [cb commit];
+            }
+            @autoreleasepool { assert(weakTarget && cb.status == MTLCommandBufferStatusEnqueued); }
+            [pending endEncoding];
+            finish(cb);
+            assert(!weakTarget && cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+        }
+        // A cache hit at the same effective address cannot validate a base
+        // outside the live view. Also reject a dynamic offset at the exact end.
+        for (bool pastEnd : {false, true}) @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+            id<MTLBuffer> ab = buffer(), dyn = buffer();
+            putAddress(ab, target);
+            draw([cb renderCommandEncoderWithDescriptor:pass()], p, ab, dyn);
+            id<MTLBuffer> second = buffer(), delta = buffer();
+            uint64_t base = target.gpuAddress - (pastEnd ? 0 : 4);
+            uint32_t off = pastEnd ? (uint32_t)target.length : 4;
+            memcpy((uint8_t *)second.contents + 16, &base, sizeof(base));
+            memcpy((uint8_t *)delta.contents + 20, &off, sizeof(off));
+            draw([cb renderCommandEncoderWithDescriptor:pass()], p, second, delta);
+            [cb commit];
+            finish(cb);
+            assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_INVALID_ARG);
+        }
+        // Raw VA in an unreplayed draw survives commit even with a leading event.
+        // An unused argument slot owns the only object capable of ending P2.
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLSharedEvent> event = [dev newSharedEvent];
+            [cb encodeWaitForEvent:event value:1];
+            id<MTLParallelRenderCommandEncoder> p1 = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+            id<MTLParallelRenderCommandEncoder> p2 = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+            id<MTLBuffer> ab = buffer(), dyn = buffer();
+            id<MTLRenderCommandEncoder> e = [p1 renderCommandEncoder];
+            draw(e, p, ab, dyn);
+            __weak id<MTLBuffer> weakTarget;
+            dispatch_semaphore_t released = dispatch_semaphore_create(0);
+            @autoreleasepool {
+                __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+                weakTarget = target;
+                putAddress(ab, target);
+                void *mem = nullptr;
+                assert(posix_memalign(&mem, 16384, 16384) == 0);
+                __attribute__((objc_precise_lifetime)) id<MTLBuffer> unused =
+                    [dev newBufferWithBytesNoCopy:mem length:16384 options:MTLResourceStorageModeShared
+                        deallocator:^(void *ptr, NSUInteger) {
+                            free(ptr);
+                            [p2 endEncoding];
+                            dispatch_semaphore_signal(released);
+                        }];
+                MTLArgumentDescriptor *slot = [MTLArgumentDescriptor argumentDescriptor];
+                slot.dataType = MTLDataTypePointer;
+                slot.index = 0;
+                id<MTLArgumentEncoder> ae = [dev newArgumentEncoderWithArguments:@[slot]];
+                assert(unused && ae);
+                [ae setArgumentBuffer:ab offset:64];
+                [ae setBuffer:unused offset:0 atIndex:0];
+                [ae setArgumentBuffer:nil offset:0];
+                [cb commit];
+            }
+            wait(released);
+            @autoreleasepool { assert(weakTarget && cb.status < MTLCommandBufferStatusCommitted); }
+            [p1 endEncoding];
+            event.signaledValue = 1;
+            finish(cb);
+            assert(!weakTarget && cb.status == MTLCommandBufferStatusCompleted);
+        }
+    }
+    for (bool overlap : {false, true}) @autoreleasepool {
+        NSError *err = nil;
+        id<MTLFunction> fn = make_argument_function(dev, MTLFunctionTypeKernel, false, true);
+        id<MTLComputePipelineState> cs = [dev newComputePipelineStateWithFunction:fn error:&err];
+        assert(cs && !err);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBuffer> ab = buffer(), dyn = buffer();
+        __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+        putAddress(ab, target);
+        fill(cb, dyn, overlap ? 20 : 24);
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:cs];
+        [e setBuffer:ab offset:16 atIndex:0];
+        [e setBuffer:dyn offset:16 atIndex:1];
+        [e dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [e endEncoding];
+        NSArray *segments = object_getIvar(cb, class_getInstanceVariable(object_getClass(cb), "_segments"));
+        assert(segments.count == (overlap ? 1u : 0u));
+        [cb commit];
+        finish(cb);
+        unsigned patched = 0;
+        get_ivar_bytes(cb, "_testTPCount", &patched, sizeof(patched));
+        assert(patched == 1 && cb.status == MTLCommandBufferStatusCompleted);
+    }
+    // Dispatch one reads a staged UBO at [4,68) and writes through slot 2.
+    // Only a later consumer of that same descriptor depends on the write.
+    @autoreleasepool {
+        id<MTLFunction> fn = make_argument_function(dev, MTLFunctionTypeKernel, false, true);
+        const uint32_t output = 1u << 2, used = 3u | output;
+        set_ivar_bytes(fn, "_usedBufSlotMask", &used, sizeof(used));
+        set_ivar_bytes(fn, "_directBindlessBufMask", &output, sizeof(output));
+        set_ivar_bytes(fn, "_rwBufSlotMask", &output, sizeof(output));
+        NSError *err = nil;
+        id<MTLComputePipelineState> cs = [dev newComputePipelineStateWithFunction:fn error:&err];
+        assert(cs && !err);
+        enum class Dispatch { Once, Reuse, Indirect, Disjoint, Rebound, Split };
+        const Dispatch modes[] = {Dispatch::Once, Dispatch::Reuse, Dispatch::Indirect,
+                                  Dispatch::Disjoint, Dispatch::Rebound, Dispatch::Split};
+        for (Dispatch mode : modes) @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBuffer> ab = buffer(), dyn = buffer(), target = buffer();
+            putAddress(ab, target);
+            const uint32_t unaligned = 4;
+            memcpy((uint8_t *)dyn.contents + 20, &unaligned, sizeof(unaligned));
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            [e setComputePipelineState:cs];
+            [e setBuffer:ab offset:16 atIndex:0];
+            [e setBuffer:dyn offset:16 atIndex:1];
+            [e setBuffer:target offset:(mode == Dispatch::Disjoint ? 80 : 16) atIndex:2];
+            const MTLSize group = MTLSizeMake(64, 1, 1);
+            [e dispatchThreads:group threadsPerThreadgroup:group];
+            if (mode == Dispatch::Rebound) [e setBuffer:buffer() offset:16 atIndex:1];
+            if (mode == Dispatch::Split) seal(cb);
+            if (mode == Dispatch::Indirect) {
+                id<MTLBuffer> grid = buffer();
+                const uint32_t groups[] = {1, 1, 1};
+                memcpy(grid.contents, groups, sizeof(groups));
+                [e dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:0 threadsPerThreadgroup:group];
+            } else if (mode != Dispatch::Once) {
+                [e dispatchThreads:group threadsPerThreadgroup:group];
+            }
+            [e endEncoding];
+            assert(!cb.error);
+            [cb commit];
+            finish(cb);
+            unsigned patched = 0;
+            get_ivar_bytes(cb, "_testTPCount", &patched, sizeof(patched));
+            assert(patched == (mode == Dispatch::Rebound || mode == Dispatch::Split ? 2u : 1u));
+            if (mode == Dispatch::Reuse || mode == Dispatch::Indirect)
+                assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_UNSUPPORTED);
+            else
+                assert(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+        }
+    }
+    id<MTLRenderPipelineState> tp = make_argument_pipeline(dev, fs, false, false);
+    MTLRenderPipelineDescriptor *discardDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    discardDesc.vertexFunction = make_argument_function(dev, MTLFunctionTypeVertex, false, false);
+    discardDesc.fragmentFunction = make_argument_function(dev, MTLFunctionTypeFragment, true, false);
+    discardDesc.rasterizationEnabled = NO;
+    discardDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> discard = [dev newRenderPipelineStateWithDescriptor:discardDesc error:nil];
+    assert(discard);
+    // Only the retired buffer can end P2. Cover both overwrites before
+    // the draw and clearing an unused slot or inactive stage afterwards.
+    struct RetireCase { id<MTLRenderPipelineState> pipeline; MTLRenderStages stage; NSUInteger index; bool afterDraw; };
+    const RetireCase retireCases[] = {
+        {tp, MTLRenderStageVertex, 0, false},
+        {tp, MTLRenderStageFragment, 0, false},
+        {tp, MTLRenderStageFragment, 30, true},
+        {tp, MTLRenderStageVertex, 30, true},
+        {discard, MTLRenderStageFragment, 0, true},
+    };
+    for (const auto &[pipeline, stage, index, afterDraw] : retireCases) @autoreleasepool {
+        const bool fragment = stage == MTLRenderStageFragment;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLParallelRenderCommandEncoder> p1 = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+        id<MTLParallelRenderCommandEncoder> p2 = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+        id<MTLRenderCommandEncoder> e = [p1 renderCommandEncoder];
+        assert(p1 && p2 && e);
+        [e setRenderPipelineState:pipeline];
+        dispatch_semaphore_t endedP2 = dispatch_semaphore_create(0);
+        __weak id<MTLBuffer> weakOld;
+        @autoreleasepool {
+            void *mem = nullptr;
+            assert(posix_memalign(&mem, 16384, 16384) == 0);
+            id<MTLBuffer> old = [dev newBufferWithBytesNoCopy:mem length:16384 options:MTLResourceStorageModeShared
+                deallocator:^(void *ptr, NSUInteger) {
+                    free(ptr);
+                    [p2 endEncoding];
+                    dispatch_semaphore_signal(endedP2);
+                }];
+            assert(old);
+            weakOld = old;
+            if (fragment) [e setFragmentBuffer:old offset:0 atIndex:index];
+            else [e setVertexBuffer:old offset:0 atIndex:index];
+        }
+        @autoreleasepool { assert(weakOld); }
+        id<MTLBuffer> ab = buffer();
+        __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+        putAddress(ab, target);
+        [e setVertexBuffer:ab offset:0 atIndex:0];
+        [e setVertexBufferOffset:16 atIndex:0];
+        if (fragment && !afterDraw) [e setFragmentBuffer:nil offset:0 atIndex:index];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        if (afterDraw) {
+            if (fragment) [e setFragmentBuffer:nil offset:0 atIndex:index];
+            else [e setVertexBuffer:nil offset:0 atIndex:index];
+        }
+        [e endEncoding];
+        [cb commit];
+        wait(endedP2);
+        assert(!weakOld && cb.status == MTLCommandBufferStatusEnqueued);
+        [p1 endEncoding];
+        finish(cb);
+        unsigned patched = 0;
+        get_ivar_bytes(cb, "_testTPCount", &patched, sizeof(patched));
+        assert(patched == 1 && cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+        unsigned directPatches = 0;
+        get_ivar_bytes(cb, "_testDirectCount", &directPatches, sizeof(directPatches));
+        assert(directPatches == 0);
+    }
+    // Neither child clears its unused slot. Each import is the only way
+    // to end the opposite parent, and both draws still need replay.
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLParallelRenderCommandEncoder> p1 = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+        id<MTLParallelRenderCommandEncoder> p2 = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+        dispatch_semaphore_t committed = dispatch_semaphore_create(0);
+        dispatch_semaphore_t ended = dispatch_semaphore_create(0);
+        __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+        auto encode = [&](id<MTLParallelRenderCommandEncoder> parent,
+                          id<MTLParallelRenderCommandEncoder> other, bool fragment) {
+            id<MTLRenderCommandEncoder> e = [parent renderCommandEncoder];
+            assert(e);
+            @autoreleasepool {
+                void *mem = nullptr;
+                assert(posix_memalign(&mem, 16384, 16384) == 0);
+                id<MTLBuffer> unused = [dev newBufferWithBytesNoCopy:mem length:16384 options:MTLResourceStorageModeShared
+                    deallocator:^(void *ptr, NSUInteger) {
+                        free(ptr);
+                        assert(nm_v2_test_release_worker());
+                        wait(committed);
+                        [other endEncoding];
+                        dispatch_semaphore_signal(ended);
+                    }];
+                assert(unused);
+                if (fragment) [e setFragmentBuffer:unused offset:0 atIndex:30];
+                else [e setVertexBuffer:unused offset:0 atIndex:30];
+            }
+            id<MTLBuffer> ab = buffer();
+            putAddress(ab, target);
+            draw(e, tp, ab, nil);
+        };
+        encode(p1, p2, false);
+        encode(p2, p1, true);
+        [cb commit];
+        assert(cb.status == MTLCommandBufferStatusEnqueued && !cb.error);
+        dispatch_semaphore_signal(committed);
+        dispatch_semaphore_signal(committed);
+        wait(ended);
+        wait(ended);
+        finish(cb);
+        unsigned patched = 0;
+        get_ivar_bytes(cb, "_testTPCount", &patched, sizeof(patched));
+        assert(patched == 2 && cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+        assert(nm_v2_test_pending_releases(cb) == 0);
+    }
+    // Set 0 prefers real buffers over setBytes for both TP fields. The
+    // first draw leaves them pending until a pipeline switch consumes them.
+    @autoreleasepool {
+        id<MTLFunction> sharedFs = make_reflected_function(dev, @"round15_shared_fs", MTLFunctionTypeFragment,
+                                                          YES, NM_A740_SLOT_SAMPLER_BASE, NO);
+        id<MTLFunction> emptyVs = make_reflected_function(dev, @"round15_empty_vs", MTLFunctionTypeVertex, YES, 0, NO);
+        id<MTLRenderPipelineState> empty = make_reflected_pipeline(dev, emptyVs, fs);
+        id<MTLRenderPipelineState> shared = make_argument_pipeline(dev, sharedFs, false, true);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLParallelRenderCommandEncoder> parallel = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+        id<MTLRenderCommandEncoder> e = [parallel renderCommandEncoder];
+        assert(parallel && e);
+        id<MTLBuffer> ab = buffer(), dyn = buffer();
+        // An arena offset (64-byte aligned) must never address either buffer.
+        memset(ab.contents, 0xff, ab.length);
+        memset(dyn.contents, 0xff, dyn.length);
+        const uint32_t offset = 16;
+        memcpy((uint8_t *)dyn.contents + 20, &offset, sizeof(offset));
+        const uint64_t invalid = UINT64_MAX;
+        [e setRenderPipelineState:empty];
+        [e setVertexBuffer:ab offset:16 atIndex:0];
+        [e setVertexBuffer:dyn offset:16 atIndex:1];
+        [e setFragmentBytes:&invalid length:sizeof(invalid) atIndex:0];
+        [e setFragmentBytes:&invalid length:sizeof(invalid) atIndex:1];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e setRenderPipelineState:shared];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e endEncoding];
+        __weak id<MTLBuffer> weakTarget;
+        @autoreleasepool {
+            __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+            weakTarget = target;
+            putAddress(ab, target);
+            [cb commit];
+        }
+        @autoreleasepool { assert(weakTarget && cb.status == MTLCommandBufferStatusEnqueued); }
+        [parallel endEncoding];
+        finish(cb);
+        unsigned patched = 0;
+        get_ivar_bytes(cb, "_testTPCount", &patched, sizeof(patched));
+        assert(patched == 1 && cb.status == MTLCommandBufferStatusCompleted && !cb.error && !weakTarget);
+    }
+    // A has promoted the raw VA owner. B starts but cannot promote it yet.
+    // A's deferred commit must bridge the caller's release until B publishes.
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLParallelRenderCommandEncoder> parallel = [cb parallelRenderCommandEncoderWithDescriptor:pass()];
+        id<MTLBuffer> ab = buffer();
+        draw([parallel renderCommandEncoder], tp, ab, nil);
+        dispatch_semaphore_t acquiredA = dispatch_semaphore_create(0), startedB = dispatch_semaphore_create(0);
+        dispatch_semaphore_t resumeA = dispatch_semaphore_create(0), resumeB = dispatch_semaphore_create(0);
+        dispatch_semaphore_t returnedA = dispatch_semaphore_create(0), returnedB = dispatch_semaphore_create(0);
+        nm_v2_test_cb_hooks(cb, nil, ^(uint64_t generation, BOOL beforeAcquire) {
+            if (generation == 1 && !beforeAcquire) { dispatch_semaphore_signal(acquiredA); wait(resumeA); }
+            if (generation == 2 && beforeAcquire) { dispatch_semaphore_signal(startedB); wait(resumeB); }
+        }, nil, nil);
+        __weak id<MTLBuffer> weakTarget;
+        @autoreleasepool {
+            __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+            weakTarget = target;
+            putAddress(ab, target);
+            async(^{ [cb commit]; dispatch_semaphore_signal(returnedA); });
+            wait(acquiredA);
+            async(^{ [cb commit]; dispatch_semaphore_signal(returnedB); });
+            wait(startedB);
+            dispatch_semaphore_signal(resumeA);
+            wait(returnedA);
+            assert(cb.status == MTLCommandBufferStatusEnqueued);
+        }
+        // Drain A's temporary promotions. B still holds its release barrier.
+        for (unsigned n = 0; n < 2000 && nm_v2_test_pending_releases(cb) > 1; ++n) usleep(1000);
+        assert(nm_v2_test_pending_releases(cb) == 1);
+        @autoreleasepool { assert(weakTarget); }
+        dispatch_semaphore_signal(resumeB);
+        wait(returnedB);
+        [parallel endEncoding];
+        finish(cb);
+        unsigned patched = 0;
+        get_ivar_bytes(cb, "_testTPCount", &patched, sizeof(patched));
+        assert(patched == 1 && cb.status == MTLCommandBufferStatusCompleted && !cb.error && !weakTarget);
+    }
+    // A losing scan is paused with a promoted owner. Its temporary references
+    // must remain inside the public release barrier after another commit wins.
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBuffer> ab = buffer();
+        __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+        putAddress(ab, target);
+        draw([cb renderCommandEncoderWithDescriptor:pass()], tp, ab, nil);
+        dispatch_semaphore_t stopped = dispatch_semaphore_create(0), resume = dispatch_semaphore_create(0);
+        dispatch_semaphore_t returned = dispatch_semaphore_create(0), gpuDone = dispatch_semaphore_create(0);
+        nm_v2_test_cb_hooks(cb, nil, ^(uint64_t generation, BOOL beforeAcquire) {
+            if (generation == 1 && !beforeAcquire) { dispatch_semaphore_signal(stopped); wait(resume); }
+        }, nil, nil);
+        [cb addCompletedHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(gpuDone); }];
+        async(^{ [cb commit]; });
+        wait(stopped);
+        [cb commit];
+        wait(gpuDone);
+        async(^{ [cb waitUntilCompleted]; dispatch_semaphore_signal(returned); });
+        for (unsigned n = 0; n < 2000 && !nm_v2_test_cb_waiters(cb); ++n) usleep(1000);
+        assert(nm_v2_test_cb_waiters(cb) && dispatch_semaphore_wait(returned, DISPATCH_TIME_NOW) != 0);
+        dispatch_semaphore_signal(resume);
+        wait(returned);
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+    }
+    // Hold the actual patch stage past the caller's absolute deadline.
+    // With a pending cross-thread commit, auto-closing the render pass
+    // triggers capture. Only the synchronous capture API sets a CB error.
+    enum class DeadlineCase { OrdinaryWait, AutoCloseWait, AutoCloseCapture };
+    for (auto mode : {DeadlineCase::OrdinaryWait, DeadlineCase::AutoCloseWait, DeadlineCase::AutoCloseCapture}) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBuffer> ab = buffer();
+        __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+        putAddress(ab, target);
+        __attribute__((objc_precise_lifetime)) id<MTLRenderCommandEncoder> e =
+            [cb renderCommandEncoderWithDescriptor:pass()];
+        [e setRenderPipelineState:tp];
+        [e setVertexBuffer:ab offset:16 atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        if (mode != DeadlineCase::OrdinaryWait) {
+            BOOL capture = YES, pending = NO;
+            set_ivar_bytes(cb, "_hasDirectCaptureWrite", &capture, sizeof(capture));
+            dispatch_semaphore_t deferred = dispatch_semaphore_create(0);
+            async(^{ [cb commit]; dispatch_semaphore_signal(deferred); });
+            wait(deferred);
+            get_ivar_bytes(cb, "_deferredCommitPending", &pending, sizeof(pending));
+            assert(pending && cb.status == MTLCommandBufferStatusEnqueued);
+        } else {
+            [e endEncoding];
+        }
+        dispatch_semaphore_t entered = dispatch_semaphore_create(0), resume = dispatch_semaphore_create(0);
+        nm_v2_test_cb_hooks(cb, nil, nil, ^{ dispatch_semaphore_signal(entered); wait(resume); }, nil);
+        const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (mode == DeadlineCase::AutoCloseCapture) {
+            ((void (*)(id, SEL, uint64_t))objc_msgSend)(cb, sel_registerName("commitWithDeadline:"), start + 80000000ULL);
+        } else {
+            BOOL ok = ((BOOL (*)(id, SEL, uint64_t))objc_msgSend)(cb,
+                sel_registerName("commitAndWaitUntilSubmittedWithDeadline:"), start + 80000000ULL);
+            assert(!ok);
+        }
+        const uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        assert(elapsed >= 60000000ULL && elapsed < 300000000ULL);
+        wait(entered);
+        dispatch_semaphore_signal(resume);
+        finish(cb);
+        if (mode == DeadlineCase::AutoCloseCapture)
+            assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_TIMEOUT);
+        else
+            assert(cb.status == MTLCommandBufferStatusCompleted && !cb.error);
+    }
+    // A non-inline capture commit on the serial submit executor must drive
+    // its own ready prefix before returning, even with a queued drain.
+    {
+        id<MTLCommandQueue> cq = [dev newCommandQueue];
+        id<MTLCommandBuffer> cb = [cq commandBuffer];
+        fill(cb, buffer(), 0);
+        BOOL capture = YES;
+        set_ivar_bytes(cb, "_hasDirectCaptureWrite", &capture, sizeof(capture));
+        dispatch_semaphore_t returned = dispatch_semaphore_create(0);
+        nm_v2_test_on_submit_queue(cq, ^{
+            ((void (*)(id, SEL, uint64_t))objc_msgSend)(cb, sel_registerName("commitWithDeadline:"),
+                clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + NSEC_PER_SEC);
+            assert(cb.status >= MTLCommandBufferStatusScheduled && !cb.error);
+            dispatch_semaphore_signal(returned);
+        });
+        wait(returned);
+        finish(cb);
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+    }
+    // An untagged external Q1 task blocks first. Only later does Q1 become
+    // C's queue, closing the resolved chain Q1 -> B(Q2) -> C(Q1).
+    for (bool scheduled : {false, true}) {
+        dispatch_queue_t q1 = dispatch_queue_create("nm.test.late.q1", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_t q2 = dispatch_queue_create("nm.test.late.q2", DISPATCH_QUEUE_SERIAL);
+        id<MTLCommandQueue> qb = [dev newCommandQueue], qc = [dev newCommandQueue];
+        setQueue(qb, q2);
+        id<MTLCommandBuffer> b = [qb commandBuffer], c = [qc commandBuffer];
+        dispatch_semaphore_t task = dispatch_semaphore_create(0);
+        dispatch_async(q1, ^{
+            if (scheduled) [b waitUntilScheduled]; else [b waitUntilCompleted];
+            dispatch_semaphore_signal(task);
+        });
+        waitEdge(nil, b);
+        MTLCommandBufferHandler handler = ^(id<MTLCommandBuffer>) { [c waitUntilCompleted]; };
+        if (scheduled) [b addScheduledHandler:handler]; else [b addCompletedHandler:handler];
+        [c addCompletedHandler:^(id<MTLCommandBuffer>) {}];
+        [b commit];
+        waitEdge(b, c);
+        setQueue(qc, q1);
+        assert(dispatch_semaphore_wait(task, DISPATCH_TIME_NOW) != 0);
+        [c commit];
+        wait(task);
+        finish(b);
+        finish(c);
+    }
+    // Each recoverable allocation failure leaves a completable CB. In
+    // particular an encoder without an owner record cannot increment counts.
+    for (unsigned failure : {4u, 8u, 16u, 128u}) @autoreleasepool {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLSharedEvent> ev = [dev newSharedEvent];
+        nm_v2_test_storage_failure(q, failure);
+        __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+        if (failure == 4) {
+            assert(![cb blitCommandEncoder]);
+            nm_v2_test_storage_failure(q, 4u);
+            assert(![cb computeCommandEncoder]);
+            uint32_t count = 1;
+            get_ivar_bytes(cb, "_openNonRenderEncCount", &count, sizeof(count));
+            assert(!count);
+        } else if (failure == 8) {
+            [cb encodeSignalEvent:ev value:7];
+        } else if (failure == 128) {
+            void *mem = nullptr;
+            assert(posix_memalign(&mem, 16384, 16384) == 0);
+            id<MTLBuffer> imported = [dev newBufferWithBytesNoCopy:mem length:16384 options:MTLResourceStorageModeShared
+                deallocator:^(void *ptr, NSUInteger) { free(ptr); }];
+            assert(imported);
+            fill(cb, imported, 0);
+        } else {
+            id<MTLBuffer> ab = buffer();
+            putAddress(ab, target);
+            draw([cb renderCommandEncoderWithDescriptor:pass()], tp, ab, nil);
+        }
+        [cb commit];
+        finish(cb);
+        assert(!nm_v2_test_storage_failure(q, 0));
+        assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_BACKEND);
+        assert(!ev.signaledValue);
+    }
+    // A blocked Scheduled metric must not block GPU retirement, the public
+    // release barrier or another CB. Both Completed notifications cross-wait.
+    for (unsigned mode = 0; mode < 3; ++mode) @autoreleasepool {
+        id<MTLCommandQueue> mq = [dev newCommandQueue];
+        nm_v2_test_storage_failure(mq, 1u);
+        assert(![mq commandBuffer]); // packet unavailable before any work is accepted
+        id<MTLCommandBuffer> a = [mq commandBuffer], b = [mq commandBuffer];
+        assert(a && b);
+        dispatch_semaphore_t scheduled = dispatch_semaphore_create(0), allow = dispatch_semaphore_create(0);
+        dispatch_semaphore_t first = dispatch_semaphore_create(0), second = dispatch_semaphore_create(0);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        auto track = ^(id cb, id other, dispatch_semaphore_t here, dispatch_semaphore_t there) {
+            __block unsigned next = 0;
+            nm_v2_test_cb_hooks(cb, ^(unsigned phase) {
+                assert(phase == next++);
+                if (phase == 1) { dispatch_semaphore_signal(scheduled); wait(allow); }
+                if (phase == 2) {
+                    dispatch_semaphore_signal(here);
+                    wait(there);
+                    [other waitUntilCompleted];
+                    dispatch_semaphore_signal(done);
+                }
+            }, nil, nil, nil);
+        };
+        track(a, b, first, second);
+        track(b, a, second, first);
+        if (mode == 2) {
+            id<MTLRenderCommandEncoder> e = [a renderCommandEncoderWithDescriptor:pass()];
+            [e setColorStoreAction:MTLStoreActionStore atIndex:99];
+            [e endEncoding];
+        } else fill(a, buffer(), 0);
+        fill(b, buffer(), 0);
+        [a enqueue];
+        [b enqueue];
+        [b commit];
+        if (mode == 1) nm_v2_test_storage_failure(mq, 2u);
+        ((void (*)(id, SEL, uint64_t))objc_msgSend)(a, sel_registerName("commitWithDeadline:"), 0);
+        wait(scheduled);
+        wait(scheduled);
+        finish(a);
+        finish(b);
+        assert(!nm_v2_test_storage_failure(mq, 0));
+        assert(a.status == (mode == 2 ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted));
+        assert(b.status == MTLCommandBufferStatusCompleted);
+        uint64_t fa = 0, fb = 0;
+        get_ivar_bytes(a, "_fenceValue", &fa, sizeof(fa));
+        get_ivar_bytes(b, "_fenceValue", &fb, sizeof(fb));
+        assert(fb && (mode == 0 ? fa == fb : mode == 1 ? fa && fa != fb : !fa));
+        assert(dispatch_semaphore_wait(first, DISPATCH_TIME_NOW) != 0);
+        dispatch_semaphore_signal(allow);
+        dispatch_semaphore_signal(allow);
+        wait(done);
+        wait(done);
+        ((void (*)(id, SEL))objc_msgSend)(mq, sel_registerName("finish"));
+        assert(nm_v2_test_queue_idle(mq));
+    }
+    // Pause inside the real submit executor. The nested wait cannot finish
+    // until the caller commits the missing FIFO predecessor.
+    for (bool scheduled : {false, true}) {
+        id<MTLCommandQueue> rq = [dev newCommandQueue];
+        id<MTLCommandBuffer> a = [rq commandBuffer], pred = [rq commandBuffer], b = [rq commandBuffer];
+        [a enqueue];
+        [pred enqueue];
+        [b enqueue];
+        [b commit];
+        id<MTLBuffer> ab = buffer();
+        __attribute__((objc_precise_lifetime)) id<MTLBuffer> target = buffer();
+        putAddress(ab, target);
+        draw([a renderCommandEncoderWithDescriptor:pass()], tp, ab, nil);
+        dispatch_semaphore_t entered = dispatch_semaphore_create(0), returned = dispatch_semaphore_create(0);
+        nm_v2_test_cb_hooks(a, nil, nil, ^{
+            dispatch_semaphore_signal(entered);
+            if (scheduled) [b waitUntilScheduled]; else [b waitUntilCompleted];
+            assert(b.status >= (scheduled ? MTLCommandBufferStatusScheduled : MTLCommandBufferStatusCompleted));
+            dispatch_semaphore_signal(returned);
+        }, nil);
+        async(^{ [a commit]; });
+        wait(entered);
+        for (unsigned n = 0; n < 2000 && !nm_v2_test_queue_waiters(rq); ++n) usleep(1000);
+        assert(nm_v2_test_queue_waiters(rq) && dispatch_semaphore_wait(returned, DISPATCH_TIME_NOW) != 0);
+        [pred commit];
+        wait(returned);
+        finish(a);
+        finish(b);
+    }
+    {
+        id<MTLCommandQueue> cq = [dev newCommandQueue];
+        id<MTLCommandBuffer> cb = [cq commandBuffer];
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        nm_v2_test_on_submit_queue(cq, ^{
+            BOOL ok = ((BOOL (*)(id, SEL, uint64_t))objc_msgSend)(cb,
+                sel_registerName("commitAndWaitUntilSubmittedWithDeadline:"),
+                clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + NSEC_PER_SEC);
+            assert(ok && cb.status >= MTLCommandBufferStatusScheduled);
+            dispatch_semaphore_signal(done);
+        });
+        wait(done);
+        finish(cb);
+    }
+    // Hold an indirect IOSurface lease across more than four timeouts. Its
+    // retirement must not depend on a higher fence or any later submission.
+    for (bool direct : {false, true}) @autoreleasepool {
+        id<MTLCommandBuffer> a = [q commandBuffer], b = [[dev newCommandQueue] commandBuffer];
+        dispatch_semaphore_t fifth = dispatch_semaphore_create(0), resume = dispatch_semaphore_create(0);
+        dispatch_semaphore_t entered = dispatch_semaphore_create(0), freed = dispatch_semaphore_create(0);
+        dispatch_semaphore_t returned = dispatch_semaphore_create(0);
+        __block unsigned retries = 0;
+        __block uint64_t exactFence = 0;
+        nm_v2_test_cb_hooks(a, nil, nil, nil, ^int32_t(uint64_t fence) {
+            if (!exactFence) exactFence = fence;
+            assert(fence && exactFence == fence);
+            if (++retries == 5) { dispatch_semaphore_signal(fifth); wait(resume); }
+            return retries > 5 ? NM_V2_OK : NM_V2_ERR_TIMEOUT;
+        });
+        NSArray *planes = @[
+            @{(id)kIOSurfacePlaneWidth:@256, (id)kIOSurfacePlaneHeight:@128,
+              (id)kIOSurfacePlaneBytesPerRow:@256, (id)kIOSurfacePlaneBytesPerElement:@1,
+              (id)kIOSurfacePlaneOffset:@0, (id)kIOSurfacePlaneSize:@32768},
+            @{(id)kIOSurfacePlaneWidth:@128, (id)kIOSurfacePlaneHeight:@64,
+              (id)kIOSurfacePlaneBytesPerRow:@256, (id)kIOSurfacePlaneBytesPerElement:@2,
+              (id)kIOSurfacePlaneOffset:@32768, (id)kIOSurfacePlaneSize:@16384}
+        ];
+        IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+            (id)kIOSurfaceWidth:@256, (id)kIOSurfaceHeight:@128, (id)kIOSurfacePlaneInfo:planes,
+            (id)kIOSurfaceAllocSize:@49152, (id)kIOSurfacePixelFormat:@((uint32_t)'420v') });
+        assert(surf);
+        const IOSurfaceID sid = IOSurfaceGetID(surf);
+        const int32_t baseline = IOSurfaceGetUseCount(surf);
+        __weak id<MTLBuffer> resident;
+        typedef id<MTLBuffer> (*Import)(id, SEL, IOSurfaceRef) __attribute__((ns_returns_retained));
+        id<MTLBuffer> alias = direct ? ((Import)objc_msgSend)(dev, sel_registerName("newBufferWithIOSurface:"), surf) : nil;
+        @autoreleasepool {
+            __attribute__((objc_precise_lifetime)) id<MTLBuffer> target =
+                ((Import)objc_msgSend)(dev, sel_registerName("newBufferWithIOSurface:"), surf);
+            assert(target && target.gpuAddress);
+            id<MTLBuffer> ab = buffer();
+            putAddress(ab, target);
+            void *mem = nullptr;
+            assert(posix_memalign(&mem, 16384, 16384) == 0);
+            id<MTLBuffer> pinned = [dev newBufferWithBytesNoCopy:mem length:16384
+                options:MTLResourceStorageModeShared deallocator:^(void *ptr, NSUInteger) {
+                    assert(nm_v2_test_release_worker());
+                    dispatch_semaphore_signal(entered);
+                    [b waitUntilCompleted];
+                    free(ptr);
+                    dispatch_semaphore_signal(freed);
+                }];
+            assert(pinned);
+            fill(a, pinned, 0);
+            id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+            assert(rs);
+            id<MTLBuffer> extra = buffer();
+            resident = extra;
+            [rs addAllocation:extra];
+            [rs commit];
+            [a useResidencySet:rs];
+            if (direct) {
+                assert(alias);
+                memset(alias.contents, 0, 64);
+                fill(a, target, 20);
+            }
+            draw([a renderCommandEncoderWithDescriptor:pass()], direct ? make_argument_pipeline(dev, fs, true, false) : tp,
+                 ab, nil);
+            [a commit];
+        }
+        finish(a);
+        wait(fifth);
+        assert(a.status == MTLCommandBufferStatusError && a.error.code == NM_V2_ERR_TIMEOUT);
+        assert(nm_v2_test_surface_state(a, sid) == 1u);
+        assert(IOSurfaceGetUseCount(surf) > baseline);
+        @autoreleasepool { assert(resident != nil); }
+        assert(dispatch_semaphore_wait(entered, DISPATCH_TIME_NOW) != 0);
+        id<MTLCommandBuffer> blocked = nil;
+        if (direct) {
+            // The indirect unaligned UBO reader must wait for the outstanding
+            // write through a different view. Its caller has an 80 ms budget.
+            blocked = [[dev newCommandQueue] commandBuffer];
+            id<MTLBuffer> raw = buffer();
+            uint64_t address = alias.gpuAddress + 4;
+            memcpy((uint8_t *)raw.contents + 16, &address, sizeof(address));
+            draw([blocked renderCommandEncoderWithDescriptor:pass()], tp, raw, nil);
+            dispatch_semaphore_t patch = dispatch_semaphore_create(0);
+            nm_v2_test_cb_hooks(blocked, nil, nil, ^{ dispatch_semaphore_signal(patch); }, nil);
+            const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            BOOL ok = ((BOOL (*)(id, SEL, uint64_t))objc_msgSend)(blocked,
+                sel_registerName("commitAndWaitUntilSubmittedWithDeadline:"), start + 80000000ULL);
+            const uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+            assert(!ok && elapsed >= 60000000ULL && elapsed < 300000000ULL);
+            wait(patch);
+            assert(blocked.status == MTLCommandBufferStatusCommitted);
+        }
+        dispatch_semaphore_signal(resume);
+        wait(entered);
+        if (blocked) {
+            finish(blocked);
+            assert(blocked.status == MTLCommandBufferStatusCompleted);
+        }
+        assert(retries == 6 && !nm_v2_test_surface_state(a, sid));
+        async(^{ [a waitUntilCompleted]; dispatch_semaphore_signal(returned); });
+        for (unsigned n = 0; n < 2000 && !nm_v2_test_cb_waiters(a); ++n) usleep(1000);
+        assert(nm_v2_test_cb_waiters(a) && dispatch_semaphore_wait(returned, DISPATCH_TIME_NOW) != 0);
+        [b commit];
+        wait(freed);
+        wait(returned);
+        finish(b);
+        assert(!resident && IOSurfaceGetUseCount(surf) == baseline);
+        CFRelease(surf);
+    }
+    printf("PASS: GPU-03 Round 15 submission, patch, release and wait ordering\n");
+}
+
 static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(id<MTLDevice> dev) {
     @autoreleasepool {
         id<MTLCommandQueue> q = [dev newCommandQueue];
@@ -6422,6 +7976,8 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
         set_ivar_bytes(vsUbo, "_uboSlotMask", &uboMask0, sizeof(uboMask0));
         id<MTLRenderPipelineState> pUbo = make_reflected_pipeline(dev, vsUbo, fs);
         assert(pUbo != nil);
+
+        id<MTLRenderPipelineState> pArg = make_argument_pipeline(dev, fs, false, false);
 
         void *ibPages = nullptr;
         assert(posix_memalign(&ibPages, 16384, 4096) == 0 && ibPages != nullptr);
@@ -7711,6 +9267,29 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
             }
         }
         {
+            // An unsatisfied event forces submit-time staging. Failure of
+            // either allocation must stop the draw before it can read the BO.
+            for (unsigned failure : {32u, 64u}) @autoreleasepool {
+                id<MTLCommandQueue> qu = [dev newCommandQueue];
+                id<MTLCommandBuffer> cb = [qu commandBuffer];
+                id<MTLSharedEvent> ev = [dev newSharedEvent];
+                [cb encodeWaitForEvent:ev value:1];
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makeRpd()];
+                [enc setRenderPipelineState:pUbo];
+                [enc setVertexBuffer:[dev newBufferWithLength:128 options:MTLResourceStorageModeShared] offset:4 atIndex:0];
+                nm_v2_test_storage_failure(qu, failure);
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [enc endEncoding];
+                assert(!nm_v2_test_storage_failure(qu, 0));
+                assert(cb.error.code == NM_V2_ERR_BACKEND);
+                assert(!object_getIvar(cb, class_getInstanceVariable(object_getClass(cb), "_curBatchDeferredUboCopies")));
+                ev.signaledValue = 1;
+                const uint64_t before = getSubmitCount();
+                [cb commit];
+                waitCompletedBounded(cb, 5);
+                assert(cb.status == MTLCommandBufferStatusError && cb.error.code == NM_V2_ERR_BACKEND);
+                assert(getSubmitCount() == before);
+            }
             // Scenario I1c (R5-05): Empty queue CB with leading encodeWaitForEvent + unaligned UBO MUST
             // defer commit-time UBO staging until AFTER the event is signaled!
             {
@@ -8425,6 +10004,7 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                     ((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(cqSwB, sel_registerName("setCompletionQueue:"), qSw1);
                     dispatch_semaphore_t aWaiting = dispatch_semaphore_create(0);
                     dispatch_semaphore_t allowBFinish = dispatch_semaphore_create(0);
+                    dispatch_semaphore_t switched = dispatch_semaphore_create(0);
                     std::atomic<uint32_t> bSwDone{0u}, aSawBSwDone{0u};
                     std::atomic<uint32_t> *pBSwDone = &bSwDone, *pASawBSwDone = &aSawBSwDone;
                     [cbSwA addCompletedHandler:^(id<MTLCommandBuffer> b) {
@@ -8435,16 +10015,22 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                     }];
                     [cbSwB addCompletedHandler:^(id<MTLCommandBuffer> b) {
                         (void)b;
+                        dispatch_semaphore_signal(switched);
                         assert(dispatch_semaphore_wait(allowBFinish, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) == 0);
                         pBSwDone->store(1u, std::memory_order_release);
                     }];
                     [cbSwA commit];
                     assert(dispatch_semaphore_wait(aWaiting, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) == 0);
-                    usleep(15000); // let A register predictive break on Q1 == Q1
-                    // Switch cbSwB to Q2 BEFORE committing B -> must revoke predictive break!
+                    auto waitingForB = [&] {
+                        return nm_v2_test_wait_graph_has_edge((__bridge const void *)cbSwA, (__bridge const void *)cbSwB);
+                    };
+                    for (unsigned n = 0; n < 2000 && !waitingForB(); ++n) usleep(1000);
+                    assert(waitingForB());
+                    // The unresolved target changes queues before it commits.
                     ((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(cqSwB, sel_registerName("setCompletionQueue:"), qSw2);
                     [cbSwB commit];
-                    usleep(20000);
+                    assert(dispatch_semaphore_wait(switched, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC)) == 0);
+                    assert(waitingForB());
                     dispatch_semaphore_signal(allowBFinish);
                     waitCompletedBounded(cbSwB, 5);
                     waitCompletedBounded(cbSwA, 5);
@@ -8542,7 +10128,12 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                     // B handler on Q2 is DONE, only B deallocator is still running. Now run X(Q1)->B and Y(Q2)->X!
                     [cbRX commit];
                     [cbRY commit];
-                    usleep(25000);
+                    auto bothWaiting = [&] {
+                        return nm_v2_test_cb_waiters(cbRB) && nm_v2_test_wait_graph_has_edge(
+                            (__bridge const void *)cbRY, (__bridge const void *)cbRX);
+                    };
+                    for (unsigned n = 0; n < 2000 && !bothWaiting(); ++n) usleep(1000);
+                    assert(bothWaiting());
                     dispatch_semaphore_signal(allowBDealloc);
                     waitCompletedBounded(cbRB, 5);
                     waitCompletedBounded(cbRX, 5);
@@ -8653,7 +10244,7 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                     id<MTLBuffer> argBuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
                     id<MTLParallelRenderCommandEncoder> pDef = [cbDefArg parallelRenderCommandEncoderWithDescriptor:makeRpd()];
                     id<MTLRenderCommandEncoder> subDef = [pDef renderCommandEncoder];
-                    [subDef setRenderPipelineState:p];
+                    [subDef setRenderPipelineState:pArg];
                     [subDef setVertexBuffer:argBuf offset:0 atIndex:0];
                     [subDef drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
                                       indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
@@ -8704,12 +10295,13 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                     id<MTLBuffer> argBufNil = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
                     id<MTLParallelRenderCommandEncoder> pNil = [cbNil parallelRenderCommandEncoderWithDescriptor:makeRpd()];
                     id<MTLRenderCommandEncoder> subNil = [pNil renderCommandEncoder];
-                    [subNil setRenderPipelineState:p];
+                    [subNil setRenderPipelineState:pArg];
                     [subNil setVertexBuffer:argBufNil offset:0 atIndex:0];
                     [subNil drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
                                       indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
                     [subNil endEncoding];
                     dispatch_semaphore_t nilT0Deallocated = dispatch_semaphore_create(0);
+                    __weak id<MTLBuffer> weakNilTarget = nil;
                     void *nilMem = nullptr;
                     assert(posix_memalign(&nilMem, 4096, 4096) == 0 && nilMem != nullptr);
                     @autoreleasepool {
@@ -8720,12 +10312,15 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                                                   free(ptr);
                                                   dispatch_semaphore_signal(nilT0Deallocated);
                                               }];
+                        weakNilTarget = targetNil0;
                         [ae setArgumentBuffer:argBufNil offset:0];
                         [ae setBuffer:targetNil0 offset:0 atIndex:0];
                         [ae setArgumentBuffer:nil offset:0];
                         runBounded(5, ^{ [cbNil commit]; }); // snapshots targetNil0
                     }
-                    // Clear slot 0 to nil -> version MUST bump so next snapshot releases targetNil0 BEFORE pNil ends!
+                    assert(weakNilTarget != nil);
+                    assert(dispatch_semaphore_wait(nilT0Deallocated, DISPATCH_TIME_NOW) != 0);
+                    // Replacing the snapshot must release the cleared target before pNil ends.
                     [ae setArgumentBuffer:argBufNil offset:0];
                     [ae setBuffer:nil offset:0 atIndex:0];
                     [ae setArgumentBuffer:nil offset:0];
@@ -8760,7 +10355,7 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                 id<MTLRenderCommandEncoder> s1 = [pMid renderCommandEncoder];
                 [s1 setRenderPipelineState:p];
                 [s1 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
-                              indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+                              indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:7];
                 [s1 endEncoding];
 
                 gTestMidReplayEntered = dispatch_semaphore_create(0);
@@ -8772,10 +10367,11 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                     std::vector<uint8_t> preBuf(262144);
                     size_t preLen = 0;
                     uint64_t preAsGen = 0;
-                    if (nm_v2_host_test_copy_last_frozen_batch(rawDev, preBuf.data(), preBuf.size(), &preLen, &preAsGen) == NM_V2_OK &&
-                        preLen >= sizeof(NmCommandBatchHeader)) {
-                        batchIdBeforeMid = reinterpret_cast<const NmCommandBatchHeader *>(preBuf.data())->batch_id;
-                    }
+                    assert(nm_v2_host_test_copy_last_frozen_batch(rawDev, preBuf.data(), preBuf.size(),
+                                                                  &preLen, &preAsGen) == NM_V2_OK);
+                    assert(preLen >= sizeof(NmCommandBatchHeader));
+                    batchIdBeforeMid = reinterpret_cast<const NmCommandBatchHeader *>(preBuf.data())->batch_id;
+                    assert(batchIdBeforeMid);
                 }
 
                 dispatch_semaphore_t endDone = dispatch_semaphore_create(0);
@@ -8794,6 +10390,8 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                     pMidUnb->store(1u, std::memory_order_release);
                     dispatch_semaphore_signal(unbDone);
                 });
+                for (unsigned n = 0; n < 2000 && !nm_v2_test_cb_waiters(cbMid); ++n) usleep(1000);
+                assert(nm_v2_test_cb_waiters(cbMid) > 0);
                 runBounded(5, ^{ [cbMid commit]; });
                 const uint64_t bStartNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 const uint64_t dl = bStartNs + 80ULL * 1000ULL * 1000ULL;
@@ -8833,13 +10431,19 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                     assert(midLen >= sizeof(NmCommandBatchHeader));
                     const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(midBuf.data());
                     const auto *cmds = reinterpret_cast<const NmCommandRecord *>(midBuf.data() + hdr->commands_offset);
+                    unsigned seenDraws = 0;
                     std::vector<std::pair<uint64_t, uint64_t>> blendCmds;
                     for (uint32_t ci = 0; ci < hdr->command_count; ++ci) {
                         if (cmds[ci].opcode == NM_CMD_SET_BLEND_COLOR) {
+                            assert(blendCmds.size() == seenDraws);
                             blendCmds.emplace_back(cmds[ci].inline_args[0], cmds[ci].inline_args[1]);
+                        } else if (cmds[ci].opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
+                            assert(blendCmds.size() == seenDraws + 1u);
+                            assert((cmds[ci].inline_args[3] >> 32) == (seenDraws ? 7u : 0u));
+                            ++seenDraws;
                         }
                     }
-                    assert(blendCmds.size() == 2u);
+                    assert(seenDraws == 2u && blendCmds.size() == 2u);
                     // s0: (1.0f=0x3F800000, 0.25f=0x3E800000, 0.5f=0x3F000000, 1.0f=0x3F800000)
                     assert(blendCmds[0].first == (0x3F800000ULL | (0x3E800000ULL << 32)));
                     assert(blendCmds[0].second == (0x3F000000ULL | (0x3F800000ULL << 32)));
@@ -8852,6 +10456,16 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                 get_ivar_bytes(cbMid, "_openParallelEncCount", &openParMid, sizeof(openParMid));
                 get_ivar_bytes(cbMid, "_pendingAsyncOpReleases", &pendAsyncMid, sizeof(pendAsyncMid));
                 assert(openParMid == 0u && pendAsyncMid == 0u);
+                NSArray *owners = object_getIvar(cbMid, class_getInstanceVariable(object_getClass(cbMid), "_openParallelOwners"));
+                assert(owners && owners.count == 0);
+                for (const char *key : {"_activeRenderEncCount", "_activeParallelEncCount", "_activeEncoderTotalAtomic",
+                                        "_openNonRenderEncCount"}) {
+                    uint32_t count = 99;
+                    get_ivar_bytes(cbMid, key, &count, sizeof(count));
+                    assert(count == 0);
+                }
+                runBounded(5, ^{ ((void (*)(id, SEL))objc_msgSend)(qMid, sel_registerName("finish")); });
+                assert(nm_v2_test_queue_idle(qMid));
                 gTestMidReplayEntered = nil;
                 gTestMidReplayRelease = nil;
             }
@@ -8960,6 +10574,9 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
 
 
 int main() {
+#if NM_V2_HOST_TEST
+    nm_test_probe_surfaces();
+#endif
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
@@ -9021,12 +10638,14 @@ int main() {
         NMV2_RUN_TEST(test_r14_batched_indexed_draws_did_modify_and_async_gl_flush, dev);
         NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
+        NMV2_RUN_TEST(test_visibility_result_after_shadowed_iosurface_write, dev);
         NMV2_RUN_TEST(test_iosurface_active_ro_then_rw_shadow_fallback, dev);
         NMV2_RUN_TEST(test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface, dev);
         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
         NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);
         NMV2_RUN_TEST(test_tier2_bindless_always_bound_and_safe_fallback);
         NMV2_RUN_TEST(test_weather_open_render_pass_commit_and_wait_mps_cache_safety, dev);
+        NMV2_RUN_TEST(test_gpu03_round15, dev);
         NMV2_RUN_TEST(test_parallel_encoder_commit_protection_timeout_last_end_and_races, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
