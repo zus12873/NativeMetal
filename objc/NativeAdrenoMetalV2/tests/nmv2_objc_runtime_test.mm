@@ -7783,12 +7783,14 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                 get_ivar_bytes(rec0, "_dstOff", &dstOff0, sizeof(dstOff0));
                 NmV2ResourceInfo dstRes0{};
                 get_ivar_bytes(dstBo0, "_res", &dstRes0, sizeof(dstRes0));
+                const uint8_t *staged0 = (const uint8_t *)dstRes0.cpu_ptr + dstOff0;
+                assert(staged0[0] != 0x6A);
                 memset(uboSeg.contents, 0x6A, 64);
                 runBounded(5, ^{ [cbSeg commit]; });
                 // Wait via happens-before semaphore fired strictly AFTER segment 0 submits (zero data race!),
                 // while cbSeg is still blocked on evMid!
                 assert(dispatch_semaphore_wait(seg0Submitted, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
-                const uint8_t *staged0 = (const uint8_t *)dstRes0.cpu_ptr + dstOff0;
+                assert(cbSeg.status < MTLCommandBufferStatusCompleted);
                 for (size_t bi = 0; bi < 60; ++bi) {
                     assert(staged0[bi] == 0x6A);
                 }
@@ -7985,25 +7987,43 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                 assert(dispatch_semaphore_wait(ctx->ready, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0);
                 assert(ctx->penc != nil);
                 nm_v2_test_set_ws_external_update(1);
-                // R7-09: commitAndWaitUntilSubmittedWithDeadline: with short 50ms deadline MUST return NO cleanly!
-                const uint64_t shortDeadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 50000000ULL;
-                const BOOL cawTimedOutOk = ((BOOL (*)(id, SEL, uint64_t))objc_msgSend)(
-                    cbH, sel_registerName("commitAndWaitUntilSubmittedWithDeadline:"), shortDeadline);
-                assert(cawTimedOutOk == NO);
+                // R8-08: commitAndWaitUntilSubmittedWithDeadline: with 50ms deadline MUST return NO
+                // well under the old 250ms encoder-wait floor (< 180ms elapsed)!
+                std::atomic<BOOL> cawTimedOutOk{YES};
+                std::atomic<BOOL> *pCawTimedOutOk = &cawTimedOutOk;
+                std::atomic<uint64_t> cawElapsedNs{0ULL};
+                std::atomic<uint64_t> *pCawElapsedNs = &cawElapsedNs;
+                runBounded(5, ^{
+                    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    const uint64_t shortDeadline = t0 + 50000000ULL;
+                    const BOOL r = ((BOOL (*)(id, SEL, uint64_t))objc_msgSend)(
+                        cbH, sel_registerName("commitAndWaitUntilSubmittedWithDeadline:"), shortDeadline);
+                    pCawElapsedNs->store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_release);
+                    pCawTimedOutOk->store(r, std::memory_order_release);
+                });
+                assert(cawTimedOutOk.load(std::memory_order_acquire) == NO);
+                assert(cawElapsedNs.load(std::memory_order_acquire) < 180000000ULL);
                 nm_v2_test_set_ws_external_update(0);
                 // Bounded drain (~0.5s) on distinct live creator thread MUST return NO without hanging!
-                const BOOL handoffDrain = ((BOOL (*)(id, SEL))objc_msgSend)(
-                    qH, sel_registerName("_waitForPendingSubmissions"));
-                assert(handoffDrain == NO);
-                // Capture commit behind distinct live creator thread MUST time out (~2.0s) and record error!
+                std::atomic<BOOL> handoffDrain{YES};
+                std::atomic<BOOL> *pHandoffDrain = &handoffDrain;
+                runBounded(5, ^{
+                    const BOOL r = ((BOOL (*)(id, SEL))objc_msgSend)(
+                        qH, sel_registerName("_waitForPendingSubmissions"));
+                    pHandoffDrain->store(r, std::memory_order_release);
+                });
+                assert(handoffDrain.load(std::memory_order_acquire) == NO);
+                // R8-06: Capture commit behind distinct live creator thread MUST time out (~2.0s),
+                // record error status immediately, and NEVER overwrite it to Scheduled/Completed later!
                 {
                     id<MTLRenderCommandEncoder> encCap = [cbHCap renderCommandEncoderWithDescriptor:makeRpd()];
                     [encCap endEncoding];
                 }
                 BOOL capFlagH = YES;
                 set_ivar_bytes(cbHCap, "_hasDirectCaptureWrite", &capFlagH, sizeof(capFlagH));
-                [cbHCap commit];
+                runBounded(5, ^{ [cbHCap commit]; });
                 assert(cbHCap.error != nil);
+                assert(cbHCap.status == MTLCommandBufferStatusError);
                 // Now end P on calling thread and release the dedicated creator thread!
                 [ctx->penc endEncoding];
                 ctx->penc = nil;
@@ -8013,11 +8033,92 @@ static void test_parallel_encoder_commit_protection_timeout_last_end_and_races(i
                 waitCompletedBounded(cbH, 5);
                 waitCompletedBounded(cbHCap, 5);
                 assert(cbH.status == MTLCommandBufferStatusCompleted && cbH.error == nil);
-                uint32_t openPar = 99u, actPar = 99u, pendAsync = 99u;
+                assert(cbHCap.status == MTLCommandBufferStatusError && cbHCap.error != nil);
+                uint32_t openPar = 99u, actPar = 99u, pendAsync = 99u, actTot = 99u, qPar = 99u;
                 get_ivar_bytes(cbH, "_openParallelEncCount", &openPar, sizeof(openPar));
                 get_ivar_bytes(cbH, "_activeParallelEncCount", &actPar, sizeof(actPar));
                 get_ivar_bytes(cbH, "_pendingAsyncOpReleases", &pendAsync, sizeof(pendAsync));
-                assert(openPar == 0u && actPar == 0u && pendAsync == 0u);
+                get_ivar_bytes(cbH, "_activeEncoderTotalAtomic", &actTot, sizeof(actTot));
+                get_ivar_bytes(qH, "_openParallelEncodersAtomic", &qPar, sizeof(qPar));
+                assert(openPar == 0u && actPar == 0u && pendAsync == 0u && actTot == 0u && qPar == 0u);
+            }
+
+            // Scenario I4 (R8-01, exception-free): Two open parallel encoders P1 + P2 on a deferred CB:
+            // (1) Replay error-code path on P1 (invalid empty descriptor -> realEnc == nil) records
+            //     cb.error and unregisters P1 ONCE via RAII guard (never prematurely committing while P2
+            //     is open!).
+            // (2) Redundant _endActiveParallelEncoderWithPtrReturningTrigger: for P1's pointer is
+            //     strictly idempotent (returns NO and does NOT decrement P2's counts!).
+            // (3) Ending P2 triggers deferred commit once, completes in Error state, and leaves all
+            //     parallel/active counts cleanly at 0 (no underflow!).
+            {
+                id<MTLCommandQueue> qEx = [dev newCommandQueue];
+                id<MTLCommandBuffer> cbEx = [qEx commandBuffer];
+                MTLRenderPassDescriptor *badRpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                id<MTLParallelRenderCommandEncoder> p1 = [cbEx parallelRenderCommandEncoderWithDescriptor:badRpd];
+                id<MTLParallelRenderCommandEncoder> p2 = [cbEx parallelRenderCommandEncoderWithDescriptor:makeRpd()];
+                assert(p1 != nil && p2 != nil);
+                encodeDraw(p2, 1u);
+                runBounded(5, ^{ [cbEx commit]; });
+                const uintptr_t p1Ptr = (uintptr_t)(__bridge void *)p1;
+                [p1 endEncoding];
+                // Repeated endEncoding and direct duplicate unregister for P1 MUST be strict no-ops!
+                [p1 endEncoding];
+                const BOOL dupTrig = ((BOOL (*)(id, SEL, uintptr_t))objc_msgSend)(
+                    cbEx, sel_registerName("_endActiveParallelEncoderWithPtrReturningTrigger:"), p1Ptr);
+                assert(dupTrig == NO);
+                uint32_t openParMid = 99u, actParMid = 99u, actTotMid = 99u, qParMid = 99u;
+                get_ivar_bytes(cbEx, "_openParallelEncCount", &openParMid, sizeof(openParMid));
+                get_ivar_bytes(cbEx, "_activeParallelEncCount", &actParMid, sizeof(actParMid));
+                get_ivar_bytes(cbEx, "_activeEncoderTotalAtomic", &actTotMid, sizeof(actTotMid));
+                get_ivar_bytes(qEx, "_openParallelEncodersAtomic", &qParMid, sizeof(qParMid));
+                assert(openParMid == 1u && actParMid == 1u && actTotMid == 1u && qParMid == 1u);
+                assert(cbEx.status < MTLCommandBufferStatusCommitted);
+                [p2 endEncoding];
+                waitCompletedBounded(cbEx, 5);
+                uint32_t openParEnd = 99u, actParEnd = 99u, actTotEnd = 99u, qParEnd = 99u;
+                get_ivar_bytes(cbEx, "_openParallelEncCount", &openParEnd, sizeof(openParEnd));
+                get_ivar_bytes(cbEx, "_activeParallelEncCount", &actParEnd, sizeof(actParEnd));
+                get_ivar_bytes(cbEx, "_activeEncoderTotalAtomic", &actTotEnd, sizeof(actTotEnd));
+                get_ivar_bytes(qEx, "_openParallelEncodersAtomic", &qParEnd, sizeof(qParEnd));
+                assert(openParEnd == 0u && actParEnd == 0u && actTotEnd == 0u && qParEnd == 0u);
+            }
+
+            // Scenario I5 (R8-09): Bidirectional waitUntilScheduled across two scheduled handlers on
+            // two distinct serial completionQueues MUST complete without deadlock!
+            {
+                id<MTLCommandQueue> qS1 = [dev newCommandQueue];
+                id<MTLCommandQueue> qS2 = [dev newCommandQueue];
+                dispatch_queue_t sq1 = dispatch_queue_create("nm.test.r809.sched1", DISPATCH_QUEUE_SERIAL);
+                dispatch_queue_t sq2 = dispatch_queue_create("nm.test.r809.sched2", DISPATCH_QUEUE_SERIAL);
+                ((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(qS1, sel_registerName("setCompletionQueue:"), sq1);
+                ((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(qS2, sel_registerName("setCompletionQueue:"), sq2);
+                id<MTLCommandBuffer> cb1 = [qS1 commandBuffer];
+                id<MTLCommandBuffer> cb2 = [qS2 commandBuffer];
+                dispatch_semaphore_t s1In = dispatch_semaphore_create(0);
+                dispatch_semaphore_t s2In = dispatch_semaphore_create(0);
+                std::atomic<uint32_t> schedDoneCount{0u};
+                std::atomic<uint32_t> *pSchedDone = &schedDoneCount;
+                [cb1 addScheduledHandler:^(id<MTLCommandBuffer> b) {
+                    (void)b;
+                    dispatch_semaphore_signal(s1In);
+                    (void)dispatch_semaphore_wait(s2In, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC));
+                    [cb2 waitUntilScheduled];
+                    pSchedDone->fetch_add(1u, std::memory_order_acq_rel);
+                }];
+                [cb2 addScheduledHandler:^(id<MTLCommandBuffer> b) {
+                    (void)b;
+                    dispatch_semaphore_signal(s2In);
+                    (void)dispatch_semaphore_wait(s1In, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC));
+                    [cb1 waitUntilScheduled];
+                    pSchedDone->fetch_add(1u, std::memory_order_acq_rel);
+                }];
+                [cb1 commit];
+                [cb2 commit];
+                waitCompletedBounded(cb1, 5);
+                waitCompletedBounded(cb2, 5);
+                assert(cb1.status == MTLCommandBufferStatusCompleted && cb2.status == MTLCommandBufferStatusCompleted);
+                assert(schedDoneCount.load(std::memory_order_acquire) == 2u);
             }
         }
         {
